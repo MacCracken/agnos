@@ -66,6 +66,8 @@ fn stack_canary_check(canary) {
 # 115=fsync(fd) — ONE file made durable (1.57.18): ext2 the device flush (write-through, no sector), ZFS its object's
 #    pending policy-B txg committed (another file's stays pending), FAT/exFAT the write-back buffer + flush; 0 for a
 #    dir / memfile fd; -1 for a non-file fd.
+# 116=boot_kernel(op, fd) — 1.57.20 (core/esp.cyr; gnoboot handoff § 9): op 0 the boot state word, op 1 install the kernel in
+#    an open file on the boot partition, to be tried once by the next boot. 0 / -1..-8. Nothing here confirms a kernel.
 
 var sys_exit_code = 0;
 
@@ -10396,9 +10398,9 @@ fn uptime_ms_now() {
 #   events  0 = a LEGACY op-1 entry: EPOLLIN, reported as mask 1 — exactly the 1.41-1.57.16 poll · EP_EV_SET | the
 #           EPOLLIN / EPOLLOUT / EPOLLRDHUP interest of an op-3 entry (EPOLLERR / EPOLLHUP are always reported)
 #   data    the target as given (reported in the event record, as the legacy entry always did)
-# ⚠ THE LIST IS NEVER FREED (as before): vfs_fd_inherit copies the fd entry, so a child that inherited the instance
-# names the SAME list, and a free on close would leave the other copy dangling — refcounting it needs the per-OFD
-# fd-table redesign (blocking-waits.md § flock). The growth leaves the old 128 B list to whoever still names it.
+# THE LIST'S LIFETIME (1.57.20; it was never freed): vfs_fd_inherit copies the fd entry, so a child that inherited the
+# instance names the SAME list. The last slot anywhere that names it frees it (vfs.cyr ep_list_put: close#6, a dead
+# process's table, and the growth below for the list it leaves).
 var EP_WATCH_MAX = 128;           # 128 x 16 B = 2048 B, exactly the heap's 2048 class (was 8 x 16 B = 128 B)
 var EP_TCP = 0x10000;             # op-3 target tag: EP_TCP | a TCP conn / listener id 0..7
 var EP_EV_SET = 0x40000000;       # the events-field marker of an op-3 entry (never a Linux bit we report)
@@ -10420,8 +10422,14 @@ fn ep_grow(gr_eb) {
     var gr_n = kpayload(gr_eb, 0) * 2;
     var gr_i = 0;
     while (gr_i < gr_n) { store64(gr_nl + gr_i * 8, load64(gr_ol + gr_i * 8)); gr_i = gr_i + 1; }
+    # 1.57.20: the slot moves to the new list and the old one is dropped in ONE fs_lock hold (the pipe rule: clear or
+    # repoint the slot AND scan under the same hold, or two droppers both find "no other slot" and free it twice).
+    var gr_oc = ep_cap(gr_eb);
+    fs_spin_lock();
     kpayload_set(gr_eb, 2, gr_nl);
     kpayload_set(gr_eb, 1, EP_WATCH_MAX);
+    ep_list_put(gr_ol, gr_oc);
+    fs_spin_unlock();
     return 0;
 }
 # epoll_ctl#20 op 3 — SET: replace every watch of `cs_tg` (legacy ones included) with ONE entry whose interest is
@@ -11418,6 +11426,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # pending executed hlt in syscall context at IF=0 — the CPU never woke (the whole box at -smp 1; measured by the
         # 1.57.13 review: HLT=1, RFLAGS 0x46).
         if (fd_is_console(arg1) == 1) {
+            if (esp_trial == 1) { esp_confirm(); }       # 1.57.20: a program waits for input: this kernel came up
             if (ksyscall_a4_get() != 0) { return kbd_read_nonblock(arg2, arg3); }
             return kbd_read_blocking(arg2, arg3);
         }
@@ -11469,6 +11478,8 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (be7 == FS_FAT || be7 == FS_EXFAT) {
             var roff = op_path + vfs_mnt_reloff;
             var rlen = op_len - vfs_mnt_reloff;
+            # 1.57.20: opened for writing on the write-guarded boot ESP — refused HERE (Linux: EROFS), not at close#6.
+            if (be7 == FS_FAT && (arg3 & 0x3) != 0) { if (fat_write_refused() == 1) { return 0 - 1; } }
             # AO_CREAT. ⛔⛔ THE DISCARDED RETURN IS DELIBERATE WITHOUT AO_EXCL, AND CONSUMING IT
             # UNCONDITIONALLY WOULD BREAK `touch`. `fatfs_create` and `exfat_create` both return -1 for a
             # name that ALREADY EXISTS, and `touch <existing-file>` on a FAT volume must still succeed and
@@ -11594,6 +11605,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # or commit). sync#12 stays the whole-system barrier.
         return sys_fsync_fd(arg1);
     }
+    if (num == 116) { return sys_boot_kernel(arg1, arg2); }   # boot_kernel(op, fd) — core/esp.cyr (1.57.20)
     if (num == 15) { return 0; }             # getuid (root)
     if (num == 24) { return 0; }             # umount
     # Tier 2: simple
@@ -13167,9 +13179,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # listener_id / bad user range). If addr_out (a4) is non-zero it must be a
         # 16-byte user region: peer src_ip is written at +0, src_port at +8 (pass
         # a4=0 to skip). udp_recv_from net_poll()s once then copies — safe IF=0, no
-        # sti window. The mailbox holds only the most-recent datagram (one DNS
-        # query/response in flight). The DNS layer polls this against its own
-        # time_unix#46 timeout.
+        # sti window. 1.57.20: the OLDEST of up to UDP_QDEPTH queued datagrams; a full
+        # queue drops the new arrival (net.cyr). The DNS layer polls this against its
+        # own time_unix#46 timeout.
         if (arg3 <= 0) { stack_canary_check(canary); return 0; }
         if (arg1 < 0) { stack_canary_check(canary); return 0 - 1; }
         if (arg1 >= udp_listener_count) { stack_canary_check(canary); return 0 - 1; }

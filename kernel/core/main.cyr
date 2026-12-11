@@ -660,6 +660,7 @@ if (bican == 0) {
         kprint(" rsdp=0x", 8);
         kprint_hex(load64(bican + 0x38));
         kprintln("", 0);
+        esp_boot_state();        # 1.57.20: is this a trial boot, or the fallback kernel?
     }
 }
 

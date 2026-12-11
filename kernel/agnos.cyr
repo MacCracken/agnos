@@ -1,4 +1,4 @@
-# agnos.cyr — AGNOS kernel v1.57.19
+# agnos.cyr — AGNOS kernel v1.57.20
 # Boot: gnoboot + OVMF (QEMU) or install-usb.sh (iron) — see scripts/smoke/agnsh-smoke.sh.
 # ⛔ 1.56.51: this line read `qemu-system-x86_64 -kernel build/agnos …` and had been wrong since
 # the kernel became ELF64/multiboot2 under Path C. An ELF64 image has no PVH note, so QEMU's
@@ -120,6 +120,7 @@ include "core/zfs.cyr"           # 1.57.11 — read-only ZFS (labels -> MOS -> D
 include "core/zfs_write.cyr"     # 1.57.12 — the ZFS writer (B1-B3: the write gate, the allocator state load, the commit of a txg); after zfs.cyr, whose helpers it uses
 include "core/modeset_latch.cyr" # H2 arm-once modeset latch — after ext2 (its surface) and block (its flush)
 include "core/power.cyr"         # orderly shutdown — after the FS/block layers it flushes, before syscall.cyr
+include "core/esp.cyr"           # 1.57.20 — the boot partition: install a kernel that is tried once, confirm one (gnoboot handoff § 9)
 include "core/syscall.cyr"
 include "core/room.cyr"          # 1.57.12 — the image's ROOM: one boot-time carve-out (room_init, main.cyr) that holds large module arrays outside the image; after every file whose array it moves (it takes their pointers' addresses)
 include "core/bench.cyr"         # 3-tier rdtsc benchmarks (build-time entry; inert unless scripts/bench.sh rewrites boot_finish.cyr to call bench_run_all)

@@ -340,6 +340,55 @@ fn ph_2(l) {
     return 0;
 }
 
+# ═══ Phase q — a UDP listener QUEUES (1.57.20): four datagrams, oldest first, each with its own peer; a fifth is dropped
+# and the four stay; the queue goes round; #54 drops it (issue 2026-11-09-a-udp-listener-keeps-one-datagram-…) ═══
+# One datagram of "ABCDE"[0..n) from source port 40100 + n.
+fn q_send(n) { return s_usend(S_NIP, ((40100 + n) << 16) | 7190, "ABCDE", n); }
+# 1 when the next datagram is that one.
+fn q_take(u, n) {
+    store64(&s_ub + 72, 0);
+    var r = s_urecv(u, &s_ub, 64, &s_ub + 64);
+    if (r != n) { return 0; }
+    if (s_is(&s_ub, "ABCDE", n) != 1) { return 0; }
+    if (load64(&s_ub + 64) != S_NIP) { return 0; }
+    if (load64(&s_ub + 72) != 40100 + n) { return 0; }
+    return 1;
+}
+fn ph_q() {
+    var u = s_ubind(7190);
+    if (u < 0) { s_pre("UQ", u); return 0; }
+    # five back to back, nothing read in between
+    q_send(1); q_send(2); q_send(3); q_send(4); q_send(5);
+    var a = q_take(u, 1); var b = q_take(u, 2);
+    var c = q_take(u, 3); var d = q_take(u, 4);
+    s_out("SOCK-UQ"); s_kv("a", a); s_kv("b", b); s_kv("c", c); s_kv("d", d); s_nl();
+    if (a == 1 && b == 1 && c == 1 && d == 1) { s_ok("SOCK-UDP-QUEUE-OK"); } else { s_fail("UDP-QUEUE", a + b * 10 + c * 100 + d * 1000); }
+    var e = s_urecv(u, &s_ub, 64, 0);
+    if (e == 0) { s_ok("SOCK-UDP-QUEUE-FULL-DROPS-NEW-OK"); } else { s_fail("UDP-QUEUE-FULL", e); }
+    # round the ring: two in, one out, ten times; a short buffer cuts its datagram and not the next one
+    var bad = 0;
+    var k = 0;
+    q_send(5);
+    while (k < 10) {
+        q_send(1 + k % 5);
+        var want = 5;
+        if (k > 0) { want = 1 + (k - 1) % 5; }
+        if (q_take(u, want) != 1) { bad = bad + 1; }
+        k = k + 1;
+    }
+    q_send(3);
+    var cut = s_urecv(u, &s_ub, 2, 0);
+    if (bad == 0 && cut == 2 && q_take(u, 3) == 1) { s_ok("SOCK-UDP-QUEUE-WRAPS-OK"); } else { s_fail("UDP-QUEUE-WRAPS", bad * 100 + cut); }
+    q_send(4); q_send(2); q_send(3);
+    var f = q_take(u, 4);                                            # its poll brings all three in: two are queued now
+    s_uunbind(u);
+    var u2 = s_ubind(7190);
+    var g = s_urecv(u2, &s_ub, 64, 0);
+    if (f == 1 && u2 >= 0 && g == 0) { s_ok("SOCK-UDP-QUEUE-UNBIND-DROPS-OK"); } else { s_fail("UDP-QUEUE-UNBIND", g); }
+    if (u2 >= 0) { s_uunbind(u2); }
+    return 0;
+}
+
 fn main(): i64 {
     s_ok("SOCKOWN-ALIVE");
     S_NIP = syscall(61, 0, 0, 0, 0);
@@ -348,6 +397,7 @@ fn main(): i64 {
     ph_held();
     ph_0();
     ph_lo();
+    ph_q();
     var l = s_listen(7070);
     if (l < 0) { s_pre("L7070", l); }
     else {

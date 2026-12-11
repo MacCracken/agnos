@@ -15,6 +15,9 @@
 #        held; the peer's FIN wakes EPOLLIN|EPOLLRDHUP; a peer reset wakes EPOLLERR|EPOLLHUP with no interest bit.
 #   B1/B2/B3 a 512 KB send: #109 no-wait + an EPOLLOUT wait per segment / #48 blocking / #109 + #44 (agora 1.13.2).
 #   S1   ONE process: a client A that never reads (#109 no-wait while EPOLLOUT says so) beside an echo client B.
+#   LIFE (1.57.20) the watch list goes with the last fd that names it: 20,000 instances grown past 8 watches and closed
+#        leave free RAM where it was; a list a child inherited outlives the parent's growth and close, is still the
+#        child's watches afterwards, and goes when the child exits.
 # The driver ALWAYS ends `EPW-DONE` and exits 0 (a non-zero exit drops kybernet into the emergency shell).
 
 # Module-scope `var X[N]` is N u64 = 8N BYTES.
@@ -430,6 +433,59 @@ fn ph_net() {
     return 0;
 }
 
+# ═══ LIFE — issue 2026-11-09-an-epoll-instance-is-never-freed-so-short-lived-ones-run-the-heap-dry ═══
+var sinf[5];            # 40 B: sysinfo#35's record (+16 = free RAM bytes)
+fn free_ram() { if (syscall(35, &sinf, 40, 0, 0) != 0) { return 0 - 1; } return load64(&sinf + 16); }
+# n instances, each watching `t` nine times (the ninth moves the list from 128 bytes to 2 KB), each closed. The number made.
+fn ep_churn(n, t) {
+    var k = 0;
+    while (k < n) {
+        var e = ep_new();
+        if (e < 0) { return k; }
+        var w = 0;
+        while (w < 9) { syscall(20, e, 1, t, 0); w = w + 1; }
+        syscall(6, e, 0, 0, 0);
+        k = k + 1;
+    }
+    return k;
+}
+fn ph_life() {
+    var t = syscall(22, 0, 0, 0, 0);                                # a timerfd nobody armed reads ready
+    ep_churn(200, t);                                               # the heap has its pages after this
+    var f0 = free_ram();
+    var n = ep_churn(20000, t);
+    var f1 = free_ram();
+    o_out("EPW-LIFE"); o_kv("made", n); o_kv("lost", f0 - f1); o_nl();
+    if (n == 20000 && f0 > 0 && f0 - f1 < 65536) { o_out("EPW-LIFE-OK\n"); }
+
+    # A list two processes name. One watch; the child inherits it; the parent grows its own copy and closes it.
+    var bad = 0;
+    var r = 0;
+    while (r < 50) {
+        var ep = ep_new();
+        syscall(20, ep, 1, t, 0);
+        var pid = syscall(96, 0, 0, 0, 0);
+        if (pid == 0) {
+            sleep(20);
+            var h = 0;                                              # take any block that was freed too early
+            while (h < 8) { var x = ep_new(); syscall(20, x, 1, 1, 0); h = h + 1; }
+            var got = ep_wait(ep, 8, 0);
+            if (got == 1 && ev_mask(0) == 1 && ev_data(0) == t) { syscall(0, 0, 0, 0, 0); }
+            syscall(0, 9, 0, 0, 0);                                 # exits with nine instances open
+        }
+        var w = 0;
+        while (w < 8) { syscall(20, ep, 1, t, 0); w = w + 1; }
+        syscall(6, ep, 0, 0, 0);
+        if (pid < 0) { bad = bad + 1; } elif (reap(pid) != 0) { bad = bad + 1; }
+        r = r + 1;
+    }
+    var f2 = free_ram();
+    o_out("EPW-LIFE-SHARED"); o_kv("bad", bad); o_kv("lost", f1 - f2); o_nl();
+    if (bad == 0 && f1 - f2 < 65536) { o_out("EPW-LIFE-SHARED-OK\n"); }
+    syscall(6, t, 0, 0, 0);
+    return 0;
+}
+
 fn driver() {
     var i = 0;
     while (i < 4096) { store8(&pat + i, (i * 7 + 3) & 0xFF); i = i + 1; }
@@ -437,6 +493,7 @@ fn driver() {
     o_out("EPW-START"); o_kv("netip", NET_IP); o_kv("us", us()); o_nl();
     ph_cap();
     ph_tmo();
+    ph_life();
     ph_k(1, 12);
     ph_k(2, 10);
     ph_k(3, 14);

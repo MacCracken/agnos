@@ -1,0 +1,17 @@
+[package]
+name = "bootk"
+version = "0.1.0"
+description = "agnos 1.57.20 ring-3 exerciser for boot_kernel#116: reads the boot state, installs the kernel in /new, tries what must be refused. Seeded as /bin/agnsh by scripts/smoke/esp-trial-smoke.sh, which tells it what to do in /do."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.18"
+
+[build]
+src = "bootk.cyr"
+output = "build/bootk"
+
+# AGNOS ONLY — build with `cyrius build --agnos bootk.cyr build/bootk`.
+[deps]
+# The FULL closure, transitives included (the tests/sock / tests/fork closure: alloc -> atomic, fnptr, poison).
+stdlib = ["syscalls", "alloc", "atomic", "fnptr", "poison"]

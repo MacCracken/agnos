@@ -1,0 +1,84 @@
+# bootk — the RING-3 half of the trial-kernel smoke: boot_kernel#116 and the rules around it (agnos 1.57.20).
+#
+# Issue: 2026-12-10-the-boot-partition-is-read-only-so-ark-cannot-install-a-kernel. Contract: gnoboot
+# docs/standards/handoff-protocol.md § 9. Seeded as /bin/agnsh by scripts/smoke/esp-trial-smoke.sh, so it is the first
+# program, and its clean end is one of the two things that confirm a trial kernel (kybernet -> esp_confirm).
+# /do holds one letter for each thing to do, in order:
+#   i  install the kernel in /new              n  install /notes, which is no kernel (it must be refused)
+#   w  open /mnt/fat/boot/t.txt for writing    r  install through fds and operations that are no good
+#   p  wait for input on the console with a 1 s limit: the OTHER thing that confirms (the read itself returns nothing)
+#   h  print BOOTK-HANG and sleep for good (the smoke pulls the power)
+#   x  end with exit 3 (kybernet goes to the emergency shell: no confirm)
+# Every answer is one line, `BOOTK <what> <value>`; the state (op 0) is printed first and after each step.
+# Raw `syscall(N, a1, a2, a3, a4)` with explicit zeros (a 3-argument call passes a garbage r10).
+
+var k_lb[16];            # 128 B the output line (module scope: 8N BYTES)
+var K_LN = 0;
+var k_do[4];             # 32 B
+var k_rb[8];             # 64 B
+
+fn k_flush() { if (K_LN > 0) { syscall(1, 1, &k_lb, K_LN, 0); } K_LN = 0; return 0; }
+fn k_putc(ch) { store8(&k_lb + K_LN, ch); K_LN = K_LN + 1; if (ch == 10 || K_LN > 120) { k_flush(); } return 0; }
+fn k_out(s) { var i = 0; while (load8(s + i) != 0) { k_putc(load8(s + i)); i = i + 1; } return 0; }
+fn k_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { k_putc(45); n = 0 - n; }
+    if (n == 0) { k_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; k_putc(load8(&b + i)); }
+    return 0;
+}
+fn k_say(what, v) { k_out("BOOTK "); k_out(what); k_out(" "); k_num(v); k_out("\n"); return 0; }
+fn k_len(s) { var n = 0; while (load8(s + n) != 0) { n = n + 1; } return n; }
+fn k_open(p, fl) { return syscall(7, p, k_len(p), fl, 0); }
+fn k_state() { return k_say("state", syscall(116, 0, 0, 0, 0)); }
+
+# Install the kernel in the file p. The fd is read a little first: its position must survive the call.
+fn k_install(p) {
+    var fd = k_open(p, 0);
+    if (fd < 0) { return 0 - 100; }
+    syscall(5, fd, &k_rb, 16, 0);
+    var r = syscall(116, 1, fd, 0, 0);
+    if (syscall(58, fd, 0, 1, 0) != 16) { k_say("position", 0 - 1); }
+    syscall(6, fd, 0, 0, 0);
+    return r;
+}
+
+fn main(): i64 {
+    k_out("BOOTK-ALIVE\n");
+    k_state();
+    var fd = k_open("/do", 0);
+    var n = 0;
+    if (fd >= 0) { n = syscall(5, fd, &k_do, 31, 0); syscall(6, fd, 0, 0, 0); }
+    var code = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(&k_do + i);
+        if (c == 105) { k_say("install", k_install("/new")); k_state(); }
+        if (c == 110) { k_say("install-notes", k_install("/notes")); k_state(); }
+        if (c == 119) {
+            k_say("esp-open-write", k_open("/mnt/fat/boot/t.txt", 0x301));
+            k_say("esp-unlink", syscall(30, "/mnt/fat/boot/agnos", 19, 0, 0));
+            k_say("esp-rename", syscall(31, "/mnt/fat/boot/agnos", 19, "/mnt/fat/boot/x", 15));
+        }
+        if (c == 114) {
+            k_say("bad-op", syscall(116, 7, 0, 0, 0));
+            k_say("bad-fd", syscall(116, 1, 31, 0, 0));
+            k_say("huge-fd", syscall(116, 1, 1 << 40, 0, 0));
+            k_say("console-fd", syscall(116, 1, 1, 0, 0));
+            var dfd = k_open("/", 0x800);
+            k_say("dir-fd", syscall(116, 1, dfd, 0, 0));
+            syscall(6, dfd, 0, 0, 0);
+        }
+        if (c == 112) { syscall(5, 0, &k_rb, 8, 1); k_state(); }        # a4 = 1: do not block
+        if (c == 104) { k_out("BOOTK-HANG\n"); while (1) { syscall(41, 1000, 0, 0, 0); } }
+        if (c == 120) { code = 3; }
+        i = i + 1;
+    }
+    k_out("BOOTK-DONE\n");
+    return code;
+}
+
+fn _entry(): i64 { var rc = main(); syscall(0, rc, 0, 0, 0); return 0; }
+_entry();

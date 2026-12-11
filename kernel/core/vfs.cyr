@@ -316,6 +316,12 @@ fn proc_destroy_fd_table_held(pid, do_flush) {
             ktag_clear(base, 32);
             pipe_buf_put(pb2);
         }
+        if (btag == VFS_EPOLL) {                     # 1.57.20: its watch list, for both do_flush values
+            var el2 = kpayload(base, 2);
+            var ec2 = kpayload(base, 1);
+            ktag_clear(base, 32);
+            ep_list_put(el2, ec2);
+        }
         fd = fd + 1;
     }
     # Detach BEFORE the free, still under the lock: a concurrent pipe_buf_referenced (also under fs_lock)
@@ -1226,12 +1232,14 @@ fn vfs_write(fd_idx, buf, count) {
 # only places a pipe reference can live.)
 
 # Does ANY fd slot anywhere still name `buf` as its pipe buffer? -> 1 / 0. Caller holds fs_spin_lock.
-fn pipe_buf_referenced(buf) {
+fn pipe_buf_referenced(buf) { return fd_heap_referenced(VFS_PIPE, buf); }
+# The scan itself: a slot of type `tag` whose payload[2] is the heap block `buf`. Pipes, and since 1.57.20 epoll lists.
+fn fd_heap_referenced(tag, buf) {
     if (buf == 0) { return 0; }
     var rg = 0;
     while (rg < 32) {
         var rgb = &vfs_table + rg * 32;
-        if (ktag(rgb) == VFS_PIPE) {
+        if (ktag(rgb) == tag) {
             if (kpayload(rgb, 2) == buf) { return 1; }
         }
         rg = rg + 1;
@@ -1244,7 +1252,7 @@ fn pipe_buf_referenced(buf) {
                 var rf = 0;
                 while (rf < 32) {
                     var rfb = rt + rf * 32;
-                    if (ktag(rfb) == VFS_PIPE) {
+                    if (ktag(rfb) == tag) {
                         if (kpayload(rfb, 2) == buf) { return 1; }
                     }
                     rf = rf + 1;
@@ -1264,6 +1272,24 @@ fn pipe_buf_put(buf) {
     if (buf == 0) { return 0; }
     if (pipe_buf_referenced(buf) != 0) { return 0; }
     kfree_sized(buf, 4096);
+    return 1;
+}
+
+# ⭐ 1.57.20 — AN EPOLL INSTANCE'S WATCH LIST, THE SAME WAY (issue 2026-11-09-an-epoll-instance-is-never-freed-so-short-
+# lived-ones-run-the-heap-dry, from taar). vfs_fd_inherit copies a VFS_EPOLL slot into a child like any other, so two
+# processes' slots can name one list, and until 1.57.20 no path freed one: an epoll_create#19 / close#6 loop in any
+# process took the whole kernel heap in 18 s, and it never came back. Free `list` (of `cap` 16-byte watches) iff no slot
+# anywhere names it. The caller has ALREADY cleared or repointed its own slot and holds fs_spin_lock: the pipe rules above,
+# word for word. `cap` comes from that slot; a list never changes size (ep_grow makes a new one), so every slot that names
+# it has the same.
+# A WAITER KEEPS ITS LIST. epoll_wait#21 reads the list through its own slot for as long as it waits, a process cannot
+# close a slot while it is inside a syscall, and its table is destroyed only after it is dead (proc_reap): the slot is
+# there, so the scan finds it. Returns 1 if it freed.
+fn ep_list_put(list, cap) {
+    if (list == 0) { return 0; }
+    if (fd_heap_referenced(VFS_EPOLL, list) != 0) { return 0; }
+    if (cap < 8) { cap = 8; }                        # ep_cap's rule for a slot older than the capacity word
+    kfree_sized(list, cap * 16);
     return 1;
 }
 
@@ -1541,6 +1567,13 @@ fn vfs_close_inner(fd_idx) {
         # 1.57.8: a closed write end may be the last — its blocked readers re-check (EOF). 1.57.9 (PIPEW): msk ~1 wakes
         # BOTH keys (pipe_key and pipe_wkey) — a closed READ end may be the last, and its blocked writers re-check (EPIPE).
         wq_wake_m(pipe_key(pb), 0 - 2);
+    }
+    # 1.57.20: an epoll instance, the same way — this slot first, then the list if no other slot names it.
+    if (ktag(base) == VFS_EPOLL) {
+        var el = kpayload(base, 2);
+        var ec = kpayload(base, 1);
+        ktag_clear(base, 32);
+        ep_list_put(el, ec);
     }
     # 1.49.4 tear down the TCP conn. 1.57.7 (S5): only for its owner (or a kernel-owned conn) — a non-owner
     # closing its inherited copy of an owned conn is a no-op release, like pipes; the fd slot is cleared anyway.

@@ -25,6 +25,11 @@
 #             block group is 8 MiB, so one file spans several
 #   ext4-1k   the same geometry with checksums, the journal and uninitialised block groups
 # The 1 KiB lanes run fewer of the size and shipped-file steps; the 4 KiB ones have them all.
+# DIRECTORY LANES (`--dirs`, or by name: "dir-ext2 dir-ext4 dir-ext4-1k"), issue 2026-12-10-a-directory-with-extents-
+# cannot-take-names-past-its-blocks: a directory mkfs made and one agnos made each take 600 names of 105 characters (far
+# past one block, and past the 12 a directory used to stop at), lose them again and are removed; and a directory Linux
+# indexed (`e2fsck -D`; in dir-ext4-1k with a second level of index) is changed without harm, in place and by a move.
+# 1.57.19 fails them.
 # Env: BIGFILE_LANES; BIGFILE_SMP (default 4 for the ext4 lane's and 1 for the others; one number = every lane);
 #      BIGFILE_KERNEL=<plain kernel> boots a prebuilt one (the falsification hook: 1.57.19 fails this smoke);
 #      QEMU_TIMEOUT (a boot, default 180), QEMU_TRIES, SMOKE_KVM=0.
@@ -32,6 +37,7 @@
 # Exit 0 = every check of every lane PASSED; 1 = any FAIL; 2 = a boot never booted (firmware VOID) and nothing failed.
 # Builds its own kernel and leaves that PLAIN build in build/agnos.
 set -u
+[ "${1:-}" = "--dirs" ] && BIGFILE_LANES="${BIGFILE_LANES:-dir-ext2 dir-ext4 dir-ext4-1k}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/scripts/smoke/lib/qemu-dwell.sh"
 . "$ROOT/scripts/smoke/lib/ring3-seed.sh"
@@ -141,8 +147,69 @@ holds()    { if _o="$(python3 "$HOST" same "$FS" "$@")"; then ok "$P on the medi
 holds_at() { if _o="$(python3 "$HOST" at "$FS" "$@")"; then ok "$P on the medium $_o"; else bad "$P on the medium $_o"; fi; }
 gone()     { if debugfs -R "stat $1" "$FS" 2>/dev/null | grep -q "Inode:"; then bad "$P $1 is still there"; else ok "$P $1 is gone"; fi; }
 
+# seed_names <dir> <from> <to>: the host's copy of tests/bigfile's names.
+seed_names() {
+    mkdir -p "$1"
+    _pre="$(printf 'm%.0s' $(seq 1 100))"
+    _k="$2"; while [ "$_k" -lt "$3" ]; do printf x > "$1/$_pre$(printf %05d "$_k")"; _k=$((_k + 1)); done
+}
+# names_are <dir> <count>: what debugfs lists there. flag_is <dir> <0|1>: the hash-index flag, 0x1000.
+names_are() {
+    # `ls -p` is /inode/mode/uid/gid/name/size/. A removed name at the head of a block is still listed, with inode 0.
+    _c="$(debugfs -R "ls -p $1" "$FS" 2>/dev/null | grep -cE '^/[1-9][0-9]*/.*/m{100}[0-9]{5}/')"
+    [ "$_c" = "$2" ] && ok "$P on the medium $1 has $2 names" || bad "$P on the medium $1 has $_c names, want $2"
+}
+indexed() { [ $(( $(debugfs -R "stat $1" "$FS" 2>/dev/null | grep -oE 'Flags: 0x[0-9a-f]+' | head -1 | cut -c8-) & 0x1000 )) != 0 ]; }
+
+dir_lane() {
+    IX=0
+    seed_names "$SEED/lx" 90000 90035                       # one 4 KiB block, all but full
+    if [ "$KIND" = ext4 ]; then                             # ext2's lane has no dir_index
+        IX=200; [ "$BS" = 1024 ] && IX=1500                 # 1,500 names are 167 blocks of 1 KiB: an index of two levels
+        seed_names "$SEED/ix" 80000 $((80000 + IX)); seed_names "$SEED/iy" 80000 $((80000 + IX))
+    fi
+    lane_image "$KIND" "$BS" "$MIB" || { echo "  ERROR: image for lane $LANE"; exit 1; }
+    if [ "$IX" != 0 ]; then
+        e2fsck -fyD "$RW" > "$LW/index.log" 2>&1; look; P="[$LANE]"
+        if indexed /ix && indexed /iy; then ok "$P /ix and /iy are hash-indexed ($IX names each)"; else bad "$P e2fsck -D did not index /ix and /iy"; fi
+    fi
+    step "boot" "l /lx=35" || return 0
+    fsck_clean "untouched"; FREE0="$(free_blocks)"
+
+    # ── a directory mkfs made (extents on ext4), filled, emptied, removed ──
+    step "fill a shipped directory" "n /lx 0 600=600" "l /lx=635" || return 0
+    names_are /lx 635; fsck_clean "with 600 more names"
+    step "empty it" "k /lx 0 600=600" "l /lx=35" "n /lx 100 101=1" "k /lx 100 101=1" || return 0
+    names_are /lx 35; fsck_clean "afterwards"
+    step "remove it" "k /lx 90000 90035=35" "d /lx=0" || return 0
+    gone /lx; fsck_clean "after the rmdir"
+    _f="$(free_blocks)"; [ "$_f" = $((FREE0 + 36)) ] || [ "$BS" != 4096 ] && ok "$P its files and all its blocks came back ($_f free)" || bad "$P $_f blocks free, want $((FREE0 + 36))"
+
+    # ── one agnos made (indirect, past the 12 direct blocks on both block sizes) ──
+    before="$(free_blocks)"
+    step "fill a directory agnos made" "m /t/mk=0" "n /t/mk 0 600=600" "l /t/mk=600" || return 0
+    names_are /t/mk 600; fsck_clean "with 600 names"
+    step "remove that one" "k /t/mk 0 600=600" "d /t/mk=0" || return 0
+    gone /t/mk; fsck_clean "after the rmdir"
+    [ "$(free_blocks)" = "$before" ] && ok "$P every block came back ($before free)" || bad "$P free went $before -> $(free_blocks)"
+
+    # ── one Linux indexed ──
+    [ "$IX" = 0 ] && return 0
+    step "add to an indexed directory" "n /ix 0 3=3" "k /ix 80000 80001=1" "l /ix=$((IX + 2))" || return 0
+    names_are /ix $((IX + 2)); fsck_clean "afterwards"
+    if indexed /ix; then bad "$P /ix still says it is indexed"; else ok "$P /ix is a linear directory now"; fi
+    step "move an indexed directory" "r /iy /t/iy=0" "l /t/iy=$IX" "n /t/iy 0 60=60" || return 0
+    names_are /t/iy $((IX + 60)); fsck_clean "afterwards"
+    e2fsck -fyD "$RW" > "$LW/index2.log" 2>&1; look; fsck_clean "once e2fsck -D has indexed them again"
+    step "remove names from an indexed one" "k /t/iy 80000 80100=100" "l /t/iy=$((IX - 40))" || return 0
+    names_are /t/iy $((IX - 40)); fsck_clean "afterwards"
+}
+
 for LANE in ${BIGFILE_LANES:-ext2 ext4 ext2-1k ext4-1k}; do
     case "$LANE" in
+        dir-ext2)    KIND=ext2; BS=4096; MIB=56; SMP=1 ;;
+        dir-ext4)    KIND=ext4; BS=4096; MIB=56; SMP=4 ;;
+        dir-ext4-1k) KIND=ext4; BS=1024; MIB=56; SMP=1 ;;
         ext2)    KIND=ext2; BS=4096; MIB=95;  SMP=1 ;;
         ext4)    KIND=ext4; BS=4096; MIB=127; SMP=4 ;;
         ext2-1k) KIND=ext2; BS=1024; MIB=56;  SMP=1 ;;
@@ -159,6 +226,7 @@ for LANE in ${BIGFILE_LANES:-ext2 ext4 ext2-1k ext4-1k}; do
     LW="$WORK/$LANE"; SEED="$LW/seed"; mkdir -p "$SEED/bin" "$SEED/t" "$SEED/ship" "$SEED/keep"
     STEP_N=0
     cp "$ROOT/tests/bigfile/build/bigfile" "$SEED/bin/agnsh"
+    case "$LANE" in dir-*) dir_lane; [ "$fail" = 0 ] && rm -f "$IMG" "$FS"; continue ;; esac
     printf 'the directory an AO_TRUNC open must not empty\n' > "$SEED/keep/f"
     for i in 1 2 3; do
         python3 "$HOST" gen "$SEED/ship/big$i"   6291456 $((10 + i))
@@ -223,7 +291,12 @@ for LANE in ${BIGFILE_LANES:-ext2 ext4 ext2-1k ext4-1k}; do
     step "fill the disk" "f /t/fill 10=?" || continue
     if [ "${RET:-0}" -gt 6291456 ] 2>/dev/null; then ok "$P the disk took $RET bytes"; else bad "$P the disk took '$RET' bytes"; fi
     holds /t/fill "${RET:-0}" 10; fsck_clean "on the full disk"
-    step "empty it" "u /t/fill=0" || continue
+    # Creates on the full disk: they work until /t needs another block, and the one that is refused leaves nothing.
+    step "create on the full disk" "n /t 0 500=?" "m /t/nodir=-1" || continue
+    _n="$(strings "$LOG" | sed -n 's/^.*BIG 1 n ret=//p' | head -1)"
+    if [ "${_n:-0}" -gt 0 ] && [ "${_n:-0}" -lt 500 ]; then ok "$P $_n creates worked, then one was refused"; else bad "$P '$_n' creates worked, want 1-499"; fi
+    fsck_clean "after the refusals"
+    step "empty it" "k /t 0 500=$_n" "u /t/fill=0" || continue
     fsck_clean "after the delete"; free_is 0 "every block came back"
 
     # ── the files mkfs put there: indirect on ext2, extent files on ext4 ──

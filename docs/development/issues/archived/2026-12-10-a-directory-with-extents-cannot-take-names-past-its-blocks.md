@@ -1,6 +1,13 @@
 # 2026-12-10 — A directory Linux made cannot take names past its existing blocks
 
-**Status:** 🟡 **OPEN** — found while fixing
+**Status:** ✅ **RESOLVED in agnos 1.57.20** (2026-12-11, all three asks). `ext2_dir_insert` appends through the map the
+directory has, and the 12-block stop is gone. Gate: `ext2-bigfile-smoke.sh --dirs` (600 names of 105 bytes into a directory
+`mkfs` made and into one agnos made, on ext2 and ext4 with 4 KiB blocks and ext4 with 1 KiB, emptied and removed again);
+1.57.19 fails it. **Found with it and fixed:** (1) a directory Linux had hash-indexed was written over: the first name
+agnos added went into the room where the index lives, and `e2fsck` called its root node invalid. Such a directory is made
+linear first now (`ext2_dir_unindex`, what Linux's own ext2 does). (2) A create refused at its last step (a full
+directory, a full disk) left its inode on disk with one link and no name. (3) `i_links_count` stops at 65,000, now that a
+directory can hold enough subdirectories to wrap its 16 bits. Found while fixing
 [`2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.md`](2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.md).
 **Checked against:** 1.57.19 plus that fix (the code involved is unchanged by it), under QEMU + KVM.
 **Severity:** medium. On the AGNOS disk image `/`, `/bin`, `/etc` and `/share` are all such directories, one 4 KiB block

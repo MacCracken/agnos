@@ -39,7 +39,9 @@ fn ntp_sync(server_ip) {
     store8(&req, 0x1B);            # LI=0 VN=3 Mode=3 (client)
 
     var rbuf[64];
-    udp_recv_from(ntp_listener, &rbuf, 64, 0, 0);   # drain any stale datagram
+    for (var dr = 0; dr < UDP_QDEPTH; dr = dr + 1) {   # drop what an earlier sync left queued (bounded)
+        if (udp_recv_from(ntp_listener, &rbuf, 64, 0, 0) <= 0) { break; }
+    }
     udp_send_from(net_ip, server_ip, NTP_CLIENT_PORT, 123, &req, 48);
 
     var result = 0 - 1;

@@ -213,8 +213,10 @@ fn dns_resolve(host, host_len, out_ip) {
     if (qlen < 0) { return 0 - 1; }
 
     var rbuf[512];
-    # Drain any stale datagram in the single-slot listener buffer first.
-    udp_recv_from(dns_listener, &rbuf, 512, 0, 0);
+    # Drop whatever is still queued from an earlier query (1.57.20: a queue; bounded, so a flood cannot hold us here).
+    for (var dr = 0; dr < UDP_QDEPTH; dr = dr + 1) {
+        if (udp_recv_from(dns_listener, &rbuf, 512, 0, 0) <= 0) { break; }
+    }
 
     udp_send_from(net_ip, server, DNS_CLIENT_PORT, 53, &qbuf, qlen);
 

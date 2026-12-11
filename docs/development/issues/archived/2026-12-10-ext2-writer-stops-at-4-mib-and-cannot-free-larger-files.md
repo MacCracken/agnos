@@ -1,8 +1,8 @@
 # 2026-12-10 — The ext2 writer stops at 4 MiB a file, and cannot free a larger one
 
-**Status:** 🟢 **FIXED 2026-12-10, not released** (CHANGELOG `[Unreleased]`; not run on iron). All four asks are done, and
-extent files with them: they are freed whole, at every depth. What is still limited is under "Outcome" below. Archive this
-file at the release that ships it. Filed from ark and takumi (2026-12-10).
+**Status:** ✅ **RESOLVED in agnos 1.57.20** (2026-12-11; not run on iron). All four asks are done, and extent files with
+them: they are freed whole, at every depth. What is still limited is under "Outcome" below. Filed from ark and takumi
+(2026-12-10).
 **Checked against:** agnos **aef48206** (1.57.19), built with `ARK_INSTALL_SELFTEST=1`, and **ark 1.5.4** built with
 `--agnos`, under QEMU + KVM, `-m 1G`, on a 4 KiB-block ext2 root from `mkfs.ext2`.
 **Severity:** high.
@@ -59,10 +59,10 @@ roadmap already has a row for their blocks leaking in the same way.
 
 The first two belong together: a kernel that writes such files and cannot free them would lose more space than today.
 
-## Outcome (2026-12-10)
+## Outcome (2026-12-11)
 
 The sections above describe 1.57.19 and are left as filed. The code is `kernel/core/ext2.cyr`; the rules it keeps are in
-[`docs/architecture/ext2-block-maps.md`](../../architecture/ext2-block-maps.md); the smoke is
+[`docs/architecture/ext2-block-maps.md`](../../../architecture/ext2-block-maps.md); the smoke is
 `scripts/smoke/ext2-bigfile-smoke.sh`, a sweep row.
 
 | Ask | Done |
@@ -89,4 +89,5 @@ byte right on the host.
 - The extended-attribute block of a deleted file was lost.
 
 **Still limited:** holes in extent files cannot be filled, and an extent file stops at one index block of leaves (115,600
-extents on 4 KiB blocks); a directory with extents cannot grow; the superblock is written as two sectors.
+extents on 4 KiB blocks). (A directory with extents could not grow either: fixed in the same release,
+[`2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks.md`](2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks.md).)

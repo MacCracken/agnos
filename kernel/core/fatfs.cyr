@@ -50,6 +50,7 @@ fn fat_blk_read_sectors(sector, count, buf) {
 # partition-relative sectors from buf to `sector` in ONE backend call (blk_write_sectors_on): on NVMe
 # a <=4 KB run is a single multi-LBA command, a larger run bounces per-sector (no regression).
 fn fat_blk_write_sectors(sector, count, buf) {
+    if (fat_write_refused() == 1) { return 0 - 1; }      # 1.57.20: the ESP guard below covered single sectors only
     return blk_write_sectors_on(fat_backend, fat_partition_first_lba + sector, count, buf);
 }
 
@@ -65,10 +66,18 @@ fn fat_blk_write_sectors(sector, count, buf) {
 # disk touch. `FAT_ALLOW_ESP_WRITE` overrides it for the QEMU write-smoke,
 # whose ESP image is a throwaway test volume. On iron (built without the
 # override) the boot ESP is read-only and the burn targets a data volume.
+# ⭐ 1.57.20: agnos DOES write to the boot ESP now, but not through here: core/esp.cyr installs and confirms kernels with
+# its own code, by fixed names (boot_kernel#116). This driver's answer stays no, and fat_write_refused says so early
+# enough for open#7 to refuse: until 1.57.20 a write to the mounted ESP was accepted into the fd's buffer and lost when
+# close#6 tried to flush it, and `echo hi > /mnt/fat/boot/t.txt` looked as if it had worked.
+#ifdef FAT_ALLOW_ESP_WRITE
+fn fat_write_refused() { return 0; }
+#endif
+#ifndef FAT_ALLOW_ESP_WRITE
+fn fat_write_refused() { if (fat_on_esp == 1) { return 1; } return 0; }
+#endif
 fn fat_blk_write(sector, buf) {
-    #ifndef FAT_ALLOW_ESP_WRITE
-    if (fat_on_esp == 1) { return 0 - 1; }
-    #endif
+    if (fat_write_refused() == 1) { return 0 - 1; }
     return blk_write_on(fat_backend, fat_partition_first_lba + sector, buf);
 }
 

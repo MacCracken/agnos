@@ -706,10 +706,11 @@ fn ext2_write_superblock() {
     if (ext2_csum_on != 0) {
         ext2_store32_le(&ext2_sb_buf, 0x3FC, ext2_sb_csum_compute());
     }
-    var base = ext2_partition_first_lba + 2;
-    if (ext2_blk_write(base,     &ext2_sb_buf)       != 0) { return 0 - 1; }
-    if (ext2_blk_write(base + 1, &ext2_sb_buf + 512) != 0) { return 0 - 1; }
-    return 0;
+    # 1.57.20 — BOTH SECTORS IN ONE COMMAND. Two single-sector writes left a moment when the first held new counts and the
+    # second, with s_checksum at its end, the old sum: 45 of 211 power cuts replayed through one rewrite and one delete fell
+    # there, and e2fsck then starts from a backup superblock. A device that takes one command of 1 KB takes it whole in
+    # practice (NVMe promises it when AWUPF >= 1); a backend without multi-sector writes still sends two.
+    return blk_write_sectors_on(ext2_backend, ext2_partition_first_lba + 2, 2, &ext2_sb_buf);
 }
 
 # === s_state dirty/clean + sync (WRITE arc 1.33.3 — bite 4, cycle close)
@@ -2699,11 +2700,17 @@ fn ext2_dir_tail_stamp(dirbuf, dir_ino, dir_gen) {
 
 # Write a dirent record { inode, rec_len, name_len, file_type, name } into
 # buf at byte offset `o`. ftype: 1=regular, 2=dir.
+# The file type of a new entry: 0 on a file system without the FILETYPE feature (incompat 0x2; a revision-0 one has none),
+# where that byte is the high half of name_len and e2fsck offers to clear anything else. 1.57.20; it was written always.
+fn ext2_ftype_byte(ftype) {
+    if ((ext2_sb_feature_incompat(&ext2_sb_buf) & 0x2) == 0) { return 0; }
+    return ftype;
+}
 fn ext2_dirent_write(buf, o, inode, rec_len, name, name_len, ftype) {
     ext2_store32_le(buf, o, inode);
     ext2_store16_le(buf, o + 4, rec_len);
     store8(buf + o + 6, name_len);
-    store8(buf + o + 7, ftype);
+    store8(buf + o + 7, ext2_ftype_byte(ftype));
     var i = 0;
     while (i < name_len) { store8(buf + o + 8 + i, load8(name + i)); i = i + 1; }
     return 0;
@@ -2756,11 +2763,55 @@ fn ext2_dir_try_insert(child_ino, name, name_len, ftype, needed) {
     return 0;
 }
 
+# A HASH-INDEXED DIRECTORY BECOMES A LINEAR ONE BEFORE agnos CHANGES IT. ext2_inode_buf holds its inode. Returns 0 / -1.
+#
+# Linux gives a directory an index (i_flags INDEX_FL, 0x1000) when it outgrows one block. Block 0 then holds "." and "..",
+# and the index sits in the slack behind "..", where a driver that knows no index sees free room; further index nodes
+# look like one empty entry filling their block. Until 2026-12-10 ext2_dir_insert took that room and wrote a name over the
+# index: e2fsck called the root node invalid, and a name put in a leaf was in the wrong hash range besides. Measured on a
+# 120-entry directory indexed by `e2fsck -D`.
+# The layout is made for this way out: without the flag the same blocks are a valid linear directory. Linux ext2, which
+# has no index either, clears the flag on every change (ext2_commit_chunk / ext2_add_link: `i_flags &= ~EXT2_BTREE_FL`).
+# With metadata_csum one thing more is needed: an index block ends in an index checksum where a linear one ends in a
+# 12-byte checksum entry, so those blocks are written out as linear ones.
+# The flag goes first. Without metadata_csum that one write is the whole change; with it, a cut before the last block
+# leaves blocks with a missing checksum entry, which e2fsck adds. The index is lost until e2fsck -D, the names are not.
+fn ext2_dir_unindex(dir_ino) {
+    if ((ext2_inode_flags(&ext2_inode_buf) & 0x1000) == 0) { return 0; }
+    ext2_store32_le(&ext2_inode_buf, 32, ext2_inode_flags(&ext2_inode_buf) & (0xFFFFFFFF ^ 0x1000));
+    if (ext2_put_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
+    if (ext2_csum_on == 0) { return 0; }
+
+    var nblocks = ext2_inode_size_lo(&ext2_inode_buf) / ext2_blocksize;
+    var dir_gen = ext2_load32_le(&ext2_inode_buf, 100);
+    var lim = ext2_dir_limit();
+    var lb = 0;
+    while (lb < nblocks) {
+        var phys = ext2_logical_to_physical(&ext2_inode_buf, lb);
+        if (phys == 0 - 1) { return 0 - 1; }
+        if (phys != 0) {
+            if (ext2_read_block(phys, &ext2_dir_buf) != 0) { return 0 - 1; }
+            var head = 0 - 1;                            # the entry that takes the rest of the block; -1: a leaf, kept
+            if (lb == 0) { head = 12; }                  # ".." follows the 12 bytes of "."
+            elif (ext2_load32_le(&ext2_dir_buf, 0) == 0 && ext2_load16_le(&ext2_dir_buf, 4) == ext2_blocksize) { head = 0; }
+            if (head >= 0) {
+                ext2_store16_le(&ext2_dir_buf, head + 4, lim - head);
+                memset(&ext2_dir_buf + head + 12, 0, ext2_blocksize - head - 12);
+                ext2_dir_tail_stamp(&ext2_dir_buf, dir_ino, dir_gen);
+                if (ext2_write_block(phys, &ext2_dir_buf) != 0) { return 0 - 1; }
+            }
+        }
+        lb = lb + 1;
+    }
+    return 0;
+}
+
 # Insert a dirent into a directory. Returns 0 / -1.
 fn ext2_dir_insert(dir_ino, name, name_len, child_ino, ftype) {
     if (ext2_write_ok == 0) { return 0 - 1; }
     if (ext2_get_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) != 0x4000) { return 0 - 1; }
+    if (ext2_dir_unindex(dir_ino) != 0) { return 0 - 1; }
 
     var needed = ext2_round4(8 + name_len);
     var dir_size = ext2_inode_size_lo(&ext2_inode_buf);
@@ -2783,11 +2834,15 @@ fn ext2_dir_insert(dir_ino, name, name_len, child_ino, ftype) {
         lb = lb + 1;
     }
 
-    # 2. no slack anywhere — append a fresh dir block (direct only; an
-    #    indirect-block dir append is deferred — base-stage dirs are tiny)
-    if (nblocks >= 12) { return 0 - 1; }
+    # 2. no slack anywhere — append a fresh dir block, through whichever map the directory has: a directory agnos made is
+    #    indirect, one from mkfs.ext4 -d or Linux has extents. (Until 2026-12-10 the second kind was refused here, so it
+    #    took names only until its blocks were full, and the first kind stopped at 12 blocks.) i_size is 32 bits for a
+    #    directory here: the LARGEDIR feature's high half is not written.
+    if (dir_size + ext2_blocksize > 0x7FFFFFFF) { return 0 - 1; }
     ext2_bmap_alloc_count = 0;
-    var nb = ext2_bmap_alloc(&ext2_inode_buf, nblocks);
+    var nb = 0;
+    if ((ext2_inode_flags(&ext2_inode_buf) & 0x80000) != 0) { nb = ext2_extent_bmap_alloc(&ext2_inode_buf, nblocks, dir_ino); }
+    else                                                    { nb = ext2_bmap_alloc(&ext2_inode_buf, nblocks); }
     if (nb <= 0) { return 0 - 1; }
     var z = 0;
     while (z < ext2_blocksize) { store8(&ext2_dir_buf + z, 0); z = z + 1; }
@@ -2797,8 +2852,7 @@ fn ext2_dir_insert(dir_ino, name, name_len, child_ino, ftype) {
     if (ext2_csum_on != 0) { ext2_dir_tail_stamp(&ext2_dir_buf, dir_ino, dir_gen); }
     if (ext2_write_block(nb, &ext2_dir_buf) != 0) { return 0 - 1; }
     ext2_inode_set_size_lo(&ext2_inode_buf, dir_size + ext2_blocksize);
-    ext2_inode_set_blocks_lo(&ext2_inode_buf,
-      ext2_inode_blocks_lo(&ext2_inode_buf) + ext2_bmap_alloc_count * (ext2_blocksize / 512));
+    ext2_inode_add_blocks(&ext2_inode_buf, ext2_bmap_alloc_count);
     if (ext2_put_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     return 0;
 }
@@ -2862,6 +2916,15 @@ fn ext2_dir_remove(dir_ino, name, name_len) {
 # new inode number (>0) or -1. Order (doc § 3): alloc inode (bitmap+count)
 # → init inode → insert dirent; rolls back the inode if the dirent fails.
 fn ext2_create(dir_ino, name, name_len) { return ext2_create_m(dir_ino, name, name_len, 0x1A4); }
+
+# Take back an inode that was written but never got a name (its directory refused the entry: a full disk). It goes out
+# empty first, then its bit is freed. With the bit alone freed, as until 2026-12-10, the inode on disk still said one
+# link, and e2fsck reported an unattached inode for every refused create. Its blocks, if any, are the caller's to free.
+fn ext2_new_inode_drop(ino, is_dir) {
+    memset(&ext2_inode_buf, 0, ext2_inode_size);
+    ext2_put_inode(ino, &ext2_inode_buf);
+    return ext2_free_inode(ino, is_dir);
+}
 # ⭐ 1.57.18 — the same create with the PERMISSION BITS perm (0..07777: rwx for owner / group / other, plus S_ISUID
 # 04000, S_ISGID 02000, S_ISVTX 01000) — open#7's AO_MODE (ABI § 3.3; issue 2026-11-06-open-has-no-create-mode). The
 # inode's i_mode is S_IFREG | perm, exactly as given: agnos has no umask, and every process is uid 0, the caller Linux's
@@ -2891,7 +2954,7 @@ fn ext2_create_m(dir_ino, name, name_len, perm) {
     if (ext2_put_inode(ino, &ext2_inode_buf) != 0) { ext2_free_inode(ino, 0); return 0 - 1; }
 
     if (ext2_dir_insert(dir_ino, name, name_len, ino, 1) != 0) {
-        ext2_free_inode(ino, 0);
+        ext2_new_inode_drop(ino, 0);
         return 0 - 1;
     }
     return ino;
@@ -3142,6 +3205,11 @@ fn ext2_dir_is_empty(dir_ino) {
     return 1;
 }
 
+# The most names one inode may have, ext4's EXT4_LINK_MAX. i_links_count is 16 bits, so one past 65,535 reads as none and
+# the next unlink frees a file that still has names. A directory has one link for each subdirectory (its ".."), and since
+# directories grow past 12 blocks (2026-12-10) one can hold that many.
+var EXT2_LINKS_MAX = 65000;
+
 # Make a directory `name` (0755) in `parent_ino`. Returns the new inode
 # number (>0) or -1. Rolls back the inode+block if the parent insert fails.
 fn ext2_mkdir(parent_ino, name, name_len) {
@@ -3156,6 +3224,8 @@ fn ext2_mkdir(parent_ino, name, name_len) {
         if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) == 0x4000) { return existing; }
         return 0 - 1;
     }
+    if (ext2_get_inode(parent_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
+    if (ext2_inode_links_count(&ext2_inode_buf) >= EXT2_LINKS_MAX) { return 0 - 1; }   # its ".." will be one more
     var ino = ext2_alloc_inode(1);                 # is_dir → bg_used_dirs++
     if (ino <= 0) { return 0 - 1; }
     var db = ext2_alloc_block(0);
@@ -3185,8 +3255,8 @@ fn ext2_mkdir(parent_ino, name, name_len) {
 
     # link into the parent (ftype 2 = dir)
     if (ext2_dir_insert(parent_ino, name, name_len, ino, 2) != 0) {
+        ext2_new_inode_drop(ino, 1);             # the inode first: it still names the block
         ext2_free_block(db);
-        ext2_free_inode(ino, 1);
         return 0 - 1;
     }
     # parent gains a link (the new dir's ".." references it)
@@ -3242,7 +3312,7 @@ fn ext2_rmdir(parent_ino, name, name_len) {
 #   - two names of ONE inode (hard links): 0, nothing done (POSIX)
 #   - refuses moving a directory into itself or one of its descendants
 #     (would orphan the subtree / create a `..` cycle e2fsck must cut)
-#   - linear dirs only (we never create htree-indexed dirs)
+#   - a hash-indexed directory is made linear before it is changed (ext2_dir_unindex)
 # Returns 0 on success, -1 on error/refusal.
 
 # file_type byte from inode mode (the `filetype` feature is set on every
@@ -3263,6 +3333,7 @@ fn ext2_ftype_from_mode(mode) {
 # the leaf csum tail. Mirrors the ext2_dir_remove block walk. Returns 0/-1.
 fn ext2_dir_set_dotdot(dir_ino, new_parent) {
     if (ext2_get_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
+    if (ext2_dir_unindex(dir_ino) != 0) { return 0 - 1; }          # ".." shares its block with the index
     var dir_size = ext2_inode_size_lo(&ext2_inode_buf);
     var nblocks = dir_size / ext2_blocksize;
     var dir_gen = ext2_load32_le(&ext2_inode_buf, 100);
@@ -3350,7 +3421,7 @@ fn ext2_dir_set_entry(dir_ino, name, name_len, new_ino, ftype) {
                     if (e_nl == name_len) {
                         if (memeq(d + 8, name, name_len) == 1) {
                             ext2_store32_le(&ext2_dir_buf, off, new_ino);   # 4 aligned bytes: never split by a sector
-                            store8(d + 7, ftype);
+                            store8(d + 7, ext2_ftype_byte(ftype));
                             if (ext2_csum_on != 0) { ext2_dir_tail_stamp(&ext2_dir_buf, dir_ino, dir_gen); }
                             if (ext2_write_block(phys, &ext2_dir_buf) != 0) { return 0 - 1; }
                             return 0;
@@ -3542,6 +3613,13 @@ fn ext2_rename(src_parent, src_name, src_nl, dst_parent, dst_name, dst_nl) {
         return ext2_rename_replace(src_parent, src_name, src_nl, src_ino, src_is_dir, ftype, dst_parent, dst_name, dst_nl, dst_existing);
     }
 
+    if (src_is_dir == 1) {
+        if (cross == 1) {                            # its ".." becomes one more link of dst_parent
+            if (ext2_get_inode(dst_parent, &ext2_inode_buf) != 0) { return 0 - 1; }
+            if (ext2_inode_links_count(&ext2_inode_buf) >= EXT2_LINKS_MAX) { return 0 - 1; }
+        }
+    }
+
     # 1. add the new dirent FIRST (inode reachable by both names)
     if (ext2_dir_insert(dst_parent, dst_name, dst_nl, src_ino, ftype) != 0) { return 0 - 1; }
 
@@ -3627,6 +3705,7 @@ fn ext2_link(target_ino, dst_parent, dst_name, dst_nl) {
     # bump link count first (re-fetch — dir_lookup clobbered the buffer)
     if (ext2_get_inode(target_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     var nl = ext2_inode_links_count(&ext2_inode_buf) + 1;
+    if (nl > EXT2_LINKS_MAX) { return 0 - 1; }
     ext2_inode_set_links_count(&ext2_inode_buf, nl);
     if (ext2_put_inode(target_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
 
@@ -3705,8 +3784,8 @@ fn ext2_symlink(parent_ino, name, name_len, target, target_len) {
 
     # link into the parent (ftype 7 = symlink)
     if (ext2_dir_insert(parent_ino, name, name_len, ino, 7) != 0) {
+        ext2_new_inode_drop(ino, 0);             # the inode first: it still names the block
         if (db > 0) { ext2_free_block(db); }     # NOT truncate_zero (fast i_block = text)
-        ext2_free_inode(ino, 0);
         return 0 - 1;
     }
     return ino;

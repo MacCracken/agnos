@@ -1,6 +1,12 @@
 # 2026-11-09 — An epoll instance's watch list is never freed, so short-lived instances run the kernel heap dry
 
-**Status:** 🟡 **OPEN** — filed from taar (2026-11-09).
+**Status:** ✅ **RESOLVED in agnos 1.57.20** (2026-12-11, as asked, all three steps). The last fd slot anywhere that names a
+watch list frees it: `close`#6, the teardown of a dead process's table, and `ep_grow` for the list it leaves
+(`kernel/core/vfs.cyr` `ep_list_put`, the pipe buffer's scan shared as `fd_heap_referenced`). An inherited instance keeps
+working after its parent grew and closed its own. Gate: `epoll-smoke.sh` phase LIFE: 20,000 instances grown past 8 watches
+and closed leave free RAM where it was (1.57.19: 43,520,000 bytes lost), and 50 rounds of a list two processes share; a
+kernel that frees without the scan fails the second. The "Related" ask, a distinct `sock_recv`#49 answer for a reset
+connection, was not done: an instance per check costs nothing now. Filed from taar (2026-11-09).
 **Checked against:** agnos **aef48206** (1.57.19) and cyrius **6.7.18**, measured on the agnos **1.57.19** release
 (`agnos-x86_64`, sha256 `29c4daef…`) under QEMU + KVM, `-m 512M`.
 **Severity:** medium.

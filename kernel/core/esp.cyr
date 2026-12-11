@@ -1,0 +1,775 @@
+# === The boot partition: installing a kernel that is tried once, and confirming it (1.57.20) ===
+#
+# Issue 2026-12-10-the-boot-partition-is-read-only-so-ark-cannot-install-a-kernel. gnoboot loads the kernel from \boot on
+# the EFI system partition (the ESP), and until 1.57.20 nothing on agnos could write there: fatfs.cyr refuses every write to
+# a mounted ESP, and still does. This file is the narrow way in, and the only one. It is agnos's half of a contract whose
+# other half is gnoboot's: gnoboot/docs/standards/handoff-protocol.md § 9 and gnoboot ADR 0002. In short:
+#   agnos      the default kernel: it has come up, or a tool on another system put it there
+#   agnos.new  a complete new kernel nobody has started. Written HERE (esp_install), for gnoboot to try ONCE
+#   agnos.try  the one gnoboot is trying, or tried. gnoboot renames agnos.new to this BEFORE it starts it
+#   agnos.old  the default kernel before this one. Made HERE (esp_confirm)
+#   agnos.tmp  a new kernel still being written; gnoboot never looks at the name
+# gnoboot says what it did in boot_info.flags: bit 3, this kernel is on its one trial; bit 4, \boot\agnos was missing or
+# refused, so agnos.old is the kernel to go back to; bit 5, it does trials at all (0.9.0 and older do not: an install under
+# one is refused, since nothing would ever try the kernel). None is ever guessed from the directory: agnos.try is there
+# during a trial AND after a failed one.
+#
+# WHAT RING 3 CAN DO is boot_kernel#116: read the state, or hand over an open file to be installed. It names no path on the
+# ESP and cannot ask for the confirm. /mnt/fat stays read-only when it is the ESP.
+#
+# IT KEEPS ITS OWN FAT. The ESP may not be the FAT that is mounted at /mnt/fat (fatfs_init prefers a data partition), and
+# fatfs.cyr has one set of globals for the one it mounted. So this file has its own geometry, its own one-sector window on
+# the allocation table and its own buffers, and touches nothing of fatfs.cyr's but its sector cache, which it drops when it
+# is done. FAT16 and FAT32, 512-byte sectors, names of 8.3. A partition is FAT32 when its 16-bit table size is 0, as Linux
+# and EDK2 decide it, not by its cluster count: `mformat -F` on 32 MiB makes a FAT32 with 64,496 clusters.
+#
+# ORDER, for a power cut at any write (the smoke replays every one of them):
+#   · a file's clusters are marked used, then filled, then named; a file is un-named, then its clusters are freed. A cut
+#     leaves clusters nobody owns, which fsck.fat gives back, and never a name whose clusters are free.
+#   · a rename is ONE sector: the 11 bytes of the name. A long-name entry that described the old name goes first when it
+#     sits in another sector.
+#   · every step of § 9 ends in a device flush.
+#
+# THE RIGHT DISK. boot_info does not say which partition gnoboot was loaded from, and a machine can have several ESPs. So
+# nothing is written until a file on that ESP, the one that should be the running kernel, has been compared with the
+# running kernel's own code and constants in memory. That also makes sure the file a confirm turns into the default is the kernel that
+# came up, and that the one an install leaves as the way back is known to work.
+
+var esp_flags     = 0;       # boot_info.flags, read once (esp_boot_state)
+var esp_trial     = 0;       # bit 3: this kernel is on its one trial
+var esp_fallback  = 0;       # bit 4, until an install or a confirm has put it right
+var esp_capable   = 0;       # bit 5: this gnoboot will try an agnos.new
+var esp_confirmed = 0;       # 1: the trial was confirmed in this boot
+var esp_confirm_ran = 0;     # the confirm is attempted once
+var esp_installed = 0;       # 1: agnos.new was written in this boot
+var esp_busy      = 0;       # one operation at a time
+
+# The geometry of the ESP in hand (esp_open). Sectors are relative to the partition.
+var esp_tag    = 0;
+var esp_lba    = 0;
+var esp_spc    = 0;          # sectors per cluster
+var esp_bits   = 0;          # 16 or 32
+var esp_nfats  = 0;
+var esp_spf    = 0;          # sectors per table
+var esp_tab    = 0;          # first sector of table 0
+var esp_rootsec = 0;         # FAT16: the fixed root directory and its length in sectors
+var esp_rootlen = 0;
+var esp_rootcl = 0;          # FAT32: the root directory's first cluster
+var esp_data   = 0;          # sector of cluster 2
+var esp_count  = 0;          # clusters (2 .. count + 1)
+var esp_info   = 0;          # FAT32: the FSInfo sector, 0 = none
+var esp_dir    = 0;          # \boot's first cluster
+
+# One 2 MB page while an operation runs: the table window, a directory sector, two 64 KB buffers, the file's clusters.
+var esp_page = 0;            # its physical address
+var esp_buf  = 0;            # and where the kernel reaches it
+var ESP_WIN  = 0;            # 512 B
+var ESP_SEC  = 512;          # 512 B
+var ESP_A    = 0x10000;      # 64 KB
+var ESP_B    = 0x20000;      # 64 KB
+var ESP_LIST = 0x30000;      # u32 each
+var ESP_LIST_MAX = 475136;
+var ESP_MAX_KERNEL = 0x4000000;   # 64 MB: far past the 4 MB an agnos image may reach, and it bounds every loop here
+var ESP_SPARE = 8;           # clusters an install leaves free: on a full ESP the firmware's rename can lose agnos.new (§ 9)
+var esp_win_at = 0 - 1;      # the table sector in the window, -1 = none
+var esp_win_dirty = 0;
+
+# The last esp_find's answer.
+var esp_f_at    = 0;         # the entry, as a byte offset into the partition
+var esp_f_clus  = 0;
+var esp_f_size  = 0;
+var esp_f_attr  = 0;
+var esp_f_lfn[20];           # the long-name entries just before it (same units), esp_f_nlfn of them
+var esp_f_nlfn  = 0;
+
+# --- sectors -------------------------------------------------------------------------------------------------------
+fn esp_rd(sec, n, p) { return blk_read_sectors_on(esp_tag, esp_lba + sec, n, p); }
+fn esp_wr(sec, n, p) { return blk_write_sectors_on(esp_tag, esp_lba + sec, n, p); }
+fn esp_flush() { return blk_flush_on(esp_tag); }
+
+# --- the allocation table, through a one-sector window --------------------------------------------------------------
+fn esp_tab_sync() {
+    if (esp_win_dirty == 0) { return 0; }
+    var k = 0;
+    while (k < esp_nfats) {                                  # every copy, always
+        if (esp_wr(esp_tab + k * esp_spf + esp_win_at, 1, esp_buf + ESP_WIN) != 0) { return 0 - 1; }
+        k = k + 1;
+    }
+    esp_win_dirty = 0;
+    return 0;
+}
+fn esp_tab_at(c) {                                           # the window holds c's entry afterwards: its address, or 0
+    if (c < 2 || c > esp_count + 1) { return 0; }
+    var off = c * (esp_bits / 8);
+    var s = off / 512;
+    if (s != esp_win_at) {
+        if (esp_tab_sync() != 0) { return 0; }
+        esp_win_at = 0 - 1;
+        if (esp_rd(esp_tab + s, 1, esp_buf + ESP_WIN) != 0) { return 0; }
+        esp_win_at = s;
+    }
+    return esp_buf + ESP_WIN + off % 512;
+}
+fn esp_tab_get(c) {                                          # the raw entry, or -1
+    var p = esp_tab_at(c);
+    if (p == 0) { return 0 - 1; }
+    if (esp_bits == 16) { return load8(p) | (load8(p + 1) << 8); }
+    return load32(p) & 0x0FFFFFFF;
+}
+fn esp_tab_put(c, v) {
+    var p = esp_tab_at(c);
+    if (p == 0) { return 0 - 1; }
+    if (esp_bits == 16) { store8(p, v & 0xFF); store8(p + 1, (v >> 8) & 0xFF); }
+    else { store32(p, (load32(p) & 0xF0000000) | (v & 0x0FFFFFFF)); }        # the top 4 bits are reserved
+    esp_win_dirty = 1;
+    return 0;
+}
+fn esp_eoc() { if (esp_bits == 16) { return 0xFFFF; } return 0x0FFFFFFF; }
+fn esp_is_eoc(v) { if (esp_bits == 16) { if (v >= 0xFFF8) { return 1; } return 0; } if (v >= 0x0FFFFFF8) { return 1; } return 0; }
+
+# The free-cluster count and hint in FSInfo become "unknown" (0xFFFFFFFF), as fatfs.cyr leaves them. FAT16 has none.
+fn esp_info_unknown() {
+    if (esp_info == 0) { return 0; }
+    if (esp_rd(esp_info, 1, esp_buf + ESP_SEC) != 0) { return 0 - 1; }
+    store32(esp_buf + ESP_SEC + 488, 0xFFFFFFFF);
+    store32(esp_buf + ESP_SEC + 492, 0xFFFFFFFF);
+    return esp_wr(esp_info, 1, esp_buf + ESP_SEC);
+}
+
+# Free the chain that starts at `first`. Stops at the end mark, at an entry that is free already (after a cut inside the
+# firmware's rename two names can share one chain) and at anything that is no cluster number. 0 / -1 (I/O).
+fn esp_chain_free(first) {
+    var c = first;
+    var n = 0;
+    while (c >= 2 && c <= esp_count + 1 && n <= esp_count) {
+        var nx = esp_tab_get(c);
+        if (nx < 0) { return 0 - 1; }
+        if (nx == 0) { break; }
+        if (esp_tab_put(c, 0) != 0) { return 0 - 1; }
+        if (esp_is_eoc(nx) == 1) { break; }
+        c = nx;
+        n = n + 1;
+    }
+    return esp_tab_sync();
+}
+
+# --- the partition ---------------------------------------------------------------------------------------------------
+# Take the FAT at (tag, lba), in a partition of `secs` sectors, in hand. 1, or 0 when it is none this file writes: one that
+# says it is larger than its partition included, since its last clusters would be another partition's blocks.
+fn esp_open(tag, lba, secs) {
+    if (blk_lba_bytes_for(tag) != 512) { return 0; }
+    esp_tag = tag;
+    esp_lba = lba;
+    esp_win_at = 0 - 1;
+    esp_win_dirty = 0;
+    var b = esp_buf + ESP_SEC;
+    if (esp_rd(0, 1, b) != 0) { return 0; }
+    if (load8(b + 510) != 0x55 || load8(b + 511) != 0xAA) { return 0; }
+    if ((load8(b + 11) | (load8(b + 12) << 8)) != 512) { return 0; }
+    esp_spc = load8(b + 13);
+    if (esp_spc == 0 || (esp_spc & (esp_spc - 1)) != 0) { return 0; }
+    esp_tab = load8(b + 14) | (load8(b + 15) << 8);
+    esp_nfats = load8(b + 16);
+    if (esp_tab == 0 || esp_nfats < 1 || esp_nfats > 2) { return 0; }
+    var rootn = load8(b + 17) | (load8(b + 18) << 8);
+    var total = load8(b + 19) | (load8(b + 20) << 8);
+    if (total == 0) { total = load32(b + 32); }
+    esp_spf = load8(b + 22) | (load8(b + 23) << 8);
+    esp_bits = 16;
+    esp_rootcl = 0;
+    esp_info = 0;
+    if (esp_spf == 0) {
+        esp_bits = 32;
+        esp_spf = load32(b + 36);
+        if ((load8(b + 40) & 0x80) != 0) { return 0; }       # only one copy of the table is live: not handled
+        esp_rootcl = load32(b + 44);
+        esp_info = load8(b + 48) | (load8(b + 49) << 8);
+        if (esp_info == 0xFFFF) { esp_info = 0; }
+        if (rootn != 0) { return 0; }
+    } elif (rootn == 0) { return 0; }
+    if (esp_spf == 0) { return 0; }
+    esp_rootsec = esp_tab + esp_nfats * esp_spf;
+    esp_rootlen = (rootn * 32 + 511) / 512;
+    esp_data = esp_rootsec + esp_rootlen;
+    if (total <= esp_data || total > secs) { return 0; }
+    esp_count = (total - esp_data) / esp_spc;
+    var room = esp_spf * 512 / (esp_bits / 8) - 2;           # what the table can describe
+    if (esp_count > room) { esp_count = room; }
+    if (esp_bits == 16 && esp_count < 4085) { return 0; }    # FAT12
+    if (esp_bits == 32) { if (esp_rootcl < 2 || esp_rootcl > esp_count + 1) { return 0; } }
+    return 1;
+}
+
+# --- directories -------------------------------------------------------------------------------------------------------
+# Look for the 11-byte name in the directory that starts at cluster `dir` (0: the root), and leave what was found in
+# esp_f_*. 1 found, 0 not there, -1 I/O or a damaged chain. With `want` 0: the first free slot instead, esp_f_at its
+# place (esp_f_clus the last cluster of the directory when there is none).
+fn esp_find(dir, want) {
+    var clus = dir;
+    if (dir == 0) { clus = esp_rootcl; }                     # 0 on FAT16: the fixed root
+    var steps = 0;
+    esp_f_nlfn = 0;
+    while (1) {
+        var sec = esp_rootsec;
+        var n = esp_rootlen;
+        if (clus != 0) {
+            if (clus < 2 || clus > esp_count + 1) { return 0 - 1; }
+            sec = esp_data + (clus - 2) * esp_spc;
+            n = esp_spc;
+        }
+        var s = 0;
+        while (s < n) {
+            if (esp_rd(sec + s, 1, esp_buf + ESP_SEC) != 0) { return 0 - 1; }
+            var e = 0;
+            while (e < 16) {
+                var p = esp_buf + ESP_SEC + e * 32;
+                var at = (sec + s) * 512 + e * 32;
+                var b0 = load8(p);
+                var attr = load8(p + 11);
+                if (want == 0) {
+                    if (b0 == 0 || b0 == 0xE5) { esp_f_at = at; return 1; }
+                } else {
+                    if (b0 == 0) { return 0; }               # the end of the directory
+                    if (b0 == 0xE5) { esp_f_nlfn = 0; }
+                    elif ((attr & 0x3F) == 0x0F) {
+                        if ((b0 & 0x40) != 0) { esp_f_nlfn = 0; }             # the first entry of a long name
+                        if (esp_f_nlfn < 20) { store64(&esp_f_lfn + esp_f_nlfn * 8, at); esp_f_nlfn = esp_f_nlfn + 1; }
+                    } else {
+                        if ((attr & 0x08) == 0) {
+                            if (memeq(p, want, 11) == 1) {
+                                esp_f_at = at;
+                                esp_f_attr = attr;
+                                esp_f_clus = load8(p + 26) | (load8(p + 27) << 8);
+                                if (esp_bits == 32) { esp_f_clus = esp_f_clus | (load8(p + 20) << 16) | (load8(p + 21) << 24); }
+                                esp_f_size = load32(p + 28);
+                                return 1;
+                            }
+                        }
+                        esp_f_nlfn = 0;
+                    }
+                }
+                e = e + 1;
+            }
+            s = s + 1;
+        }
+        esp_f_clus = clus;
+        if (clus == 0) { return 0; }
+        var nx = esp_tab_get(clus);
+        if (nx < 0) { return 0 - 1; }
+        if (esp_is_eoc(nx) == 1) { return 0; }
+        clus = nx;
+        steps = steps + 1;
+        if (steps > esp_count) { return 0 - 1; }
+    }
+    return 0;
+}
+
+# The entry esp_find just found, and its long name, taken out of the directory (name11 0) or given the name name11.
+# The long-name entries in other sectors go first; then ONE sector write does the rest. 0 / -1.
+fn esp_entry_set(name11) {
+    var esec = esp_f_at / 512;
+    var p = esp_buf + ESP_SEC;
+    var i = 0;
+    while (i < esp_f_nlfn) {
+        var la = load64(&esp_f_lfn + i * 8);
+        if (la / 512 != esec) {
+            if (esp_rd(la / 512, 1, p) != 0) { return 0 - 1; }
+            store8(p + la % 512, 0xE5);
+            if (esp_wr(la / 512, 1, p) != 0) { return 0 - 1; }
+        }
+        i = i + 1;
+    }
+    if (esp_rd(esec, 1, p) != 0) { return 0 - 1; }
+    i = 0;
+    while (i < esp_f_nlfn) {
+        var lb = load64(&esp_f_lfn + i * 8);
+        if (lb / 512 == esec) { store8(p + lb % 512, 0xE5); }
+        i = i + 1;
+    }
+    var ep = p + esp_f_at % 512;
+    if (name11 == 0) { store8(ep, 0xE5); }
+    else {
+        memcpy(ep, name11, 11);
+        store8(ep + 12, 0x18);                               # shown in lower case (the NT case bits)
+    }
+    return esp_wr(esec, 1, p);
+}
+
+# Delete a file of \boot if it is there. 0 (also when it is not) / -1. Ends in a flush.
+fn esp_remove(name11) {
+    var r = esp_find(esp_dir, name11);
+    if (r < 0) { return 0 - 1; }
+    if (r == 0) { return 0; }
+    if ((esp_f_attr & 0x10) != 0) { return 0 - 1; }          # a directory of that name is none of ours
+    var first = esp_f_clus;
+    if (esp_entry_set(0) != 0) { return 0 - 1; }
+    if (esp_flush() != 0) { return 0 - 1; }                  # un-named on the medium before its clusters are free
+    if (esp_chain_free(first) != 0) { return 0 - 1; }
+    if (esp_info_unknown() != 0) { return 0 - 1; }
+    return esp_flush();
+}
+
+# Rename a file of \boot. The new name must be free. 0 / -1. Ends in a flush.
+fn esp_rename(old11, new11) {
+    if (esp_find(esp_dir, new11) != 0) { return 0 - 1; }
+    if (esp_find(esp_dir, old11) != 1) { return 0 - 1; }
+    if ((esp_f_attr & 0x10) != 0) { return 0 - 1; }
+    if (esp_entry_set(new11) != 0) { return 0 - 1; }
+    return esp_flush();
+}
+
+# The DOS date << 16 | time of now, in UTC; 1980-01-01 without a clock (never 0: month 0 is no date, and EDK2 refuses to
+# rename a file that has one). Days to a civil date: Howard Hinnant's civil_from_days, net_rtc.cyr's inverse.
+fn esp_dos_time() {
+    var t = ntp_now();
+    if (t < 315532800) { return 0x210000; }
+    var z = t / 86400 + 719468;
+    var era = z / 146097;
+    var doe = z - era * 146097;
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    var mp = (5 * doy + 2) / 153;
+    var d = doy - (153 * mp + 2) / 5 + 1;
+    var m = mp + 3;
+    if (m > 12) { m = m - 12; }
+    var y = yoe + era * 400;
+    if (m <= 2) { y = y + 1; }
+    var s = t % 86400;
+    var date = ((y - 1980) << 9) | (m << 5) | d;
+    return (date << 16) | ((s / 3600) << 11) | (((s / 60) % 60) << 5) | ((s % 60) / 2);
+}
+
+# Give the chain at `first` a name in \boot. 0 / -1.
+fn esp_add(name11, first, size) {
+    var r = esp_find(esp_dir, 0);
+    if (r < 0) { return 0 - 1; }
+    if (r == 0) {                                            # every slot is taken: one more cluster for \boot
+        var last = esp_f_clus;
+        var c = 2;
+        while (c <= esp_count + 1) { if (esp_tab_get(c) == 0) { break; } c = c + 1; }
+        if (c > esp_count + 1) { return 0 - 1; }
+        memset(esp_buf + ESP_SEC, 0, 512);
+        var k = 0;
+        while (k < esp_spc) { if (esp_wr(esp_data + (c - 2) * esp_spc + k, 1, esp_buf + ESP_SEC) != 0) { return 0 - 1; } k = k + 1; }
+        if (esp_tab_put(c, esp_eoc()) != 0) { return 0 - 1; }
+        if (esp_tab_sync() != 0) { return 0 - 1; }
+        if (esp_tab_put(last, c) != 0) { return 0 - 1; }
+        if (esp_tab_sync() != 0) { return 0 - 1; }
+        esp_f_at = (esp_data + (c - 2) * esp_spc) * 512;
+    }
+    if (esp_rd(esp_f_at / 512, 1, esp_buf + ESP_SEC) != 0) { return 0 - 1; }
+    var p = esp_buf + ESP_SEC + esp_f_at % 512;
+    memset(p, 0, 32);
+    memcpy(p, name11, 11);
+    store8(p + 11, 0x20);                                    # an ordinary file
+    store8(p + 12, 0x18);
+    var dt = esp_dos_time();
+    store32(p + 14, dt);                                     # created: time, then date
+    store8(p + 18, (dt >> 16) & 0xFF); store8(p + 19, (dt >> 24) & 0xFF);                        # last read: date
+    store8(p + 20, (first >> 16) & 0xFF); store8(p + 21, (first >> 24) & 0xFF);
+    store8(p + 22, dt & 0xFF); store8(p + 23, (dt >> 8) & 0xFF);                                 # written: time, date
+    store8(p + 24, (dt >> 16) & 0xFF); store8(p + 25, (dt >> 24) & 0xFF);
+    store8(p + 26, first & 0xFF); store8(p + 27, (first >> 8) & 0xFF);
+    store32(p + 28, size);
+    return esp_wr(esp_f_at / 512, 1, esp_buf + ESP_SEC);
+}
+
+# --- a file's bytes, by its list of clusters ---------------------------------------------------------------------------
+# The clusters of the chain at `first`, into the list. 0, or -1 when they are not exactly what `size` bytes need.
+fn esp_list_chain(first, size) {
+    var n = (size + esp_spc * 512 - 1) / (esp_spc * 512);
+    if (n < 1 || n > ESP_LIST_MAX) { return 0 - 1; }
+    var c = first;
+    var i = 0;
+    while (i < n) {
+        var nx = esp_tab_get(c);
+        if (nx < 0) { return 0 - 1; }
+        store32(esp_buf + ESP_LIST + i * 4, c);
+        c = nx;
+        i = i + 1;
+    }
+    if (esp_is_eoc(c) != 1) { return 0 - 1; }
+    return 0;
+}
+# Read (wr 0) or write (wr 1) sectors [s, s + n) of the listed file at p, at most 8 at a time and only where the clusters
+# follow each other. 0 / -1.
+fn esp_file_io(s, n, p, wr) {
+    while (n > 0) {
+        var i = s / esp_spc;
+        var skip = s % esp_spc;
+        var c = load32(esp_buf + ESP_LIST + i * 4);
+        var run = esp_spc - skip;
+        while (run < 8 && run < n) {
+            i = i + 1;
+            if (load32(esp_buf + ESP_LIST + i * 4) != load32(esp_buf + ESP_LIST + (i - 1) * 4) + 1) { break; }
+            run = run + esp_spc;
+        }
+        if (run > 8) { run = 8; }
+        if (run > n) { run = n; }
+        var at = esp_data + (c - 2) * esp_spc + skip;
+        if (wr == 1) { if (esp_wr(at, run, p) != 0) { return 0 - 1; } }
+        else         { if (esp_rd(at, run, p) != 0) { return 0 - 1; } }
+        s = s + run;
+        n = n - run;
+        p = p + run * 512;
+    }
+    return 0;
+}
+
+# gnoboot's own checks of a kernel file (its elf_check), on the first `have` bytes of one of `size`: an ELF64 for x86-64,
+# EXEC or DYN, whose loadable segments lie inside the file and below 256 MB. 1 / 0.
+fn esp_elf_ok(p, have, size) {
+    if (have < 64) { return 0; }
+    if (load32(p) != 0x464C457F || load8(p + 4) != 2 || load8(p + 5) != 1) { return 0; }
+    var ty = load8(p + 16) | (load8(p + 17) << 8);
+    if (ty != 2 && ty != 3) { return 0; }
+    if ((load8(p + 18) | (load8(p + 19) << 8)) != 0x3E) { return 0; }
+    var phoff = load64(p + 0x20);
+    var phn = load8(p + 0x38) | (load8(p + 0x39) << 8);
+    if ((load8(p + 0x36) | (load8(p + 0x37) << 8)) != 56 || phn < 1 || phn > 16) { return 0; }
+    if (phoff < 64 || phoff > have || phn * 56 > have - phoff) { return 0; }
+    var loads = 0;
+    var i = 0;
+    while (i < phn) {
+        var ph = p + phoff + i * 56;
+        if (load32(ph) == 1) {
+            var off = load64(ph + 8);
+            var pa = load64(ph + 24);
+            var fs = load64(ph + 32);
+            var ms = load64(ph + 40);
+            if (pa < 0 || pa > 0x10000000 || ms < 0 || ms > 0x10000000 || fs < 0 || fs > ms) { return 0; }
+            if (off < 0 || off > size || fs > size - off) { return 0; }
+            if (ms > 0) { loads = loads + 1; }
+        }
+        i = i + 1;
+    }
+    if (loads == 0) { return 0; }
+    return 1;
+}
+
+# Is the file name11 of \boot the kernel that is running? Compares the file's code and constants with the bytes in memory:
+# every section that is loaded and not writable (.text, .rodata). Those never change while a kernel runs. Its .bss does, and
+# lies among the bytes the file backs, so the whole loadable segment would never match. The version banner is a constant, so
+# two builds of one tree that differ only in their version are told apart. 1 yes; 0 no, or not there; -1 I/O or a damaged
+# file.
+fn esp_is_running(name11) {
+    var r = esp_find(esp_dir, name11);
+    if (r != 1) { return r; }
+    var size = esp_f_size;
+    if (size < 4096 || size > ESP_MAX_KERNEL) { return 0; }
+    if (esp_list_chain(esp_f_clus, size) != 0) { return 0 - 1; }
+    var b = esp_buf + ESP_A;
+    if (esp_file_io(0, 8, b, 0) != 0) { return 0 - 1; }
+    if (esp_elf_ok(b, 4096, size) != 1) { return 0; }
+    var phoff = load64(b + 0x20);
+    var phn = load8(b + 0x38);
+    var lo = 0 - 1;                                          # the lowest load address: kernel_base is where IT went
+    var i = 0;
+    while (i < phn) {
+        var ph = b + phoff + i * 56;
+        if (load32(ph) == 1) { if (lo < 0 || load64(ph + 24) < lo) { lo = load64(ph + 24); } }
+        i = i + 1;
+    }
+    lo = lo - lo % 4096;
+    var base = load64(load64(&boot_info_ptr) + 0x70);
+    if (base == 0) { base = lo; }
+    # the section table, at the end of the file
+    var shoff = load64(b + 0x28);
+    var shn = load8(b + 0x3C) | (load8(b + 0x3D) << 8);
+    if ((load8(b + 0x3A) | (load8(b + 0x3B) << 8)) != 64 || shn < 2 || shn > 32) { return 0; }
+    if (shoff < 64 || shoff > size - shn * 64) { return 0; }
+    var sh = esp_buf + ESP_B;
+    var shs = shoff / 512;
+    if (esp_file_io(shs, (shoff + shn * 64 + 511) / 512 - shs, sh, 0) != 0) { return 0 - 1; }
+    sh = sh + shoff % 512;
+    var seen = 0;                                            # code bytes compared
+    i = 0;
+    while (i < shn) {
+        var e = sh + i * 64;
+        var fl = load64(e + 8);
+        if (load32(e + 4) == 1 && (fl & 3) == 2) {           # SHT_PROGBITS; SHF_ALLOC set, SHF_WRITE clear
+            var off = load64(e + 24);
+            var end = off + load64(e + 32);
+            if (off < 0 || end < off || end > size) { return 0; }
+            var m = base + load64(e + 16) - lo - off;        # m + a file offset = its address in memory
+            if (m + off < base || m + end > base + 0x1000000) { return 0; }                  # an agnos image is under 4 MB
+            if ((fl & 4) != 0) { seen = seen + end - off; }
+            while (off < end) {
+                var s = off / 512;
+                var cnt = (end + 511) / 512 - s;
+                if (cnt > 128) { cnt = 128; }
+                if (esp_file_io(s, cnt, b, 0) != 0) { return 0 - 1; }
+                var stop = (s + cnt) * 512;
+                if (stop > end) { stop = end; }
+                if (memeq(b + off % 512, m + off, stop - off) != 1) { return 0; }
+                off = stop;
+            }
+        }
+        i = i + 1;
+    }
+    if (seen < 65536) { return 0; }                          # a file that claims next to no code proves nothing
+    return 1;
+}
+
+# --- finding the ESP this kernel came from -------------------------------------------------------------------------------
+# Which of the names is the running kernel's file (§ 9, "What the kernel reads")?
+fn esp_running_name() {
+    if (esp_trial == 1 && esp_confirmed == 0) { return "AGNOS   TRY"; }
+    if (esp_trial == 0 && esp_fallback == 1) { return "AGNOS   OLD"; }
+    return "AGNOS      ";
+}
+# Take in hand the ESP whose \boot holds the running kernel under its name. 1 / 0. The partitions are those of the disk the
+# GPT was read from, which is the one the root file system is looked for on.
+fn esp_locate() {
+    if (gpt_present != 1) { return 0; }
+    var want = esp_running_name();
+    var i = 0;
+    while (i < gpt_partition_count) {
+        if (gpt_used_info(i) == 1) {
+            if (gpt_q_type_lo == GPT_TYPE_ESP_LO && gpt_q_type_hi == GPT_TYPE_ESP_HI) {
+                if (esp_open(blk_active, gpt_q_first_lba, gpt_q_sectors) == 1) {
+                    if (esp_find(0, "BOOT       ") == 1) {
+                        if ((esp_f_attr & 0x10) != 0) {
+                            esp_dir = esp_f_clus;
+                            if (esp_is_running(want) == 1) { return 1; }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# One operation at a time, with its 2 MB page. 1 / 0.
+fn esp_begin() {
+    fs_spin_lock();
+    var was = esp_busy;
+    esp_busy = 1;
+    fs_spin_unlock();
+    if (was != 0) { return 0; }
+    var pg = pmm_alloc_2mb();
+    if (pg == 0) { esp_busy = 0; return 0; }
+    esp_page = pg;
+    esp_buf = pmm_kva_for_access(pg);
+    return 1;
+}
+fn esp_end() {
+    fs_spin_lock();
+    fatfs_fat_buf_sector = 0 - 1;                            # /mnt/fat may be this ESP: its cached table sector is old now
+    fs_spin_unlock();
+    var pg = esp_page;
+    esp_buf = 0;
+    esp_page = 0;
+    pmm_free_2mb(pg);
+    esp_busy = 0;                                            # last: the page is gone and the state is free to take
+    return 0;
+}
+
+# --- § 9: confirming -----------------------------------------------------------------------------------------------------
+# What gnoboot said, read once at boot (main.cyr), and said on the console when the boot is not an ordinary one.
+fn esp_boot_state() {
+    var bi = load64(&boot_info_ptr);
+    if (bi == 0) { return 0; }
+    esp_flags = load32(bi + 0x0C);
+    if ((esp_flags & 0x08) != 0) { esp_trial = 1; }
+    if ((esp_flags & 0x10) != 0) { esp_fallback = 1; }
+    if ((esp_flags & 0x20) != 0) { esp_capable = 1; }
+    if (esp_trial == 1) { kprintln("boot: this is a new kernel on its one trial; unless it confirms, the next boot uses the previous one", 100); }
+    elif (esp_fallback == 1) { kprintln("boot: the default kernel was missing or damaged, so this is the one before it", 77); }
+    return 0;
+}
+
+fn esp_confirm_steps() {
+    if (esp_fallback == 0) {
+        if (esp_remove("AGNOS   OLD") != 0) { return 0 - 1; }
+        if (esp_rename("AGNOS      ", "AGNOS   OLD") != 0) { return 0 - 1; }
+    } else {
+        if (esp_remove("AGNOS      ") != 0) { return 0 - 1; }                # agnos.old is the only good kernel: untouched
+    }
+    return esp_rename("AGNOS   TRY", "AGNOS      ");
+}
+# This kernel has come up: make it the default. Called at the two places that show it: the first program waiting for input
+# on the console (read#5), and the first program ending with exit 0 (kybernet). Both mean the root file system is mounted
+# and a program from it ran. Attempted once; nothing in ring 3 asks for it. An ordinary boot returns at the first line.
+fn esp_confirm() {
+    if (esp_trial == 0) { return 0; }
+    if (esp_confirm_ran == 1) { return 0; }
+    if (esp_begin() == 0) { return 0; }                      # an install is running, or no memory: the next call tries
+    esp_confirm_ran = 1;
+    if (esp_locate() != 1) {
+        kprintln("boot: could not confirm this kernel: no boot partition holds it as agnos.try", 76);
+    } elif (esp_confirm_steps() != 0) {
+        kprintln("boot: could not confirm this kernel: a write to the boot partition failed", 73);
+    } else {
+        esp_confirmed = 1;
+        esp_fallback = 0;
+        kprintln("boot: this kernel came up and is the default now; the previous one is agnos.old", 79);
+    }
+    esp_end();
+    return 0;
+}
+
+# --- § 9: installing -------------------------------------------------------------------------------------------------------
+enum BootKernelErr {
+    BKE_ARG   = 1;        # no such operation, or the fd is no open regular file
+    BKE_IMAGE = 2;        # the file is not a kernel gnoboot would load
+    BKE_ESP   = 3;        # no boot partition holds the running kernel
+    BKE_TRIAL = 4;        # this boot is a trial that has not been confirmed
+    BKE_SPACE = 5;        # the boot partition has no room for it
+    BKE_IO    = 6;        # a read, a write or the comparison afterwards failed: nothing was installed
+    BKE_BUSY  = 7;        # another one is running, or there is no memory
+    BKE_LOADER = 8;       # this gnoboot does no trials, so the kernel would never be tried
+}
+
+# The size of the file behind fd slot `base`, or -1 when it is not a regular file this can stream.
+fn esp_src_size(base) {
+    var t = ktag(base);
+    if (t == VFS_EXT2_FILE) { return kpayload(base, 1); }
+    if (t == VFS_ZFS_FILE) {
+        fs_spin_lock();
+        var z = 0 - 1;
+        if (zfs_wp_obs(kpayload(base, 2)) == 0) { z = zfs_fd_size(base); }
+        fs_spin_unlock();
+        return z;
+    }
+    return 0 - 1;
+}
+# Up to 64 KB of the source at its position, the rest of the last sector zeroed. The byte count, or -1 when it is short.
+fn esp_src_read(fd, left) {
+    var want = left;
+    if (want > 65536) { want = 65536; }
+    var got = 0;
+    while (got < want) {
+        var r = vfs_read(fd, esp_buf + ESP_A + got, want - got);
+        if (r <= 0) { return 0 - 1; }
+        got = got + r;
+    }
+    var pad = (512 - got % 512) % 512;
+    if (pad > 0) { memset(esp_buf + ESP_A + got, 0, pad); }
+    return got;
+}
+
+# The clusters for `n`, chained and marked used on the medium; their numbers in the list. 0, -5, or -6.
+fn esp_take_clusters(n) {
+    var c = 2;
+    var i = 0;
+    while (i < n + ESP_SPARE && c <= esp_count + 1) {
+        var v = esp_tab_get(c);
+        if (v < 0) { return 0 - BKE_IO; }
+        if (v == 0) { if (i < n) { store32(esp_buf + ESP_LIST + i * 4, c); } i = i + 1; }
+        c = c + 1;
+    }
+    if (i < n + ESP_SPARE) { return 0 - BKE_SPACE; }         # found out before anything was written
+    i = 0;
+    while (i < n) {
+        var nx = esp_eoc();
+        if (i + 1 < n) { nx = load32(esp_buf + ESP_LIST + (i + 1) * 4); }
+        if (esp_tab_put(load32(esp_buf + ESP_LIST + i * 4), nx) != 0) { return 0 - BKE_IO; }
+        i = i + 1;
+    }
+    if (esp_tab_sync() != 0) { return 0 - BKE_IO; }
+    if (esp_info_unknown() != 0) { return 0 - BKE_IO; }
+    return 0;
+}
+
+# § 9 "Installing", its five steps. The source is fd, `size` bytes, its slot `base`.
+fn esp_install_steps(fd, base, size) {
+    # 1 is the caller's (BKE_LOADER, BKE_TRIAL). First the cheap refusals, before anything on the ESP changes.
+    kpayload_set(base, 0, 0);
+    var h = esp_src_read(fd, size);
+    if (h < 0) { return 0 - BKE_IO; }
+    if (esp_elf_ok(esp_buf + ESP_A, h, size) != 1) { return 0 - BKE_IMAGE; }
+    if (esp_locate() != 1) { return 0 - BKE_ESP; }
+    # 2. The kernel that runs because \boot\agnos was bad goes back under that name.
+    if (esp_fallback == 1) {
+        if (esp_remove("AGNOS      ") != 0) { return 0 - BKE_IO; }
+        if (esp_rename("AGNOS   OLD", "AGNOS      ") != 0) { return 0 - BKE_IO; }
+        esp_fallback = 0;
+    }
+    # 3. Both earlier candidates go BEFORE anything is written: a cut inside the firmware's rename can leave them sharing
+    #    clusters, and deleting one later could free clusters the new file has taken.
+    if (esp_remove("AGNOS   NEW") != 0) { return 0 - BKE_IO; }
+    if (esp_remove("AGNOS   TRY") != 0) { return 0 - BKE_IO; }
+    if (esp_remove("AGNOS   TMP") != 0) { return 0 - BKE_IO; }
+    esp_installed = 0;
+    # 4. Write it under a name gnoboot does not read, then read it back from the medium and compare.
+    var n = (size + esp_spc * 512 - 1) / (esp_spc * 512);
+    if (n > ESP_LIST_MAX) { return 0 - BKE_SPACE; }
+    var t = esp_take_clusters(n);
+    if (t != 0) { return t; }
+    var first = load32(esp_buf + ESP_LIST);
+    var pass = 0;
+    while (pass < 2) {
+        kpayload_set(base, 0, 0);
+        var done = 0;
+        var bad = 0;
+        while (done < size && bad == 0) {
+            var got = esp_src_read(fd, size - done);
+            if (got < 0) { bad = 1; }
+            elif (pass == 0) { if (esp_file_io(done / 512, (got + 511) / 512, esp_buf + ESP_A, 1) != 0) { bad = 1; } }
+            else {
+                if (esp_file_io(done / 512, (got + 511) / 512, esp_buf + ESP_B, 0) != 0) { bad = 1; }
+                elif (memeq(esp_buf + ESP_A, esp_buf + ESP_B, got) != 1) { bad = 1; }
+                elif (done == 0) { if (esp_elf_ok(esp_buf + ESP_B, got, size) != 1) { bad = 1; } }
+            }
+            done = done + got;
+        }
+        if (pass == 0) {
+            if (bad == 0) { if (esp_flush() != 0) { bad = 1; } }
+            if (bad == 1) { esp_chain_free(first); esp_flush(); return 0 - BKE_IO; }          # it has no name yet
+            if (esp_add("AGNOS   TMP", first, size) != 0) { esp_chain_free(first); esp_flush(); return 0 - BKE_IO; }
+            if (esp_flush() != 0) { return 0 - BKE_IO; }
+            # read back through the name and the chain, not through what is still in memory
+            esp_win_at = 0 - 1;
+            if (esp_find(esp_dir, "AGNOS   TMP") != 1) { return 0 - BKE_IO; }
+            if (esp_f_size != size) { return 0 - BKE_IO; }
+            if (esp_list_chain(esp_f_clus, size) != 0) { return 0 - BKE_IO; }
+        } elif (bad == 1) { esp_remove("AGNOS   TMP"); return 0 - BKE_IO; }
+        pass = pass + 1;
+    }
+    # 5. Now gnoboot may see it.
+    if (esp_rename("AGNOS   TMP", "AGNOS   NEW") != 0) { return 0 - BKE_IO; }
+    return 0;
+}
+fn esp_install(fd) {
+    if (fd < 0 || fd >= 32) { return 0 - BKE_ARG; }
+    var base = vfs_fd_table() + fd * 32;
+    var size = esp_src_size(base);
+    if (size < 0) { return 0 - BKE_ARG; }
+    if (size < 4096 || size > ESP_MAX_KERNEL) { return 0 - BKE_IMAGE; }
+    if (esp_capable == 0) {
+        kprintln("boot: kernel not installed: this gnoboot tries no new kernels, update it first", 78);
+        return 0 - BKE_LOADER;
+    }
+    if (esp_trial == 1 && esp_confirmed == 0) { return 0 - BKE_TRIAL; }
+    if (esp_begin() == 0) { return 0 - BKE_BUSY; }
+    var pos = kpayload(base, 0);
+    var r = esp_install_steps(fd, base, size);
+    kpayload_set(base, 0, pos);                              # the caller's position, as it was
+    esp_end();
+    if (r == 0) {
+        esp_installed = 1;
+        kprintln("boot: a new kernel is installed; the next boot tries it once", 60);
+    }
+    return r;
+}
+
+# boot_kernel#116(op, fd). op 0: the state, a word of bits: 1 this kernel is on trial and not confirmed · 2 it is
+# agnos.old, because agnos was missing or damaged · 4 it was confirmed in this boot · 8 a new kernel was installed in this
+# boot · 16 this gnoboot tries new kernels (without it op 1 is refused). op 1: install the kernel in the open file fd: 0, or
+# -BKE_*.
+fn sys_boot_kernel(op, fd) {
+    if (op == 0) {
+        var w = 0;
+        if (esp_trial == 1 && esp_confirmed == 0) { w = w | 1; }
+        if (esp_trial == 0 && esp_fallback == 1) { w = w | 2; }
+        if (esp_confirmed == 1) { w = w | 4; }
+        if (esp_installed == 1) { w = w | 8; }
+        if (esp_capable == 1) { w = w | 16; }
+        return w;
+    }
+    if (op == 1) { return esp_install(fd); }
+    return 0 - BKE_ARG;
+}

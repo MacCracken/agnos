@@ -773,9 +773,9 @@ fn tcpst_arm_ticklo() {
     net_tick_resume();
     udp_send(0x7F000001, 0xEE21, 0xEE20, "TICKLO", 6);
     var k = 0;
-    while (k < 5 && load64(udp_listener_base(lid) + 24) == 0) { arch_wait(); k = k + 1; }
+    while (k < 5 && udp_q_len(lid) == 0) { arch_wait(); k = k + 1; }
     net_tick_pause();
-    if (load64(udp_listener_base(lid) + 24) != 6) { ok = 0; }
+    if (udp_q_len(lid) != 6) { ok = 0; }
     udp_unbind(lid);
     return tcpst_verdict(ok, "ticklo", 6);
 }

@@ -444,10 +444,10 @@ fn udp_send_from(src_ip, dst_ip, src_port, dst_port, data, data_len) {
 # 8 listeners × 64 bytes per entry (1.57.7 S5: 48 → 64 for the owner fields). Layout per entry:
 #   offset 0:  state (0=free, 1=bound)
 #   offset 8:  local_port (u16 effective; stored as u64)
-#   offset 16: buf_ptr — the slot's 1024-byte BOOT-POOL buffer (udp_pool_buf[id]; 1.57.7 S5: never freed)
-#   offset 24: buf_len (0 if no datagram pending; else bytes received)
-#   offset 32: peer_ip (src ip of most-recent received datagram)
-#   offset 40: peer_port (src port of most-recent received datagram)
+#   offset 16: buf_ptr — the slot's 4096-byte BOOT-POOL buffer (udp_pool_buf[id]; 1.57.7 S5: never freed): the queue
+#   offset 24: datagrams queued (0..UDP_QDEPTH)
+#   offset 32: the entry holding the oldest of them
+#   offset 40: unused (until 1.57.20 +24..+40 described the ONE datagram a listener held)
 #   offset 48: owner tag (1.57.7 S5) — pid+1 of the binding incarnation; 0 = kernel (DHCP 68, the DNS and NTP
 #              client ports) or free
 #   offset 56: owner epoch — proc_epoch[tag-1] at bind time; 0 when the tag is 0
@@ -455,7 +455,18 @@ fn udp_send_from(src_ip, dst_ip, src_port, dst_port, data, data_len) {
 # → var udp_listeners[64] = 64*8 = 512 bytes = 8 × 64 byte entries. ✓
 var udp_listeners[64];
 var udp_listener_count = 0;
-# 1.57.7 (S5) — the UDP BOOT POOL: slot i's 1024-byte receive buffer, kmalloc'd ONCE by udp_pool_init (main.cyr,
+# ⭐ 1.57.20 — A LISTENER QUEUES (issue 2026-11-09-a-udp-listener-keeps-one-datagram-so-a-stray-one-evicts-the-reply, from
+# taar). It held one datagram, and the next to arrive overwrote it, read or not: anything sent to a resolver's port in the
+# 5 ms between two polls evicted the reply it was waiting for. Now UDP_QDEPTH datagrams wait, udp_recv#53 takes them in
+# arrival order, and WHEN THE QUEUE IS FULL THE NEW ARRIVAL IS DROPPED and counted: what is already queued is kept, as
+# Linux does when a socket's receive buffer is full (__udp_enqueue_schedule_skb: -ENOMEM, SNMP RcvbufErrors) and FreeBSD
+# too (sbappendaddr fails, udps_fullsock). A datagram with no payload is not queued: #53 answers 0 for "none", so nobody
+# could be told about it, and it used to evict the one before it all the same.
+# An entry is 1024 bytes: the payload (at most 1016, net_handle_udp's cap), then the source ip (u32, +1016) and
+# length << 16 | source port (u32, +1020).
+var UDP_QDEPTH = 4;
+var udp_q_drops = 0;                 # datagrams dropped because their listener's queue was full
+# 1.57.7 (S5) — the UDP BOOT POOL: slot i's receive buffer (4096 bytes, the queue), kmalloc'd ONCE by udp_pool_init (main.cyr,
 # after tcp_pool_init, before dhcp_init's bind). bind/unbind/udp_release_pid never touch the heap, so the death
 # release is legal from any context (S7's ring-3-tick ISR included) and no listener buffer is ever freed under
 # an ISR copy.
@@ -470,14 +481,14 @@ fn udp_pool_init() {
     if (udp_pool_ready == 1) { return 0; }
     var up_ok = 1;
     for (var upi = 0; upi < 8; upi = upi + 1) {
-        var up_b = kmalloc(1024);
+        var up_b = kmalloc(4096);                    # UDP_QDEPTH x 1024, one heap page
         store64(&udp_pool_buf + upi * 8, up_b);
         if (up_b == 0) { up_ok = 0; }
     }
     if (up_ok == 0) {
         for (var upj = 0; upj < 8; upj = upj + 1) {
             var up_c = load64(&udp_pool_buf + upj * 8);
-            if (up_c != 0) { kfree_sized(up_c, 1024); }
+            if (up_c != 0) { kfree_sized(up_c, 4096); }
             store64(&udp_pool_buf + upj * 8, 0);
         }
         return 0 - 1;
@@ -532,6 +543,27 @@ fn udp_alloc_listener_slot() {
 # the epoch is stamped in the same hold) and the 1024-byte receive buffer is the slot's BOOT-POOL buffer (no
 # heap on bind/unbind). (1.32.2 FIX #8: 1024 bytes carries any realistic DHCP OFFER/ACK — the old 256 truncated
 # server-id / subnet / gateway.)
+# Queue one datagram on a bound listener, or drop it. CALLER HOLDS udp_lock. `len` is 0..1016.
+fn udp_q_put(lb, data, len, src_ip, src_port) {
+    if (len <= 0) { return 0; }
+    var buf = load64(lb + 16);
+    if (buf == 0) { return 0; }
+    var n = load64(lb + 24);
+    if (n >= UDP_QDEPTH) { udp_q_drops = udp_q_drops + 1; return 0; }
+    var e = buf + ((load64(lb + 32) + n) % UDP_QDEPTH) * 1024;
+    net_copy_buf(e, data, len);
+    store32(e + 1016, src_ip);
+    store32(e + 1020, (len << 16) | (src_port & 0xFFFF));
+    store64(lb + 24, n + 1);
+    return 1;
+}
+# The length of the oldest datagram waiting on a listener, 0 when none is.
+fn udp_q_len(lid) {
+    var lb = udp_listener_base(lid);
+    if (load64(lb + 24) == 0) { return 0; }
+    return (load32(load64(lb + 16) + load64(lb + 32) * 1024 + 1020) >> 16) & 0xFFFF;
+}
+
 fn udp_bind_owned(ub_port, ub_own) {
     if (udp_pool_ready != 1) { return 0 - 1; }
     if (ub_own < 0 || ub_own > 16) { return 0 - 1; }
@@ -546,7 +578,7 @@ fn udp_bind_owned(ub_port, ub_own) {
         var lb = udp_listener_base(listener_id);
         store64(lb + 8, ub_port);
         store64(lb + 16, load64(&udp_pool_buf + listener_id * 8));
-        store64(lb + 24, 0);       # no pending datagram
+        store64(lb + 24, 0);       # nothing queued
         store64(lb + 32, 0);
         store64(lb + 40, 0);
         store64(lb + 48, ub_own);  # owner stamp (S5), before the publish
@@ -558,23 +590,27 @@ fn udp_bind_owned(ub_port, ub_own) {
 }
 fn udp_bind(port) { return udp_bind_owned(port, 0); }   # in-kernel callers (DHCP, DNS, NTP)
 
-# Drain the most-recent datagram from the listener's buffer. CALLER HOLDS udp_lock (1.57.7 S5); no poll. -2 when
-# `tk_own` does not own it; else the bytes copied (0 if none pending). On success the out-params (either may
-# be 0 to skip) get the peer's addressing. buf/ipo/po: kernel memory or ranges #53 validated (mapped).
+# Take the OLDEST queued datagram (1.57.20; it was the only one). CALLER HOLDS udp_lock (1.57.7 S5); no poll. -2 when
+# `tk_own` does not own it; else the bytes copied (0 if none pending): what does not fit in maxlen is lost, as with
+# recvfrom(2). On success the out-params (either may be 0 to skip) get that datagram's peer. buf/ipo/po: kernel memory
+# or ranges #53 validated (mapped).
 fn udp_take_own(tk_lid, buf, maxlen, src_ip_out, src_port_out, tk_own) {
     if (udp_owner_is(tk_lid, tk_own) == 0) { return 0 - 2; }
     var lb = udp_listener_base(tk_lid);
     var copy_len = 0;
     if (load64(lb) == 1) {
-        var rx_len = load64(lb + 24);
-        if (rx_len > 0) {
-            var rx_buf = load64(lb + 16);
-            copy_len = rx_len;
+        var rx_n = load64(lb + 24);
+        if (rx_n > 0) {
+            var rx_head = load64(lb + 32);
+            var rx_e = load64(lb + 16) + rx_head * 1024;
+            var rx_w = load32(rx_e + 1020);
+            copy_len = (rx_w >> 16) & 0xFFFF;
             if (copy_len > maxlen) { copy_len = maxlen; }
-            net_copy_buf(buf, rx_buf, copy_len);
-            if (src_ip_out != 0) { store64(src_ip_out, load64(lb + 32)); }
-            if (src_port_out != 0) { store64(src_port_out, load64(lb + 40)); }
-            store64(lb + 24, 0);  # consumed
+            net_copy_buf(buf, rx_e, copy_len);
+            if (src_ip_out != 0) { store64(src_ip_out, load32(rx_e + 1016)); }
+            if (src_port_out != 0) { store64(src_port_out, rx_w & 0xFFFF); }
+            store64(lb + 32, (rx_head + 1) % UDP_QDEPTH);
+            store64(lb + 24, rx_n - 1);
         }
     }
     return copy_len;
@@ -599,7 +635,7 @@ fn udp_recv_from(listener_id, buf, maxlen, src_ip_out, src_port_out) {   # in-ke
 
 # Release a UDP listener (1.45.3): mark the slot free so udp_alloc_listener_slot can reuse it (the reclaim pair
 # for udp_bind — dig binds an ephemeral port per query). 1.57.7 (S5): owned — 0 when `uu_own` owned the bound
-# slot (pending datagram dropped, owner unstamped, state 0 LAST; +16 stays bound to the pool), 0 for a kernel
+# slot (its queue dropped, owner unstamped, state 0 LAST; +16 stays bound to the pool), 0 for a kernel
 # re-unbind of an already-free tag-0 slot (idempotent), else -1.
 fn udp_unbind_own(uu_lid, uu_own) {
     if (uu_lid < 0) { return 0 - 1; }
@@ -608,7 +644,7 @@ fn udp_unbind_own(uu_lid, uu_own) {
     var uub_f = udp_begin();
     var uu_r = 0 - 1;
     if (load64(lb) == 1 && udp_owner_is(uu_lid, uu_own) == 1) {
-        store64(lb + 24, 0);       # drop any pending datagram
+        store64(lb + 24, 0);       # drop whatever is queued
         store64(lb + 48, 0);
         store64(lb + 56, 0);
         store64(lb, 0);            # state = free (reclaimable) — LAST

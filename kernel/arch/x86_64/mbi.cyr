@@ -75,7 +75,9 @@ fn boot_info_capture_rdi(): i64 {
     store64(&boot_info_ptr, 0);                  # nothing is trusted until it validates
     if (src != 0) {
         if ((load32(src) & 0xFFFFFFFF) == 0x41474E4F) {     # 'AGNO' — the Path C handoff magic
-            var ssz = load64(src + 8);                       # struct_size @ +0x08
+            var ssz = load32(src + 8);                       # struct_size, a u32 @ +0x08; flags is the u32 after it. (Read
+            # as a u64 until 1.57.20: any flag set made it "billions",
+            # so the two bounds below never bounded anything.)
             if (ssz >= 0x78) {                               # at least the v2 struct we know
                 var n = ssz;
                 if (n > 128) { n = 128; }                    # never past boot_info_copy's 128 B

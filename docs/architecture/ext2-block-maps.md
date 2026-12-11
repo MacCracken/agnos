@@ -57,7 +57,18 @@ copy over whatever took the block. agnos writes nothing until a dirty journal ha
 each transaction it commits ends the same way, so its log never holds a block this code frees. ⚠ A journal that stays
 non-empty between operations would need revoke records here.
 
-## 3. Sizes
+## 3. Directories
+
+`ext2_dir_insert` appends a block through whichever map the directory has: one agnos made is indirect, one from
+`mkfs.ext4 -d` or Linux has extents.
+
+⚠ **A hash-indexed directory is made linear before it is changed** (`ext2_dir_unindex`). Linux keeps the index in the slack
+behind `..` in block 0, where a driver that knows no index sees free room; until 1.57.20 the first name agnos added went
+there, over the index. Without the INDEX_FL flag the same blocks are a valid linear directory; with metadata_csum the index
+blocks are also written out as linear ones, because they end in a different checksum. Removing a name, or pointing one at
+another inode, leaves the index right and the directory indexed.
+
+## 4. Sizes
 
 `i_size` is written in both halves, and the first file of 2 GiB or more sets LARGE_FILE in the superblock BEFORE the inode
 is written. A write stops at `ext2_max_filesize`, the smallest of what the map can name, what `i_blocks` can count
@@ -71,12 +82,9 @@ HUGE_FILE was filled that far.
   write comes back short. Indirect files have no such limit.
 - **An extent file cannot grow past one index block of leaves**: 340 x 340 = 115,600 extents on 4 KiB blocks, 7,056 on
   1 KiB ones. Reading and freeing go to the five levels the format allows.
-- **A large write costs about six device writes a block** (bitmap, descriptor, superblock twice, pointer block, data).
-- **The superblock is written as two 512-byte sectors.** With metadata_csum a cut between the two leaves a checksum that
-  does not match, and `e2fsck` then starts from a backup superblock. Older than this code; 45 of 211 replayed cuts fell there.
+- **A large write costs about five device writes a block** (bitmap, descriptor, superblock, pointer block, data).
 - **An attribute value stored in its own inode** (the EA_INODE feature, off by default) is not released.
-- **A directory with extents does not get new blocks**: `ext2_dir_insert` appends through `ext2_bmap_alloc`, which
-  refuses extent inodes, so a directory Linux made takes new names only until its existing blocks are full.
+- **A directory never shrinks**, and one Linux had indexed stays linear until `e2fsck -D` indexes it again.
 
 ## Sources
 

@@ -82,7 +82,7 @@ fn kybernet() {
         kprint_num(rc);
         kprintln(")", 1);
         shell();
-    }
+    } else { esp_confirm(); }           # 1.57.20: it ran to its end without waiting for input: this kernel came up too
     kprintln("kybernet: shell exited", 22);
     return 0;
 }

@@ -688,6 +688,6 @@ canonical C9 wait (`ep_wait`, syscall.cyr); without the bit it is the old poll, 
 - **`fd_wait_ready` on agnos.** ONE watch — an op-3 SET on an instance, `epoll_wait` with `EPW_TIMED`, an op-3 DELETE —
   is a readiness wait on one fd with a deadline in ms that consumes nothing (issue `2026-11-06-no-readiness-wait-on-one-fd`):
   a channel, a signalfd, a timerfd, a kernel socket fd, or `EP_TCP | id` for a ring-3 socket (cyrius's tagged fds name a
-  TCP id, not a VFS fd). ⛔ On ONE kept instance, never an `epoll_create` per wait: the list is never freed (the banner
-  above `EP_WATCH_MAX`, ABI row 19), so a fresh instance per call leaks 128 B of kernel heap. Filed for cyrius:
+  TCP id, not a VFS fd). A fresh instance per call is fine since 1.57.20: the watch list goes with the last fd that names
+  it (vfs.cyr `ep_list_put`). Until then it was never freed, and each call leaked 128 B of kernel heap. Filed for cyrius:
   `cyrius/docs/development/issues/2026-11-08-agnos-fd-wait-ready-and-sock-connect-deadline.md`.

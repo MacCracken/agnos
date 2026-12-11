@@ -196,6 +196,8 @@ for SMP in ${EPW_SMP:-1 4}; do
     want "EPW-START netip=[1-9]"              "[$SMP] net_ip configured"
     want "EPW-CAP-OK"                         "[$SMP] CAP: 128 watches, the 129th refused; the legacy poll ignores a4; 128 records (legacy + timed)"
     want "EPW-SET-OK"                         "[$SMP] SET: refusals, SET replaces 128 legacy entries with one, DEL, bad max / bits"
+    want "EPW-LIFE-OK"                        "[$SMP] LIFE: 20,000 grown instances closed, free RAM unchanged (1.57.20)"
+    want "EPW-LIFE-SHARED-OK"                 "[$SMP] LIFE: a list a child inherited outlives the parent's growth and close, and goes with the child (x50)"
     eqv   EPW-TMO rc 0                          "[$SMP] TMO: a 200 ms wait with nothing ready returns 0"
     range EPW-TMO us 200000 300000              "[$SMP] TMO: ... after >= 200 ms and < 300 ms"
     eqv   EPW-POLL rc 0                         "[$SMP] POLL: timeout 0 returns 0"

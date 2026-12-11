@@ -1,7 +1,14 @@
 # 2026-12-10 — The boot partition is read-only, so ark cannot install a kernel
 
-**Status:** 🟡 **OPEN** — filed from agnosticos (2026-12-10) at the operator's request. It needs a design agreed with
-gnoboot first.
+**Status:** ✅ **RESOLVED in agnos 1.57.20** (2026-12-11, all five asks), against gnoboot's ADR 0002 and `handoff-protocol.md`
+§ 9 of 2026-12-10. **Not run on hardware**: gnoboot's issue lists what iron has to show, and covers both halves. (1) The
+narrow way in is its own call, `boot_kernel`#116, not a path rule: it takes an open file and names nothing on the ESP.
+(2) `kernel/core/esp.cyr` finds the ESP itself, whatever FAT is mounted, and writes only to the one that holds the running
+kernel. (3) A trial confirms when a program first waits for console input, or when the first program ends with exit 0.
+(4) `open`#7 for writing on the mounted ESP is -1, so `echo hi > /mnt/fat/boot/t.txt` fails at once. (5)
+`scripts/smoke/esp-trial-smoke.sh`, with gnoboot's loader. See
+[`boot-partition-and-trial-kernels.md`](../../../architecture/boot-partition-and-trial-kernels.md). **What is left is
+`ark`'s**: hand the kernel package's file to #116. Filed from agnosticos (2026-12-10) at the operator's request.
 **Checked against:** agnos **1.57.19**, booted from the agnosticos disk image under QEMU.
 **Severity:** medium. The refusal is a deliberate safety guard and is right for everything else. It blocks AGNOS installing
 its own kernels.

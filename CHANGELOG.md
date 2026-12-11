@@ -20,12 +20,16 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
-## [Unreleased]
+## [1.57.20] — 2026-12-11 — repairs: large ext2 / ext4 files, directories that grow, a UDP queue, epoll's heap, kernels installed from agnos
+
+Every open file in `docs/development/issues/` (operator, 2026-12-11): five, all archived with this cut. One number minted,
+`boot_kernel`#116; the next free is **#117**. The `syscall ABI` gate stays red by design until cyrius carries #112–#116.
+**Built, gated, NOT burned.**
 
 ### Fixed — ext2 / ext4: files past 4,243,456 bytes, and every block of a deleted or replaced file
 
-Issue [`2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files`](docs/development/issues/2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.md)
-(from ark and takumi). Invariants: [`docs/architecture/ext2-block-maps.md`](docs/architecture/ext2-block-maps.md).
+Issue [`2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files`](docs/development/issues/archived/2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.md)
+(ark, takumi). Invariants: [`docs/architecture/ext2-block-maps.md`](docs/architecture/ext2-block-maps.md).
 
 - **A new file grows through the double- and triple-indirect ranges** (`ext2_bmap_alloc`). It ended at 12 + blocksize/4
   blocks: 4,243,456 bytes on 4 KiB blocks, 274,432 on 1 KiB. The missing indirect blocks and the data block are allocated
@@ -36,55 +40,117 @@ Issue [`2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files`](doc
   replaces and `open`#7 with `AO_TRUNC` lost the blocks until `e2fsck`. Every file on a rootfs from `mkfs.ext4 -d`, the
   AGNOS disk image's, is an extent file. The whole map is checked first and refused if damaged (extent node checksums
   included), then the inode is written empty, then the blocks are freed in runs.
-- **Deleting a 4,243,456-byte file costs 11 device writes, was 4,155** (QEMU `blklogwrites`, ext2, 4 KiB blocks). Writing
-  one costs the same as before (6,405, was 6,407).
+- **Device writes** (QEMU `blklogwrites`, ext2, 4 KiB blocks, a 4,243,456-byte file): deleting it costs **11**, was 4,155;
+  writing it **5,341**, was 6,407.
 - **Sizes past 4 GiB**: `i_size_high` is written, and LARGE_FILE is set in the superblock before the first inode of 2 GiB
   or more. A write ends at `ext2_max_filesize`: 2,194,719,883,264 bytes for a new file on 4 KiB blocks, 2,147,483,647 on a
   revision-0 file system (both measured). One that starts there is -1.
-- **A write that allocates nothing no longer moves `i_size`** to its offset.
-- **The inode's extended-attribute block** is released with the inode (a shared one loses one reference). It was lost.
-- **A device node's number is no longer read as block pointers** when the node is deleted (`c 1 3` is block 259).
+- **The superblock is one write**, not two 512-byte ones. With metadata_csum, 45 of 211 cut points replayed through a
+  rewrite and a delete fell between them and left `e2fsck` to a backup superblock; now none does.
+- A write that allocates nothing no longer moves `i_size` to its offset.
+- The inode's extended-attribute block is released with the inode (a shared one loses one reference). It was lost.
+- A device node's number is no longer read as block pointers when the node is deleted (`c 1 3` is block 259).
 
-### Breaking — `open`#7 with `AO_TRUNC` can fail; `unlink`#30 can report lost space
+### Fixed — ext2 / ext4 directories
+
+Issue [`2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks`](docs/development/issues/archived/2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks.md).
+
+- **A directory grows through whichever block map it has.** One with extents (every directory `mkfs.ext4 -d` makes) took names
+  only until its blocks were full; one agnos made stopped at 12 blocks.
+- **A hash-indexed directory is made linear before it is changed** (`ext2_dir_unindex`, as Linux ext2 does). The first name
+  added to one was written over its index.
+- A create that is refused at its last step (a full directory or disk) leaves no inode behind.
+- `i_links_count` stops at 65,000 (`mkdir`#9, `link`#32, a directory moved by `rename`#31); past 65,535 its 16 bits wrap.
+- A directory entry carries a file type only on a file system with the `filetype` feature.
+
+### Fixed — a UDP listener queues
+
+Issue [`2026-11-09-a-udp-listener-keeps-one-datagram-so-a-stray-one-evicts-the-reply`](docs/development/issues/archived/2026-11-09-a-udp-listener-keeps-one-datagram-so-a-stray-one-evicts-the-reply.md)
+(taar).
+
+- **Up to 4 datagrams wait on a listener**, and `udp_recv`#53 returns them oldest first, each with its own peer. When 4 wait a
+  new arrival is dropped. It held one, and the next to arrive overwrote it, read or not.
+- A datagram with no payload is not queued: #53 answers 0 for "none" and could not report it.
+- The listeners' boot pool is 8 × 4 KB, was 8 × 1 KB. `udp_unbind`#54 drops the queue.
+
+### Fixed — an epoll instance's watch list is freed
+
+Issue [`2026-11-09-an-epoll-instance-is-never-freed-so-short-lived-ones-run-the-heap-dry`](docs/development/issues/archived/2026-11-09-an-epoll-instance-is-never-freed-so-short-lived-ones-run-the-heap-dry.md)
+(taar).
+
+- **The last fd slot anywhere that names a watch list frees it**: `close`#6, a dead process's table, and the growth at the
+  ninth watch for the list it leaves (`ep_list_put`, the pipe buffer's scan). 20,000 instances grown and closed lost 43,520,000
+  bytes; now 0.
+
+### Added — `boot_kernel`#116: install a kernel that is tried once
+
+Issue [`2026-12-10-the-boot-partition-is-read-only-so-ark-cannot-install-a-kernel`](docs/development/issues/archived/2026-12-10-the-boot-partition-is-read-only-so-ark-cannot-install-a-kernel.md)
+(agnosticos). Design: [`docs/architecture/boot-partition-and-trial-kernels.md`](docs/architecture/boot-partition-and-trial-kernels.md).
+The contract is gnoboot's `handoff-protocol.md` § 9 and ADR 0002. ⚠ **Needs gnoboot 0.10.0**; under an older one
+op 1 is refused.
+
+- **`boot_kernel`#116(op, fd).** Op 1 installs the kernel in the open file `fd` on the boot partition as `\boot\agnos.new`:
+  written under another name, read back, compared, then renamed. 0, or -1 bad argument · -2 not a kernel · -3 no boot
+  partition holds the running kernel · -4 this boot is an unconfirmed trial · -5 no room · -6 I/O · -7 busy · -8 this gnoboot
+  does no trials. Op 0 is the state: 1 on trial · 2 running `agnos.old` · 4 confirmed in this boot · 8 installed in this
+  boot · 16 this gnoboot does trials.
+- **A kernel on trial confirms itself** when a program first waits for console input, or when the first program ends with exit
+  0. `agnos` becomes `agnos.old`, `agnos.try` becomes `agnos`. Nothing in ring 3 can ask for it. Unconfirmed, the next boot is
+  the previous kernel.
+- `boot_info.flags` bits 3 (`kernel_trial`), 4 (`kernel_fallback`) and 5 (`trial_capable`) are read. `struct_size` is read as the u32
+  it is: read as a u64 it took in `flags`, and the bound on the copy never applied (gnoboot errata E2).
+
+### Breaking
 
 - `open`#7 with `AO_TRUNC` returns **-1** when the file cannot be emptied: a damaged block map (the file is left as it was),
-  an I/O error, a read-only mount, or a name that is not a regular file. Through 1.57.19 it returned an fd onto the old
-  contents, and **an open of a directory with `AO_TRUNC` freed the directory's blocks, then returned -1**.
-- `unlink`#30, `rmdir`#10 and `rename`#31 over a name return **-1 with the name already changed** when the old inode's
-  blocks could not be freed. The inode then stays marked in use, so `e2fsck` finishes the deletion. The log names it: `ext2:
-  inode N has a damaged block map, so none of its blocks were freed; run e2fsck`.
-- **Migration:** none for a caller that checks its returns. After such an `unlink`, the name is gone: do not retry, run
-  `e2fsck`.
+  an I/O error, a read-only mount, or a name that is not a regular file. It returned an fd onto the old contents, and **an
+  open of a directory with `AO_TRUNC` freed the directory's blocks, then returned -1**.
+- `open`#7 with write access on the boot partition (`/mnt/fat` when it is the ESP) returns **-1**. It returned an fd whose data
+  was lost at `close`#6.
+- `unlink`#30, `rmdir`#10 and `rename`#31 over a name return **-1 with the name already changed** when the old inode's blocks
+  could not be freed. The inode stays marked in use, so `e2fsck` finishes the deletion, and the log names it.
+- **Migration:** none for a caller that checks its returns. After such an `unlink` the name is gone: do not retry, run
+  `e2fsck`. A test that relies on a UDP listener holding one datagram (taar's `ag_udp_one_slot`) changes its answer.
 
-### Added — `ext2-bigfile-smoke.sh`
+### Added — gates
 
-- Four lanes: ext2 and ext4 with `mkfs.ext4`'s defaults, each on 4 KiB and 1 KiB blocks. `tests/bigfile` runs in ring 3 on
-  a plain kernel; after every boot the host requires `e2fsck -fn` to print nothing beyond its passes, `dumpe2fs` state
-  `clean`, the bytes on the medium and the free-block count. New sweep row (`grep -c '^run_gate "' scripts/sweep.sh` 86 →
-  **87**). 1.57.19 fails 227 of its checks.
-- `ark-install-smoke.sh` takes `FIXTURE_ROOT=<dir>`: every regular file of a package of your own is compared with what ark
-  installed. ark 1.5.4 installs a 31,516,806-byte package whose files are 20,971,521, 6,291,456 and 4,243,457 bytes; on
-  1.57.19 the same package fails.
+- **`ext2-bigfile-smoke.sh`** (4 lanes; `--dirs` 3 more) and **`esp-trial-smoke.sh`** (7 cases), with `tests/bigfile` and
+  `tests/bootk`; new phases in `sock-owner-smoke.sh` and `epoll-smoke.sh`; `ark-install-smoke.sh` takes `FIXTURE_ROOT`. Sweep
+  rows 86 → **89** (`grep -c '^run_gate "' scripts/sweep.sh`).
+- 1.57.19 fails 227 checks of the first and 35 of two of its directory lanes, 2 of epoll's and 3 of the UDP queue's.
+- `esp-trial-smoke` cuts the power after each of 1,753 writes to the boot partition; a known good kernel starts every time.
+- ark 1.5.4 installs a 31,516,806-byte package whose files are 20,971,521, 6,291,456 and 4,243,457 bytes; on 1.57.19 the same
+  package fails.
 
 ### Still limited
 
 - An extent file takes new blocks only past its last one (filling a hole comes back short) and within one index block of
-  leaves; a directory with extents takes new names only until its blocks are full; the superblock is written as two sectors,
-  so with metadata_csum a cut between them leaves it to `e2fsck` and a backup. See the architecture note.
+  leaves.
+- `ark` does not call #116 yet.
+- A kernel on trial that hangs or faults stays stopped until somebody resets the machine; the boot after that is the old one.
 
-### Gates
+### Closeout
 
-- `ext2-bigfile-smoke.sh` **565/565**. The filesystem, exec, spawn, fork, lifecycle and ktest rows of the sweep **18/18**
-  (`SWEEP_ONLY`, 4 workers, 974 s, 0 serial retries). `check.sh` **39/40** (the `syscall ABI` gate alone, red by design, as
-  on the untouched tree). `test.sh --all` **8/8**. No full sweep.
-- The smokes with no sweep row: `jbd2-integration`, `-logdump`, `-refusal`, `-replay`, `-tx`, `-writepath`,
-  `ext2-multichunk`, `ext2-uninit`, `ext-extent` green, as before the change. `jbd2-crash-smoke` is VACUOUS on this host,
-  before and after it: its kills land before the stress loop. With later kill times, 5 of 10 landed on a live commit and all
-  10 images were `e2fsck -fn` clean.
-- Crash order: the guest's writes through a rewrite and a delete (ext4) and a 6 MiB write and delete (ext2), replayed to 391
-  cut points. 346 were judged and none leaves a live file naming a free block; a build that frees before it writes the
-  inode leaves three. The other 45 fell between the superblock's two sectors (see "Still limited").
-- `build/agnos` **2,743,408 B** (+9,776), 337,136 B under the image bound. **Built, gated, NOT burned.**
+- **Full sweep** on this kernel **88/89** (cyrius 6.7.18, 4 workers, 3,319 s on a loaded host; row 1 KNOWN RED on the ABI gate
+  alone). One serial retry: the ZFS ring-3 row was killed at 1,500 s while it waited for the OpenZFS verify guest, which the
+  ZFS write row held; it passed alone and now declares a longer ceiling. A sweep an hour earlier, before `trial_capable`, was
+  88/89 in 2,256 s with no retry. ZFS write 21/21 lanes, OpenZFS 12/12.
+- `ext2-bigfile-smoke` **581/581** and **107/107** (`--dirs`), `esp-trial-smoke` **82/82**, `epoll-smoke` **130/130**,
+  `sock-owner-smoke` **113/113**.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 116, cyrius 111; #112–#115 were filed there at 1.57.18, **#116 is
+  not filed yet**). `test.sh --all` **8/8**.
+- `ark-install-smoke` with `ark` 1.5.4 and a 31,516,806-byte package: every file holds the package's bytes, `e2fsck -fn` clean.
+- The smokes with no sweep row: six `jbd2-*`, `ext2-multichunk`, `ext2-uninit`, `ext-extent` green. `jbd2-crash-smoke` is
+  VACUOUS on this host before and after this cut: its kills land before its stress loop. With later kill times 5 of 10 landed
+  on a live commit and every image was clean.
+- Crash order on ext2 / ext4: the guest's writes through a rewrite, a delete and a 6 MiB write, replayed cut by cut. No cut
+  leaves a live file naming a free block; a build that frees before it writes the inode leaves three that do.
+- gnoboot: the sweep booted its tree of 2026-12-11 00:19, before its 0.10.0 cut. On the 0.10.0 loader `esp-trial-smoke`,
+  `ext2-bigfile-smoke`, `epoll-smoke` and `sock-owner-smoke` were run again, same counts. 0.9.0 was used for the refusal.
+  `esp-trial-smoke` fails on `gnoboot: fail @ EBS`, a loader bug 0.10.0 fixes: 5 and 6 failures in two runs on the loader
+  before the fix, 0 on 0.10.0.
+- `build/agnos` **2,774,560 B** (+40,928), **305,984 B** under the image bound. Flag builds were not re-measured.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
 
 ## [1.57.19] — 2026-11-09 — repairs: the ZFS write row's edgec count, the EXEC + RING3 spawn lanes
 

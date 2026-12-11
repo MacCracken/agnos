@@ -480,8 +480,9 @@ sh "$ROOT/scripts/build.sh" >/dev/null 2>&1
 # ⭐ 1.57.18 — KNOWN RED BY DESIGN: the syscall ABI gate reads kernel 115 against cyrius 111 until cyrius's SysNrAgnos peers
 # carry #112-#115 (chdir/getcwd, power_source, fsync — filed in cyrius 2026-11-08). The signature admits ONLY that gate's
 # FAIL lines, so any other red inside check.sh is a new red and gets the normal attempts.
+# 1.57.20 mints #116 (boot_kernel): the gate reads kernel 116 against cyrius 111. #116's peer is NOT filed in cyrius yet.
 run_gate "baseline check.sh (build/test/version/size)" "" "CHECK" "" \
-    "by design: the syscall ABI gate is red until cyrius's SysNrAgnos peers carry #112-#115 (filed in cyrius 2026-11-08)" \
+    "by design: the syscall ABI gate is red until cyrius's SysNrAgnos peers carry #112-#116 (#112-#115 filed in cyrius 2026-11-08)" \
     'syscall ABI \(kernel/doc/cyrius agree\)|syscall\(s\) the kernel implements are absent from cyrius'
 # ⭐ 1.57.12 — THE KTEST BOOT SELF-TESTS AND THE IN-KERNEL SUITE. scripts/ktest.sh had no row anywhere (sweep, check.sh,
 # test.sh, CI), so the KTEST self-tests the 1.57.12 rebuild made runnable again (syscall, context switch, VFS/initrd,
@@ -688,7 +689,14 @@ run_gate "1.57.17 ext2 rename-replace: 21 crash cuts (old-or-new before+after e2
 # ⭐ issue 2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files: files past the single-indirect range, every
 # kind of block map freed whole (extent trees to depth 5), 64-bit sizes. Four lanes (ext2 / ext4, 4 KiB / 1 KiB blocks),
 # the host's word after every boot: e2fsck silent, dumpe2fs state, the bytes, the free count. Builds its own plain kernel.
-run_gate "ext2/ext4 big files: double/triple-indirect written, replaced, rewritten, deleted; extent files (depth 0-5), directories, symlinks, shared xattr blocks freed whole; past 4 GiB; full disk; damaged tree refused (4 lanes, -smp 1 + 4)" "" "ext2-bigfile-smoke.sh"
+run_gate "1.57.20 ext2/ext4 big files: double/triple-indirect written, replaced, rewritten, deleted; extent files (depth 0-5), directories, symlinks, shared xattr blocks freed whole; past 4 GiB; full disk; damaged tree refused (4 lanes, -smp 1 + 4)" "" "ext2-bigfile-smoke.sh"
+# ⭐ 1.57.20 (issues archived/2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks and -ext2-writer-…): the same
+# harness's directory lanes. A second row because the two together run for a quarter of an hour.
+run_gate "1.57.20 ext2/ext4 directories: 600 long names into a directory mkfs made and one agnos made, emptied, removed; hash-indexed directories changed and moved without harm (3 lanes)" "" "ext2-bigfile-smoke.sh --dirs"
+# ⭐ 1.57.20 (issue archived/2026-12-10-the-boot-partition-is-read-only-so-ark-cannot-install-a-kernel): boot_kernel#116 and the
+# confirm, with gnoboot's half. ⚠ Needs a ../gnoboot with trial boots (0.10.0 or newer): with an older one the row is RED by a
+# named ERROR, never a pass.
+run_gate "1.57.20 trial kernels: install from ring 3, one trial, confirm or back to the old one; fallback, FAT16, long names, full ESP, another disk's ESP; a cut after every write + a real boot from every state" "" "esp-trial-smoke.sh"
 # ⭐ 1.57.12 (ROOM review) — klug-spill-smoke had NO ROW since it shipped (1.56.10, H1), and since 1.57.12 it is the one
 # gate that reads the klug ring BYTE FOR BYTE after the ROOM moved it: the kernel spills the ring to /klug.txt on an
 # ext2 NVMe partition, the host reads it back with debugfs and compares it with the serial capture — the 8 KB early

@@ -1,6 +1,12 @@
 # 2026-11-09 — A UDP listener keeps one datagram, so a stray one evicts the reply it was waiting for
 
-**Status:** 🟡 **OPEN** — filed from taar (2026-11-09).
+**Status:** ✅ **RESOLVED in agnos 1.57.20** (2026-12-11, as asked). A listener queues up to 4 datagrams (`UDP_QDEPTH`,
+`kernel/core/net.cyr`), read by `udp_recv`#53 oldest first, each with its own peer. When 4 wait, a new arrival is dropped.
+The queue is the listener's boot-pool buffer, 4 KB instead of 1 KB, so bind, unbind and the release at death still never
+touch the heap. A datagram with no payload is no longer queued: #53 could not report it, and it evicted the one before it.
+The in-kernel DNS and NTP clients drop what an earlier exchange left queued before they send. Gate: `sock-owner-smoke.sh`
+phase q (order and peers, the fifth dropped, the queue going round, #54 dropping it); 1.57.19 fails it. ⚠ For taar: its
+canary `ag_udp_one_slot` goes red on 1.57.20, as it was meant to. Filed from taar (2026-11-09).
 **Checked against:** agnos **aef48206** (1.57.19) and cyrius **6.7.18**. taar boots the agnos **1.57.19** release
 (`agnos-x86_64`, sha256 `29c4daef…`) in its harness, `tests/agnos/run.sh`.
 **Severity:** low. A stray or forged datagram can make a DNS resolve fail by timing it out. It cannot make taar

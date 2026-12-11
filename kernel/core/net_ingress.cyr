@@ -118,14 +118,7 @@ fn net_handle_udp(pkt, ip_off, ip_payload_len, src_ip, dst_ip) {
         net_udp_buf_len = udp_data_len;
     }
     if (lid >= 0) {
-        var lb = udp_listener_base(lid);
-        var lbuf = load64(lb + 16);
-        if (lbuf != 0) {
-            net_copy_buf(lbuf, pkt + ip_off + 8, udp_data_len);
-            store64(lb + 24, udp_data_len);
-            store64(lb + 32, src_ip);
-            store64(lb + 40, src_port);
-        }
+        udp_q_put(udp_listener_base(lid), pkt + ip_off + 8, udp_data_len, src_ip, src_port);   # queued, or dropped when full
     }
     udp_end(hu_f);
     return udp_data_len;

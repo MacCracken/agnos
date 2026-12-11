@@ -483,6 +483,7 @@ fn ntp_now() { return 0; }
 # proc_count collapsed, under proctab_lock), and this stub releases nothing — so it answers x86's refusal, -1. It is
 # reached only through proc_birth_check's 0, which the always-1 stub above never returns; a real aarch64 birth check
 # needs a real release with it, or a refused birth leaves its slot CLAIMING with proc_count un-collapsed.
+fn esp_confirm() { return 0; }            # 1.57.20 — core/esp.cyr: no gnoboot here, so never a trial to confirm
 fn elf_load_from_file(path, namelen, argv_src, argv_len) { return 0 - 1; }
 fn exec_env_src_set(v) { return 0; }
 fn exec_env_len_set(v) { return 0; }
