@@ -685,6 +685,10 @@ run_gate "ext2 WRITE regression (W1-W5)"             "EXT2_WRITE_SELFTEST=1"    
 # crash cuts, each held to old-or-new before AND after e2fsck -fy, then tests/rnrep in ring 3 at -smp 1 and 4. Builds its
 # own flag and plain kernels and leaves a plain one.
 run_gate "1.57.17 ext2 rename-replace: 21 crash cuts (old-or-new before+after e2fsck -fy) + tests/rnrep ring 3 -smp 1/4 (staging x20, open fd keeps the replaced file, refusals, flock#59 on a dir fd)" "" "ext2-rename-replace-smoke.sh"
+# ⭐ issue 2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files: files past the single-indirect range, every
+# kind of block map freed whole (extent trees to depth 5), 64-bit sizes. Four lanes (ext2 / ext4, 4 KiB / 1 KiB blocks),
+# the host's word after every boot: e2fsck silent, dumpe2fs state, the bytes, the free count. Builds its own plain kernel.
+run_gate "ext2/ext4 big files: double/triple-indirect written, replaced, rewritten, deleted; extent files (depth 0-5), directories, symlinks, shared xattr blocks freed whole; past 4 GiB; full disk; damaged tree refused (4 lanes, -smp 1 + 4)" "" "ext2-bigfile-smoke.sh"
 # ⭐ 1.57.12 (ROOM review) — klug-spill-smoke had NO ROW since it shipped (1.56.10, H1), and since 1.57.12 it is the one
 # gate that reads the klug ring BYTE FOR BYTE after the ROOM moved it: the kernel spills the ring to /klug.txt on an
 # ext2 NVMe partition, the host reads it back with debugfs and compares it with the serial capture — the 8 KB early

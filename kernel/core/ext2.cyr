@@ -1278,30 +1278,65 @@ fn ext2_alloc_block(goal) {
     return 0;   # ENOSPC
 }
 
-# Free a data block. Caller must have cleared the pointer to it first
-# (doc § 3 — free the pointer before the bit). Returns 0 / -1.
-fn ext2_free_block(block_num) {
+# Free the run of `count` blocks starting at `start`. A run costs one bitmap write, one descriptor write and one
+# superblock write for each block group it touches, however long it is: a 6 MiB file that lies in one piece is one such
+# set, where a call per block was 1,536 of them. Nothing on disk may still point at the run (doc § 3: free the pointer
+# before the bit). A block whose bit is already clear is skipped and reported, and the rest of the run is still freed.
+# Returns 0, or -1 when any block could not be freed: out of range, already free, or an I/O error.
+#
+# THE RANGE CHECK COMES FIRST. The block numbers come from a file's own block map, so on a damaged file system they can
+# hold anything, and a number past the end would index a group descriptor that does not exist. FreeBSD ext2_blkfree
+# refuses `bno >= e2fs_bcount` the same way. first_data_block itself holds the superblock and is never a file's.
+fn ext2_free_blocks(start, count) {
     if (ext2_active == 0)   { return 0 - 1; }
     if (ext2_write_ok == 0) { return 0 - 1; }
-    if (block_num < ext2_first_data_block) { return 0 - 1; }
+    if (ext2_blk_range_ok(start, count) == 0) { return 0 - 1; }
 
-    var rel   = block_num - ext2_first_data_block;
-    var group = rel / ext2_blocks_per_group;
-    var b     = rel - group * ext2_blocks_per_group;
+    var bad  = 0;
+    var blk  = start;
+    var left = count;
+    while (left > 0) {
+        var rel   = blk - ext2_first_data_block;
+        var group = rel / ext2_blocks_per_group;
+        var b     = rel - group * ext2_blocks_per_group;
+        var n     = ext2_blocks_per_group - b;           # what is left of this group
+        if (n > left) { n = left; }
 
-    if (ext2_bgdt_load_for_group(group) != 0) { return 0 - 1; }   # multi-chunk (1.45.15)
-    var bbmp = ext2_grp_block_bitmap(group);
-    if (ext2_read_block(bbmp, &ext2_bitmap_buf) != 0) { return 0 - 1; }
-    if (ext2_bitmap_get(&ext2_bitmap_buf, b) == 0) { return 0 - 1; }   # double-free guard
-    ext2_bitmap_clear(&ext2_bitmap_buf, b);
-    if (ext2_write_block(bbmp, &ext2_bitmap_buf) != 0) { return 0 - 1; }
-    if (ext2_csum_on != 0) { ext2_set_block_bitmap_csum(group, &ext2_bitmap_buf); }
-    ext2_grp_set_free_blocks(group, ext2_grp_free_blocks(group) + 1);
-    if (ext2_write_bgdt() != 0) { return 0 - 1; }
-    ext2_sb_set_free_blocks_count(&ext2_sb_buf, ext2_sb_free_blocks_count(&ext2_sb_buf) + 1);
-    if (ext2_write_superblock() != 0) { return 0 - 1; }
+        if (ext2_bgdt_load_for_group(group) != 0) { return 0 - 1; }   # multi-chunk (1.45.15)
+        # BLOCK_UNINIT: mkfs never wrote this group's bitmap and none of its blocks is in use, so a file cannot own one.
+        if ((ext2_grp_bg_flags(group) & 0x2) != 0) {
+            bad = 1;
+        } else {
+            var bbmp = ext2_grp_block_bitmap(group);
+            if (ext2_read_block(bbmp, &ext2_bitmap_buf) != 0) { return 0 - 1; }
+            var cleared = 0;
+            var i = 0;
+            while (i < n) {
+                if (ext2_bitmap_get(&ext2_bitmap_buf, b + i) == 1) {
+                    ext2_bitmap_clear(&ext2_bitmap_buf, b + i);
+                    cleared = cleared + 1;
+                }
+                i = i + 1;
+            }
+            if (cleared < n) { bad = 1; }                # a double free
+            if (cleared > 0) {
+                if (ext2_write_block(bbmp, &ext2_bitmap_buf) != 0) { return 0 - 1; }
+                if (ext2_csum_on != 0) { ext2_set_block_bitmap_csum(group, &ext2_bitmap_buf); }
+                ext2_grp_set_free_blocks(group, ext2_grp_free_blocks(group) + cleared);
+                if (ext2_write_bgdt() != 0) { return 0 - 1; }
+                ext2_sb_set_free_blocks_count(&ext2_sb_buf, ext2_sb_free_blocks_count(&ext2_sb_buf) + cleared);
+                if (ext2_write_superblock() != 0) { return 0 - 1; }
+            }
+        }
+        blk  = blk + n;
+        left = left - n;
+    }
+    if (bad == 1) { return 0 - 1; }
     return 0;
 }
+
+# Free one block. Caller must have cleared the pointer to it first (doc § 3). Returns 0 / -1.
+fn ext2_free_block(block_num) { return ext2_free_blocks(block_num, 1); }
 
 # --- inode allocator --------------------------------------------------
 # is_dir != 0 bumps bg_used_dirs_count. Returns the (1-based) inode#, 0 if
@@ -1549,15 +1584,18 @@ fn ext2_extent_logical_to_physical(inode_buf, logical_block) {
 # as the inode csum: crc32c(crc32c(crc32c(seed, ino), i_generation), node[0..tail))
 # stored at EXT4_EXTENT_TAIL_OFFSET = 12 + eh_max*12. The INLINE ROOT carries no
 # tail (the inode checksum covers it); only on-disk tree blocks need this.
-fn ext2_extent_node_csum_stamp(node_buf, inode_num, inode_buf) {
-    if (ext2_csum_on == 0) { return 0; }
+fn ext2_extent_node_csum_calc(node_buf, inode_num, gen) {
     var tail = 12 + ext2_load16_le(node_buf, 4) * 12;          # after eh_max entries
     var ile[4]; ext2_store32_le(&ile, 0, inode_num);
     var crc = ext2_crc32c(ext2_csum_seed, &ile, 4);
-    var gle[4]; ext2_store32_le(&gle, 0, ext2_load32_le(inode_buf, 100));   # i_generation
+    var gle[4]; ext2_store32_le(&gle, 0, gen);                 # i_generation
     crc = ext2_crc32c(crc, &gle, 4);
-    crc = ext2_crc32c(crc, node_buf, tail);
-    ext2_store32_le(node_buf, tail, crc);
+    return ext2_crc32c(crc, node_buf, tail);
+}
+fn ext2_extent_node_csum_stamp(node_buf, inode_num, inode_buf) {
+    if (ext2_csum_on == 0) { return 0; }
+    var tail = 12 + ext2_load16_le(node_buf, 4) * 12;
+    ext2_store32_le(node_buf, tail, ext2_extent_node_csum_calc(node_buf, inode_num, ext2_load32_le(inode_buf, 100)));
     return 0;
 }
 
@@ -2946,13 +2984,32 @@ fn ext2_orphan_add(ino, is_dir) {
     return 0 - 1;
 }
 
-# Free the links-0 inode `ino`, which ext2_inode_buf holds: i_dtime, then its blocks, then its bitmap bit (doc § 3's
-# free order; the dtime sentinel is explained at ext2_unlink). Returns 0 / -1.
+# Free the links-0 inode `ino`, which ext2_inode_buf holds: i_dtime, then its extended-attribute block, then its blocks,
+# then its bitmap bit (doc § 3's free order; the dtime sentinel is explained at ext2_unlink). Returns 0 / -1.
+# When its blocks cannot be freed the inode KEEPS ITS BIT: the two then read as one unfinished deletion (links 0, a
+# dtime, still marked in use), which e2fsck completes. With the bit given back the next create would take the inode over
+# and erase the only record of whose blocks they were. The name is gone by now either way; -1 says the space is not back.
 fn ext2_inode_free_now(ino, is_dir) {
     ext2_store32_le(&ext2_inode_buf, 20, 1748000000);   # i_dtime: a timestamp, never an orphan-chain pointer
+    var xb = ext2_inode_xattr_blk(&ext2_inode_buf);
+    if (xb != 0) {                                      # the inode lets go of it on disk before it is freed
+        ext2_store32_le(&ext2_inode_buf, 0x68, 0);
+        ext2_store16_le(&ext2_inode_buf, 0x76, 0);
+        # ... and stops counting it. A short symlink is told apart by owning no block (ext2_inode_has_map): left in
+        # i_blocks, this one would make the target's letters read as block pointers.
+        ext2_inode_add_blocks(&ext2_inode_buf, 0 - 1);
+    }
     if (ext2_put_inode(ino, &ext2_inode_buf) != 0) { return 0 - 1; }
-    ext2_truncate_zero(ino);
-    ext2_free_inode(ino, is_dir);
+    var bad = 0;
+    if (xb != 0) {
+        if (ext2_xattr_release(xb) != 0) {
+            kprintln("ext2: an extended-attribute block could not be freed; run e2fsck", 64);
+            bad = 1;
+        }
+    }
+    if (ext2_truncate_zero(ino) < 0) { return 0 - 1; }
+    if (ext2_free_inode(ino, is_dir) != 0) { return 0 - 1; }
+    if (bad == 1) { return 0 - 1; }
     return 0;
 }
 
@@ -4009,92 +4066,234 @@ fn ext2_getdents(dir_ino, start_off, ubuf, ubufsize) {
 # === File-data write + truncate (WRITE arc 1.33.x — W3) ===============
 #
 # ext2_write_at is the mutating sibling of ext2_read_at; ext2_bmap_alloc
-# the allocating sibling of ext2_logical_to_physical. Scope: direct +
-# single-indirect block allocation (covers files up to 12*bs + (bs/4)*bs
-# = ~4 MB on 4K blocks — every base-stage file). Double/triple-indirect
-# allocation is deferred (the read path supports reading all levels; we
-# just don't write files that large at base stage). All gated on
-# ext2_write_ok. Commit order per doc § 3.
+# the allocating sibling of ext2_logical_to_physical, at all four depths:
+# direct, single-, double- and triple-indirect. (Until 2026-12-10 it stopped
+# at single-indirect, so a new file ended at 12 + bs/4 blocks: 4,243,456
+# bytes on 4 KiB blocks.) The size a file may reach is ext2_max_filesize's.
+# All gated on ext2_write_ok. Commit order per doc § 3.
 
 # Per-op allocation accounting (for i_blocks) + "data block was freshly
 # allocated" flag (for zero-vs-RMW on a partial write).
 var ext2_bmap_alloc_count = 0;
 var ext2_bmap_was_new     = 0;
 
-# Map logical block -> physical, ALLOCATING the data block (and the
-# single-indirect block, if needed) when absent. Mutates inode_buf in
-# place (i_block[] for direct; i_block[12] when the indirect block is
-# born). Bumps ext2_bmap_alloc_count per block allocated (data + indirect)
-# and sets ext2_bmap_was_new=1 iff the returned DATA block is new. Returns
-# phys block# (>0), or 0 on ENOSPC / unsupported depth.
+# The scratch block of one level of a walk through an indirect tree, the level nearest the inode being 0. One buffer a
+# level, so the whole path stays in memory while a missing part of it is built (the reader uses the same three).
+fn ext2_ind_buf(level) {
+    if (level == 0) { return &ext2_indirect_buf_l1; }
+    if (level == 1) { return &ext2_indirect_buf_l2; }
+    return &ext2_indirect_buf_l3;
+}
+
+# May `count` blocks at `blk` belong to a file? 1 / 0. For block numbers read from a file's map, which a damaged file
+# system can fill with anything. Block first_data_block is the superblock's.
+fn ext2_blk_range_ok(blk, count) {
+    if (count < 1) { return 0; }
+    if (blk <= ext2_first_data_block) { return 0; }
+    if (blk + count > ext2_sb_blocks_count(&ext2_sb_buf)) { return 0; }
+    return 1;
+}
+
+# Give back the `n` blocks in newb[]: an allocation that stopped part way. Nothing on disk points at any of them.
+fn ext2_bmap_unwind(newb, n) {
+    var i = 0;
+    while (i < n) { ext2_free_block(load64(newb + i * 8)); i = i + 1; }
+    return 0;
+}
+
+# Map logical block -> physical, ALLOCATING the data block, and every indirect block missing on the way to it, when
+# absent. Mutates inode_buf in place (its i_block[] slot, when the branch hangs off the inode); the caller writes the
+# inode. Bumps ext2_bmap_alloc_count per block allocated (data + indirect) and sets ext2_bmap_was_new=1 iff the returned
+# DATA block is new. Returns phys block# (>0), or 0 on ENOSPC, an I/O error, or a block past the triple-indirect range.
+#
+# The layout (nongnu ext2 doc "i_block"; Linux Documentation/filesystems/ext4/ifork.rst; the same arithmetic in FreeBSD
+# ext2_getlbns and Haiku DataStream::FindBlock), with p = blocksize / 4 pointers to a block:
+#   i_block[0..11]  the first 12 data blocks
+#   i_block[12]     1 level:  the next p
+#   i_block[13]     2 levels: the next p*p
+#   i_block[14]     3 levels: the next p*p*p
+#
+# THE BRANCH IS BUILT WHOLE, THEN LINKED BY ONE WRITE. The missing blocks (indirect ones first, so they sit just ahead of
+# the data, as every other ext2 writer lays them) are allocated together; each new indirect block goes to disk naming
+# the next; then one pointer in what already existed, an indirect block or the inode, makes the branch reachable. So no
+# pointer on disk ever names a block that holds garbage (FreeBSD ext2_balloc: "write synchronously so that indirect
+# blocks never point at garbage"), a cut before the last write loses blocks and nothing else (e2fsck reclaims them), and
+# running out of space half way gives every block back instead of leaving empty indirect blocks in the file.
 fn ext2_bmap_alloc(inode_buf, lblk) {
     ext2_bmap_was_new = 0;
     if (ext2_write_ok == 0) { return 0; }
     # Extent-mapped inodes (i_flags & EXTENTS_FL 0x80000): i_block[] holds
     # an ext4 extent header, NOT direct/indirect pointers — walking it as
-    # pointers corrupts the tree. Extent *allocation* is a deferred cycle
-    # (audit § 11); refuse here so the writer never authors into an extent
-    # inode. New AGNOS files are always indirect (ext2_create zeroes
-    # i_flags), so this only fires on Linux-created (mkfs/cp) extent files
-    # + dirs — for which inserting into an EXISTING block still works (that
-    # path reads via the extent walker + writes the block back directly;
+    # pointers corrupts the tree. Their blocks come from ext2_extent_bmap_alloc
+    # (ext2_write_at picks the path); refuse here so no other caller authors
+    # into an extent inode. New AGNOS files are always indirect (ext2_create
+    # zeroes i_flags), so this only fires on Linux-created (mkfs/cp) extent
+    # files + dirs — for which inserting into an EXISTING block still works
+    # (that path reads via the extent walker + writes the block back directly;
     # only block *append* lands here). 1.33.1 bite 1.
     if ((ext2_inode_flags(inode_buf) & 0x80000) != 0) { return 0; }
+    if (lblk < 0) { return 0; }
     var ptrs = ext2_blocksize / 4;
 
-    # --- direct (0..11) ---
-    if (lblk < 12) {
-        var p = ext2_inode_block_ptr(inode_buf, lblk);
-        if (p != 0) { return p; }
-        var nb = ext2_alloc_block(0);
-        if (nb <= 0) { return 0; }
-        ext2_bmap_alloc_count = ext2_bmap_alloc_count + 1;
-        ext2_bmap_was_new = 1;
-        ext2_inode_set_block_ptr(inode_buf, lblk, nb);
-        return nb;
-    }
-
-    # --- single-indirect (12 .. 12+ptrs-1) ---
-    if (lblk < 12 + ptrs) {
-        var idx = lblk - 12;
-        var ind = ext2_inode_block_ptr(inode_buf, 12);
-        if (ind == 0) {
-            # birth the indirect block: alloc + zero + write, then link it.
-            ind = ext2_alloc_block(0);
-            if (ind <= 0) { return 0; }
-            ext2_bmap_alloc_count = ext2_bmap_alloc_count + 1;
-            var z = 0;
-            while (z < ext2_blocksize) { store8(&ext2_indirect_buf_l1 + z, 0); z = z + 1; }
-            if (ext2_write_block(ind, &ext2_indirect_buf_l1) != 0) { return 0; }
-            ext2_inode_set_block_ptr(inode_buf, 12, ind);
+    # Which i_block[] slot, how many indirect blocks below it, and the index into each.
+    var idx[24];                                     # 3 words (a LOCAL array is N BYTES)
+    var slot  = lblk;
+    var depth = 0;
+    if (lblk >= 12) {
+        var off = lblk - 12;
+        if (off < ptrs) {
+            slot = 12; depth = 1;
+            store64(&idx, off);
+        } elif (off - ptrs < ptrs * ptrs) {
+            slot = 13; depth = 2;
+            off = off - ptrs;
+            store64(&idx,     off / ptrs);
+            store64(&idx + 8, off % ptrs);
+        } elif (off - ptrs - ptrs * ptrs < ptrs * ptrs * ptrs) {
+            slot = 14; depth = 3;
+            off = off - ptrs - ptrs * ptrs;
+            store64(&idx,      off / (ptrs * ptrs));
+            store64(&idx + 8,  (off / ptrs) % ptrs);
+            store64(&idx + 16, off % ptrs);
+        } else {
+            return 0;                                # past the triple-indirect range
         }
-        if (ext2_read_block(ind, &ext2_indirect_buf_l1) != 0) { return 0; }
-        var dp = ext2_load32_le(&ext2_indirect_buf_l1, idx * 4);
-        if (dp != 0) { return dp; }
-        var db = ext2_alloc_block(ind);             # goal: near the indirect block
-        if (db <= 0) { return 0; }
-        ext2_bmap_alloc_count = ext2_bmap_alloc_count + 1;
-        ext2_bmap_was_new = 1;
-        ext2_store32_le(&ext2_indirect_buf_l1, idx * 4, db);
-        if (ext2_write_block(ind, &ext2_indirect_buf_l1) != 0) { return 0; }
-        return db;
     }
 
-    return 0;   # double/triple-indirect allocation deferred (base-stage cap)
+    # Walk down as far as the path exists: d levels of it, their block numbers in cur[] and their contents in
+    # ext2_ind_buf(0 .. d-1).
+    var cur[24];
+    var blk = ext2_inode_block_ptr(inode_buf, slot);
+    var d   = 0;
+    while (d < depth && blk != 0) {
+        if (ext2_blk_range_ok(blk, 1) == 0) { return 0; }        # never write through a damaged map
+        if (ext2_read_block(blk, ext2_ind_buf(d)) != 0) { return 0; }
+        store64(&cur + d * 8, blk);
+        blk = ext2_load32_le(ext2_ind_buf(d), load64(&idx + d * 8) * 4);
+        d = d + 1;
+    }
+    if (blk != 0) {                                              # already mapped
+        if (ext2_blk_range_ok(blk, 1) == 0) { return 0; }
+        return blk;
+    }
+
+    # Allocate what is missing: depth - d indirect blocks, then the data block.
+    var newb[32];                                    # 4 words
+    var n    = depth - d + 1;
+    var goal = 0;                                    # near what the branch hangs from
+    if (d > 0) { goal = load64(&cur + (d - 1) * 8); }
+    elif (slot > 0) { goal = ext2_inode_block_ptr(inode_buf, slot - 1); }
+    var i = 0;
+    while (i < n) {
+        var nb = ext2_alloc_block(goal);
+        if (nb <= 0) { ext2_bmap_unwind(&newb, i); return 0; }
+        store64(&newb + i * 8, nb);
+        goal = nb;
+        i = i + 1;
+    }
+
+    # The new indirect blocks, each naming the next one down.
+    i = 0;
+    while (i < n - 1) {
+        var ib = ext2_ind_buf(d + i);
+        memset(ib, 0, ext2_blocksize);
+        ext2_store32_le(ib, load64(&idx + (d + i) * 8) * 4, load64(&newb + (i + 1) * 8));
+        if (ext2_write_block(load64(&newb + i * 8), ib) != 0) { ext2_bmap_unwind(&newb, n); return 0; }
+        i = i + 1;
+    }
+
+    # The one link.
+    if (d == 0) {
+        ext2_inode_set_block_ptr(inode_buf, slot, load64(&newb));
+    } else {
+        var pb = ext2_ind_buf(d - 1);
+        ext2_store32_le(pb, load64(&idx + (d - 1) * 8) * 4, load64(&newb));
+        if (ext2_write_block(load64(&cur + (d - 1) * 8), pb) != 0) { ext2_bmap_unwind(&newb, n); return 0; }
+    }
+    ext2_bmap_alloc_count = ext2_bmap_alloc_count + n;
+    ext2_bmap_was_new = 1;
+    return load64(&newb + (n - 1) * 8);
+}
+
+# The largest size, in bytes, the file in inode_buf may reach. Three bounds, the smallest wins:
+#   · what its block map can name: 12 + p + p*p + p*p*p blocks for an indirect file, 2^32 - 1 for an extent file
+#     (ee_block is 32 bits);
+#   · what i_blocks can count: it is 32 bits of 512-byte sectors, indirect blocks included, unless the file system has
+#     HUGE_FILE (ro_compat 0x8), which adds i_blocks_high. On 4 KiB blocks that is just under 2 TiB;
+#   · a revision-0 superblock has no feature words, so it cannot say LARGE_FILE and its files end at 2^31 - 1. NetBSD
+#     ext2fs_setsize refuses there too (EFBIG); Linux rewrites the superblock to revision 1 instead.
+# Linux ext2_max_size / ext4_max_size are the same computation.
+fn ext2_max_filesize(inode_buf) {
+    if (ext2_sb_rev_level(&ext2_sb_buf) == 0) { return 0x7FFFFFFF; }
+    var p = ext2_blocksize / 4;
+    var meta = 0;
+    var cap  = 0xFFFFFFFF;
+    if ((ext2_inode_flags(inode_buf) & 0x80000) == 0) {
+        cap  = 12 + p + p * p + p * p * p;
+        meta = 1 + (1 + p) + (1 + p + p * p);        # the indirect blocks of a full tree
+    }
+    if ((ext2_sb_feature_ro_compat(&ext2_sb_buf) & 0x8) == 0) {
+        var lim = 0xFFFFFFFF / ext2_sectors_per_block - meta;
+        if (cap > lim) { cap = lim; }
+    }
+    return cap * ext2_blocksize;
+}
+
+# Count `n` more blocks in i_blocks (fewer when n is negative; never below none). In 512-byte sectors, or in file system
+# blocks when the inode carries HUGE_FILE_FL (0x40000); the high 16 bits (i_blocks_high, +0x74) exist only with the
+# HUGE_FILE feature (inodes.rst, i_blocks_lo).
+fn ext2_inode_add_blocks(inode_buf, n) {
+    var huge = 0;
+    if ((ext2_sb_feature_ro_compat(&ext2_sb_buf) & 0x8) != 0) { huge = 1; }
+    var sum = ext2_inode_blocks_lo(inode_buf);
+    if (huge == 1) { sum = sum | (ext2_load16_le(inode_buf, 0x74) << 32); }
+    if ((ext2_inode_flags(inode_buf) & 0x40000) != 0) { sum = sum + n; }
+    else                                              { sum = sum + n * ext2_sectors_per_block; }
+    if (sum < 0) { sum = 0; }
+    ext2_inode_set_blocks_lo(inode_buf, sum & 0xFFFFFFFF);
+    if (huge == 1) { ext2_store16_le(inode_buf, 0x74, (sum >> 32) & 0xFFFF); }
+    return 0;
+}
+
+# Set the file size, both halves. A regular file's high half is i_size_high (+108); ext2 called that word i_dir_acl.
+fn ext2_inode_set_filesize(inode_buf, size) {
+    ext2_inode_set_size_lo(inode_buf, size & 0xFFFFFFFF);
+    ext2_store32_le(inode_buf, 108, (size >> 32) & 0xFFFFFFFF);
+    return 0;
+}
+
+# A file of 2 GiB or more needs LARGE_FILE (ro_compat 0x2) in the superblock, so that a reader that knows only the low
+# half of i_size leaves the file system alone. Called before the inode is written, so no cut has the size without the
+# flag. The backup superblocks keep the old word: e2fsck ignores this bit when it compares them. Returns 0 / -1.
+fn ext2_need_large_file() {
+    var ro = ext2_sb_feature_ro_compat(&ext2_sb_buf);
+    if ((ro & 0x2) != 0) { return 0; }
+    ext2_store32_le(&ext2_sb_buf, 100, ro | 0x2);
+    if (ext2_write_superblock() != 0) {
+        ext2_store32_le(&ext2_sb_buf, 100, ro);
+        return 0 - 1;
+    }
+    return 0;
 }
 
 # Write `len` bytes from `src` at byte `offset` into a regular file.
 # Allocates blocks on demand (sparse holes between old EOF and offset stay
 # holes — their pointers remain 0, read-zero-filled). Grows i_size; bumps
 # i_blocks by (blocks allocated)*sectors_per_block. Returns bytes written
-# (>=0, may be < len on ENOSPC) or -1 on error. Per doc § 3 the data lands
-# before the inode pointer/size is persisted (put_inode is last).
+# (>=0, may be < len on ENOSPC or at the largest size the file may reach) or
+# -1 on error, an offset at or past that size included (Linux: EFBIG). Per
+# doc § 3 the data lands before the inode pointer/size is persisted
+# (put_inode is last).
 fn ext2_write_at(inode_num, offset, src, len) {
     if (ext2_active == 0)   { return 0 - 1; }
     if (ext2_write_ok == 0) { return 0 - 1; }
     if (len == 0)           { return 0; }
     if (ext2_get_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
     if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) != 0x8000) { return 0 - 1; }
+    if (offset < 0 || len < 0) { return 0 - 1; }
+    var maxsz = ext2_max_filesize(&ext2_inode_buf);
+    if (offset >= maxsz) { return 0 - 1; }
+    if (len > maxsz - offset) { len = maxsz - offset; }
     # EXTENTS_FL inodes route block-mapping through the extent path (1.37.0):
     # overwrite-in-place works at any depth (resolve via the reader); block
     # *append* is depth-0 only for now (extent-append returns 0 → partial
@@ -4168,15 +4367,13 @@ fn ext2_write_at(inode_num, offset, src, len) {
         rem = rem - chunk;
     }
 
-    # grow i_size (base stage = lo half only); add allocated blocks to i_blocks
+    # grow i_size (both halves; nothing written grows nothing); add allocated blocks to i_blocks
     var end_off = offset + written;
-    if (end_off > ext2_inode_size_lo(&ext2_inode_buf)) {
-        ext2_inode_set_size_lo(&ext2_inode_buf, end_off);
+    if (written > 0 && end_off > ext2_inode_filesize(&ext2_inode_buf)) {
+        if (end_off > 0x7FFFFFFF) { if (ext2_need_large_file() != 0) { return 0 - 1; } }
+        ext2_inode_set_filesize(&ext2_inode_buf, end_off);
     }
-    if (ext2_bmap_alloc_count > 0) {
-        var add = ext2_bmap_alloc_count * (ext2_blocksize / 512);
-        ext2_inode_set_blocks_lo(&ext2_inode_buf, ext2_inode_blocks_lo(&ext2_inode_buf) + add);
-    }
+    if (ext2_bmap_alloc_count > 0) { ext2_inode_add_blocks(&ext2_inode_buf, ext2_bmap_alloc_count); }
     # The content changed, so mtime/ctime must move — otherwise a file agnos rewrites keeps whatever date
     # it was CREATED with, which is the same class of lie as the 1970 stamp and harder to notice.
     # ⚠ Deliberately in the shared tail, beside the i_size / i_blocks updates, so every write path that
@@ -4188,76 +4385,275 @@ fn ext2_write_at(inode_num, offset, src, len) {
     return written;
 }
 
-# Truncate a regular file to zero length: free all data blocks (direct +
-# single-indirect) and the indirect block, then i_size = i_blocks = 0.
-# Refuses (returns -1) if the file reaches double/triple-indirect — those
-# this driver never creates, and freeing them is a deferred sub-cycle.
-# Returns the count of blocks freed (>=0) or -1. Caller persists nothing
-# else (put_inode is done here). Frees per doc § 3 (pointer cleared, then
-# block freed).
+# === Emptying a file: both kinds of block map, freed whole ===========
+#
+# ext2_truncate_zero empties an inode: every data block, every indirect block, every extent tree node. Until 2026-12-10
+# it refused a file with double-indirect blocks and every extent file, and both its callers ignored the refusal, so
+# deleting or replacing one lost its blocks until e2fsck (issue 2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-
+# larger-files; every file a Linux mkfs.ext4 -d put on the image was an extent file).
+#
+# THREE STEPS, IN THIS ORDER:
+#   1. CHECK. Walk the whole map and change nothing: every block number in range, every extent node's magic, entry
+#      count, depth and (metadata_csum) checksum right, no more blocks than the file system has. A map that fails is
+#      refused here, with the file as it was. Nothing further down can meet a surprise half way through freeing.
+#   2. COMMIT. Write the inode empty: size 0, no blocks, an empty map. After this nothing on disk names the old blocks.
+#   3. FREE. Walk the saved map again and free what it names, in runs.
+# A cut between 2 and 3, or inside 3, leaves blocks that are marked in use and belong to nobody, which e2fsck reclaims.
+# The other order, free first and then the inode, has a cut where a live inode names blocks the next create may take.
+# FreeBSD ext2_ind_truncate does the same: "Update file and block pointers on disk before we start freeing blocks. If we
+# crash before free'ing blocks below, the blocks will be returned to the free list."
+#
+# THE JOURNAL NEEDS NO REVOKE RECORD. jbd2 revokes a freed metadata block so a later replay cannot write its old logged
+# copy over whatever took the block. agnos refuses to write until a dirty journal has been replayed and marked empty
+# (s_start 0), and each transaction it commits ends the same way, so the log never holds a block this frees.
+#
+# The walk keeps its state in these words (one ext2 op at a time, under fs_lock, like the scratch buffers).
+var ext2_tw_map[8];        # 64 bytes: the i_block[] being walked, copied out of the inode (60 used)
+var ext2_tw_ino  = 0;      # its inode number and i_generation: an extent node's checksum covers both
+var ext2_tw_gen  = 0;
+var ext2_tw_free = 0;      # 0 = the CHECK walk, 1 = the FREE walk
+var ext2_tw_n    = 0;      # blocks met so far
+var ext2_tw_run  = 0;      # the run being gathered: first block, length
+var ext2_tw_len  = 0;
+var ext2_tw_err  = 0;      # the FREE walk met a block it could not free (it goes on and frees the rest)
+
+fn ext2_tw_flush() {
+    if (ext2_tw_len == 0) { return 0; }
+    if (ext2_free_blocks(ext2_tw_run, ext2_tw_len) != 0) { ext2_tw_err = 1; }
+    ext2_tw_len = 0;
+    return 0;
+}
+
+# The walk met `n` blocks of the file at `blk`. 0, or -1 when they cannot be the file's.
+fn ext2_tw_take(blk, n) {
+    if (ext2_blk_range_ok(blk, n) == 0) { return 0 - 1; }
+    ext2_tw_n = ext2_tw_n + n;
+    # More blocks than the file system has: the map names some twice (or a node names itself). This also bounds the walk.
+    if (ext2_tw_n > ext2_sb_blocks_count(&ext2_sb_buf)) { return 0 - 1; }
+    if (ext2_tw_free == 0) { return 0; }
+    if (ext2_tw_len > 0) {
+        if (blk == ext2_tw_run + ext2_tw_len) { ext2_tw_len = ext2_tw_len + n; return 0; }
+        ext2_tw_flush();
+    }
+    ext2_tw_run = blk;
+    ext2_tw_len = n;
+    return 0;
+}
+
+# An indirect block and everything below it; `levels` = 1 when it names data blocks, 3 for i_block[14]. The block itself
+# is taken first: it sits just ahead of its data on disk, so the two join into one run. Freeing it does not disturb the
+# copy its pointers are read from (ext2_free_blocks has its own buffers).
+fn ext2_tw_indirect(blk, levels) {
+    if (ext2_blk_range_ok(blk, 1) == 0) { return 0 - 1; }
+    var buf = ext2_ind_buf(levels - 1);
+    if (ext2_read_block(blk, buf) != 0) { return 0 - 1; }
+    if (ext2_tw_take(blk, 1) != 0) { return 0 - 1; }
+    var ptrs = ext2_blocksize / 4;
+    var k = 0;
+    while (k < ptrs) {
+        var p = ext2_load32_le(buf, k * 4);
+        if (p != 0) {
+            var r = 0;
+            if (levels == 1) { r = ext2_tw_take(p, 1); }
+            else             { r = ext2_tw_indirect(p, levels - 1); }
+            if (r != 0) {
+                if (ext2_tw_free == 0) { return 0 - 1; }
+                ext2_tw_err = 1;                     # freeing: give back what can be
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+# Read the extent tree node `blk`, which must be `depth` levels above the data, into ext2_extent_buf. 0 / -1.
+fn ext2_tw_extent_load(blk, depth) {
+    if (ext2_blk_range_ok(blk, 1) == 0) { return 0 - 1; }
+    if (ext2_read_block(blk, &ext2_extent_buf) != 0) { return 0 - 1; }
+    if (ext2_extent_header_validate(&ext2_extent_buf, ext2_extent_cap_block()) == 0) { return 0 - 1; }
+    if (ext2_load16_le(&ext2_extent_buf, 6) != depth) { return 0 - 1; }
+    if (ext2_csum_on != 0) {
+        var tail = 12 + ext2_load16_le(&ext2_extent_buf, 4) * 12;
+        var want = ext2_extent_node_csum_calc(&ext2_extent_buf, ext2_tw_ino, ext2_tw_gen);
+        if (ext2_load32_le(&ext2_extent_buf, tail) != want) { return 0 - 1; }
+    }
+    return 0;
+}
+
+# One extent tree node and everything below it. blk 0 is the root, which lives in the inode (ext2_tw_map) and is no
+# block of the file. ONE BUFFER serves every depth: a child overwrites it, so an index node is read again after each
+# child. That costs one more read for each leaf, and only below an index block, and no buffer for each of the five
+# levels the format allows (ifork.rst, eh_depth).
+fn ext2_tw_extent(blk, depth) {
+    var hdr = &ext2_tw_map;
+    if (blk != 0) {
+        if (ext2_tw_extent_load(blk, depth) != 0) { return 0 - 1; }
+        if (ext2_tw_take(blk, 1) != 0) { return 0 - 1; }
+        hdr = &ext2_extent_buf;
+    }
+    var n = ext2_load16_le(hdr, 2);
+    var i = 0;
+    while (i < n) {
+        var e = hdr + 12 + i * 12;
+        var r = 0;
+        if (depth == 0) {
+            # ee_len above 32768 is an unwritten extent of ee_len - 32768 blocks: allocated all the same.
+            var len = ext2_load16_le(e, 4);
+            if (len > 0x8000) { len = len - 0x8000; }
+            r = ext2_tw_take(ext2_load32_le(e, 8) | (ext2_load16_le(e, 6) << 32), len);
+        } else {
+            var child = ext2_load32_le(e, 4) | (ext2_load16_le(e, 8) << 32);
+            if (child == 0) { return 0 - 1; }
+            r = ext2_tw_extent(child, depth - 1);
+            if (blk != 0) { if (i + 1 < n) {
+                    if (ext2_tw_extent_load(blk, depth) != 0) { return 0 - 1; }
+                }}
+        }
+        if (r != 0) {
+            if (ext2_tw_free == 0) { return 0 - 1; }
+            ext2_tw_err = 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Walk ext2_tw_map: check it (freeing 0) or free it (freeing 1). Returns 0, or -1: a damaged map, or a block that could
+# not be freed. ext2_tw_n is the number of blocks met.
+fn ext2_tw_walk(is_extent, freeing) {
+    ext2_tw_free = freeing;
+    ext2_tw_n    = 0;
+    ext2_tw_len  = 0;
+    ext2_tw_err  = 0;
+    if (is_extent == 1) {
+        if (ext2_extent_header_validate(&ext2_tw_map, 4) == 0) { return 0 - 1; }     # the root holds 4
+        var depth = ext2_load16_le(&ext2_tw_map, 6);
+        if (depth > 5) { return 0 - 1; }
+        if (ext2_tw_extent(0, depth) != 0) {
+            if (freeing == 0) { return 0 - 1; }
+            ext2_tw_err = 1;
+        }
+    } else {
+        var i = 0;
+        while (i < 15) {
+            var p = ext2_load32_le(&ext2_tw_map, i * 4);
+            if (p != 0) {
+                var r = 0;
+                if (i < 12) { r = ext2_tw_take(p, 1); }
+                else        { r = ext2_tw_indirect(p, i - 11); }
+                if (r != 0) {
+                    if (freeing == 0) { return 0 - 1; }
+                    ext2_tw_err = 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    ext2_tw_flush();
+    if (ext2_tw_err != 0) { return 0 - 1; }
+    return 0;
+}
+
+# The inode's extended-attribute block (i_file_acl, +0x68, its high half at +0x76 on a 64BIT file system), 0 = none. It
+# is counted in i_blocks and is no part of the block map.
+fn ext2_inode_xattr_blk(inode_buf) {
+    var b = ext2_load32_le(inode_buf, 0x68);
+    if ((ext2_sb_feature_incompat(&ext2_sb_buf) & 0x80) != 0) { b = b | (ext2_load16_le(inode_buf, 0x76) << 32); }
+    return b;
+}
+
+# Does i_block[] hold a block map? 1 / 0. A regular file's and a directory's does, and so does a symlink's unless the
+# target itself is stored there (a fast symlink: no blocks but the attribute block's). A device node keeps its device
+# number in those bytes, and a fifo or a socket nothing: read as block pointers they would free somebody else's blocks.
+fn ext2_inode_has_map(inode_buf) {
+    var t = ext2_inode_mode(inode_buf) & 0xF000;
+    if (t == 0x8000) { return 1; }
+    if (t == 0x4000) { return 1; }
+    if (t != 0xA000) { return 0; }
+    if ((ext2_inode_flags(inode_buf) & 0x80000) != 0) { return 1; }
+    var own = ext2_inode_blocks_lo(inode_buf);
+    if (ext2_inode_xattr_blk(inode_buf) != 0) { own = own - ext2_sectors_per_block; }
+    if (own <= 0) { return 0; }
+    return 1;
+}
+
+# Make the inode empty and free every block it had (the block above has the order and why). The extended-attribute block
+# stays: it belongs to the inode, not to the contents. Returns the number of blocks freed (>= 0), or -1: the map is
+# damaged or the inode could not be written, and then nothing was changed; or the file is empty and some of its blocks
+# could not be freed. Both are named on the log, and e2fsck repairs both.
 fn ext2_truncate_zero(inode_num) {
     if (ext2_active == 0)   { return 0 - 1; }
     if (ext2_write_ok == 0) { return 0 - 1; }
     if (ext2_get_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
-    if ((ext2_inode_flags(&ext2_inode_buf) & 0x80000) != 0) {
-        kprintln("ext2: truncate of extent inode unsupported (deferred)", 53);
+
+    var has_map   = ext2_inode_has_map(&ext2_inode_buf);
+    var is_extent = 0;
+    if (has_map == 1) {
+        if ((ext2_inode_flags(&ext2_inode_buf) & 0x80000) != 0) { is_extent = 1; }
+        memcpy(&ext2_tw_map, &ext2_inode_buf + 40, 60);
+        ext2_tw_ino = inode_num;
+        ext2_tw_gen = ext2_load32_le(&ext2_inode_buf, 100);
+        if (ext2_tw_walk(is_extent, 0) != 0) {
+            kprint("ext2: inode ", 12);
+            kprint_num(inode_num);
+            kprintln(" has a damaged block map, so none of its blocks were freed; run e2fsck", 70);
+            return 0 - 1;
+        }
+        memset(&ext2_inode_buf + 40, 0, 60);
+        if (is_extent == 1) {                        # an empty tree: the header alone
+            ext2_store16_le(&ext2_inode_buf, 40, 0xF30A);
+            ext2_store16_le(&ext2_inode_buf, 44, 4);
+        }
+    }
+    ext2_inode_set_filesize(&ext2_inode_buf, 0);
+    # i_blocks: only the attribute block is left. HUGE_FILE_FL goes with the rest: it changes the unit i_blocks is
+    # counted in, and only a file too large for 32 bits of sectors has it.
+    ext2_store32_le(&ext2_inode_buf, 32, ext2_inode_flags(&ext2_inode_buf) & (0xFFFFFFFF ^ 0x40000));
+    var keep = 0;
+    if (ext2_inode_xattr_blk(&ext2_inode_buf) != 0) { keep = ext2_sectors_per_block; }
+    ext2_inode_set_blocks_lo(&ext2_inode_buf, keep);
+    ext2_store16_le(&ext2_inode_buf, 0x74, 0);       # i_blocks_high
+    ext2_stamp_mtime(&ext2_inode_buf);
+    if (ext2_put_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
+
+    if (has_map == 0) { return 0; }
+    if (ext2_tw_walk(is_extent, 1) != 0) {
+        kprint("ext2: inode ", 12);
+        kprint_num(inode_num);
+        kprintln(" was emptied but some of its blocks could not be freed; run e2fsck", 66);
         return 0 - 1;
     }
+    return ext2_tw_n;
+}
 
-    # FAST SYMLINK guard: a symlink with i_blocks == 0 stores its target string
-    # INLINE in the i_block[] area — those words are ASCII, NOT block pointers.
-    # Walking them below would free garbage blocks derived from the target's
-    # bytes (e.g. "/hl_b.txt" → i_block[2] = 0x00000074 = block 116, an
-    # inode-table block → e2fsck "multiply-claimed block / off-by-one free").
-    # A fast symlink owns zero data blocks, so there is nothing to free.
-    if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) == 0xA000) {
-        if (ext2_inode_blocks_lo(&ext2_inode_buf) == 0) {
-            ext2_inode_set_size_lo(&ext2_inode_buf, 0);
-            ext2_store32_le(&ext2_inode_buf, 108, 0);       # i_size_high = 0
-            if (ext2_put_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
-            return 0;
-        }
+# AO_TRUNC's half of open#7: empty a REGULAR file. Anything else is refused untouched: until 2026-12-10 an open of a
+# directory with AO_TRUNC freed the directory's blocks first and was refused afterwards. Returns 0 / -1.
+fn ext2_truncate_file(inode_num) {
+    if (ext2_get_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
+    if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) != 0x8000) { return 0 - 1; }
+    if (ext2_truncate_zero(inode_num) < 0) { return 0 - 1; }
+    return 0;
+}
+
+# Drop one reference to the extended-attribute block `blk`; the last one frees it. Files with the same attributes may
+# share one (h_refcount, +4). The checksum at +16 covers the block number (64-bit LE) and the block with that field zero
+# (FreeBSD ext2_extattr_blk_csum). FreeBSD ext2_extattr_free is the same step of its ext2_inactive. Returns 0 / -1.
+fn ext2_xattr_release(blk) {
+    if (ext2_blk_range_ok(blk, 1) == 0) { return 0 - 1; }
+    if (ext2_read_block(blk, &ext2_extent_buf) != 0) { return 0 - 1; }
+    if (ext2_load32_le(&ext2_extent_buf, 0) != 0xEA020000) { return 0 - 1; }
+    var refs = ext2_load32_le(&ext2_extent_buf, 4);
+    if (refs <= 1) { return ext2_free_block(blk); }
+    ext2_store32_le(&ext2_extent_buf, 4, refs - 1);
+    if (ext2_csum_on != 0) {
+        var ble[8];
+        ext2_store32_le(&ble, 0, blk & 0xFFFFFFFF);
+        ext2_store32_le(&ble, 4, (blk >> 32) & 0xFFFFFFFF);
+        ext2_store32_le(&ext2_extent_buf, 16, 0);
+        var crc = ext2_crc32c(ext2_csum_seed, &ble, 8);
+        ext2_store32_le(&ext2_extent_buf, 16, ext2_crc32c(crc, &ext2_extent_buf, ext2_blocksize));
     }
-
-    var ptrs = ext2_blocksize / 4;
-    var freed = 0;
-
-    # double/triple-indirect present → refuse (we never create them)
-    if (ext2_inode_block_ptr(&ext2_inode_buf, 13) != 0) { return 0 - 1; }
-    if (ext2_inode_block_ptr(&ext2_inode_buf, 14) != 0) { return 0 - 1; }
-
-    # direct blocks
-    var i = 0;
-    while (i < 12) {
-        var p = ext2_inode_block_ptr(&ext2_inode_buf, i);
-        if (p != 0) {
-            ext2_inode_set_block_ptr(&ext2_inode_buf, i, 0);   # clear ptr first
-            ext2_free_block(p);
-            freed = freed + 1;
-        }
-        i = i + 1;
-    }
-
-    # single-indirect: free each data block, then the indirect block itself
-    var ind = ext2_inode_block_ptr(&ext2_inode_buf, 12);
-    if (ind != 0) {
-        if (ext2_read_block(ind, &ext2_indirect_buf_l1) != 0) { return 0 - 1; }
-        var k = 0;
-        while (k < ptrs) {
-            var dp = ext2_load32_le(&ext2_indirect_buf_l1, k * 4);
-            if (dp != 0) { ext2_free_block(dp); freed = freed + 1; }
-            k = k + 1;
-        }
-        ext2_inode_set_block_ptr(&ext2_inode_buf, 12, 0);
-        ext2_free_block(ind);
-        freed = freed + 1;
-    }
-
-    ext2_inode_set_size_lo(&ext2_inode_buf, 0);
-    ext2_store32_le(&ext2_inode_buf, 108, 0);     # i_size_high = 0
-    ext2_inode_set_blocks_lo(&ext2_inode_buf, 0);
-    if (ext2_put_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
-    return freed;
+    return ext2_write_block(blk, &ext2_extent_buf);
 }
 
 # === W1 write-path self-test (compile-gated EXT2_WRITE_SELFTEST) =======

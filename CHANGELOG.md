@@ -20,6 +20,72 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [Unreleased]
+
+### Fixed — ext2 / ext4: files past 4,243,456 bytes, and every block of a deleted or replaced file
+
+Issue [`2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files`](docs/development/issues/2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.md)
+(from ark and takumi). Invariants: [`docs/architecture/ext2-block-maps.md`](docs/architecture/ext2-block-maps.md).
+
+- **A new file grows through the double- and triple-indirect ranges** (`ext2_bmap_alloc`). It ended at 12 + blocksize/4
+  blocks: 4,243,456 bytes on 4 KiB blocks, 274,432 on 1 KiB. The missing indirect blocks and the data block are allocated
+  together and made reachable by one write, so a cut loses blocks and nothing else, and a full disk gets every block of an
+  unfinished branch back.
+- **Emptying a file frees all of it** (`ext2_truncate_zero`): double- and triple-indirect blocks, and extent trees at every
+  depth the format allows (5). It refused both, and its callers ignored that, so `unlink`#30, the file a `rename`#31
+  replaces and `open`#7 with `AO_TRUNC` lost the blocks until `e2fsck`. Every file on a rootfs from `mkfs.ext4 -d`, the
+  AGNOS disk image's, is an extent file. The whole map is checked first and refused if damaged (extent node checksums
+  included), then the inode is written empty, then the blocks are freed in runs.
+- **Deleting a 4,243,456-byte file costs 11 device writes, was 4,155** (QEMU `blklogwrites`, ext2, 4 KiB blocks). Writing
+  one costs the same as before (6,405, was 6,407).
+- **Sizes past 4 GiB**: `i_size_high` is written, and LARGE_FILE is set in the superblock before the first inode of 2 GiB
+  or more. A write ends at `ext2_max_filesize`: 2,194,719,883,264 bytes for a new file on 4 KiB blocks, 2,147,483,647 on a
+  revision-0 file system (both measured). One that starts there is -1.
+- **A write that allocates nothing no longer moves `i_size`** to its offset.
+- **The inode's extended-attribute block** is released with the inode (a shared one loses one reference). It was lost.
+- **A device node's number is no longer read as block pointers** when the node is deleted (`c 1 3` is block 259).
+
+### Breaking — `open`#7 with `AO_TRUNC` can fail; `unlink`#30 can report lost space
+
+- `open`#7 with `AO_TRUNC` returns **-1** when the file cannot be emptied: a damaged block map (the file is left as it was),
+  an I/O error, a read-only mount, or a name that is not a regular file. Through 1.57.19 it returned an fd onto the old
+  contents, and **an open of a directory with `AO_TRUNC` freed the directory's blocks, then returned -1**.
+- `unlink`#30, `rmdir`#10 and `rename`#31 over a name return **-1 with the name already changed** when the old inode's
+  blocks could not be freed. The inode then stays marked in use, so `e2fsck` finishes the deletion. The log names it: `ext2:
+  inode N has a damaged block map, so none of its blocks were freed; run e2fsck`.
+- **Migration:** none for a caller that checks its returns. After such an `unlink`, the name is gone: do not retry, run
+  `e2fsck`.
+
+### Added — `ext2-bigfile-smoke.sh`
+
+- Four lanes: ext2 and ext4 with `mkfs.ext4`'s defaults, each on 4 KiB and 1 KiB blocks. `tests/bigfile` runs in ring 3 on
+  a plain kernel; after every boot the host requires `e2fsck -fn` to print nothing beyond its passes, `dumpe2fs` state
+  `clean`, the bytes on the medium and the free-block count. New sweep row (`grep -c '^run_gate "' scripts/sweep.sh` 86 →
+  **87**). 1.57.19 fails 227 of its checks.
+- `ark-install-smoke.sh` takes `FIXTURE_ROOT=<dir>`: every regular file of a package of your own is compared with what ark
+  installed. ark 1.5.4 installs a 31,516,806-byte package whose files are 20,971,521, 6,291,456 and 4,243,457 bytes; on
+  1.57.19 the same package fails.
+
+### Still limited
+
+- An extent file takes new blocks only past its last one (filling a hole comes back short) and within one index block of
+  leaves; a directory with extents takes new names only until its blocks are full; the superblock is written as two sectors,
+  so with metadata_csum a cut between them leaves it to `e2fsck` and a backup. See the architecture note.
+
+### Gates
+
+- `ext2-bigfile-smoke.sh` **565/565**. The filesystem, exec, spawn, fork, lifecycle and ktest rows of the sweep **18/18**
+  (`SWEEP_ONLY`, 4 workers, 974 s, 0 serial retries). `check.sh` **39/40** (the `syscall ABI` gate alone, red by design, as
+  on the untouched tree). `test.sh --all` **8/8**. No full sweep.
+- The smokes with no sweep row: `jbd2-integration`, `-logdump`, `-refusal`, `-replay`, `-tx`, `-writepath`,
+  `ext2-multichunk`, `ext2-uninit`, `ext-extent` green, as before the change. `jbd2-crash-smoke` is VACUOUS on this host,
+  before and after it: its kills land before the stress loop. With later kill times, 5 of 10 landed on a live commit and all
+  10 images were `e2fsck -fn` clean.
+- Crash order: the guest's writes through a rewrite and a delete (ext4) and a 6 MiB write and delete (ext2), replayed to 391
+  cut points. 346 were judged and none leaves a live file naming a free block; a build that frees before it writes the
+  inode leaves three. The other 45 fell between the superblock's two sectors (see "Still limited").
+- `build/agnos` **2,743,408 B** (+9,776), 337,136 B under the image bound. **Built, gated, NOT burned.**
+
 ## [1.57.19] — 2026-11-09 — repairs: the ZFS write row's edgec count, the EXEC + RING3 spawn lanes
 
 The repair minor's next cut: the 1.57.18 sweep's ZFS write row (shipped red, operator 2026-11-08: "Ship red, fix in

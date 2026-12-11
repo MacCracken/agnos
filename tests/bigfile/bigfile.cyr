@@ -1,0 +1,203 @@
+# bigfile — the RING-3 half of the ext2 / ext4 large-file smoke.
+#
+# Issue: 2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files.
+# Seeded as /bin/agnsh on a PLAIN kernel by scripts/smoke/ext2-bigfile-smoke.sh. The host writes the commands into /cmds,
+# one a line, boots, and then reads the partition itself (e2fsck, dumpe2fs, debugfs): this program only DOES the file
+# operations, through the same syscalls cp, rm and ark use, and prints what each returned. One program, many cases: the
+# smoke is where a case is defined.
+#
+# A command is a letter and its arguments, separated by single spaces. <g> is a generation: the bytes of a file are a
+# function of the generation and the byte's offset in the file (b_word), so a stale block, a block in the wrong place and
+# a block of another file all read back wrong. Offsets and sizes are decimal.
+#   w <path> <n> <g>        a NEW file of n bytes (AO_CREAT|AO_EXCL), written in 64 KiB pieces
+#   t <path> <n> <g>        the same over an existing file (AO_CREAT|AO_TRUNC)
+#   p <path> <off> <n> <g>  open or create, lseek#58 to off, write n bytes (off a multiple of 8)
+#   v <path> <off> <n> <g>  open, lseek#58 to off, read n bytes back: the count of bytes that were right
+#   z <path> <off> <n>      the same against zeros (a hole)
+#   e <path>                open AO_WRONLY|AO_TRUNC and close: the fd's success is 0, a refusal -1
+#   f <path> <g>            write 64 KiB pieces until one comes back short: the bytes written (a full disk)
+#   r <from> <to>           rename#31
+#   u <path>                unlink#30
+#   d <path>                rmdir#10
+#   s <path>                stat#33: the size, or -1
+# Each prints `BIG <its number> <letter> ret=<r>`; w, t, p and f return the bytes written, or the open's -1. The last
+# line is `BIG-DONE cmds=<n>`, after a sync#12, and the program exits 0 (a non-zero exit drops kybernet into the
+# emergency shell).
+#
+# Raw `syscall(N, a1, a2, a3, a4)` with explicit zeros (a 3-argument call passes a garbage r10).
+
+# Module-scope `var X[N]` is N u64 = 8N BYTES.
+var b_lb[32];           # 256 B the current output line
+var B_LN = 0;
+var b_cmd[512];         # 4 KB the commands
+var b_io[8192];         # 64 KB the write / read buffer
+var b_st[6];            # 48 B stat#33 struct (§4.1)
+var B_POS = 0;          # the parser's position in b_cmd
+var B_END = 0;
+
+fn b_flush() { if (B_LN > 0) { syscall(1, 1, &b_lb, B_LN, 0); } B_LN = 0; return 0; }
+fn b_putc(ch) {
+    if (B_LN >= 250) { b_flush(); }
+    store8(&b_lb + B_LN, ch);
+    B_LN = B_LN + 1;
+    if (ch == 10) { b_flush(); }
+    return 0;
+}
+fn b_out(s) {
+    var i = 0;
+    while (load8(s + i) != 0) { b_putc(load8(s + i)); i = i + 1; }
+    return 0;
+}
+fn b_num(n) {
+    var d[24];
+    var i = 0;
+    if (n < 0) { b_putc(45); n = 0 - n; }
+    if (n == 0) { b_putc(48); return 0; }
+    while (n > 0) { store8(&d + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; b_putc(load8(&d + i)); }
+    return 0;
+}
+
+# ── the parser: the next word of the line, as a path (its length in B_WL) or a number ──
+var B_WL = 0;
+fn b_word_at() {
+    while (B_POS < B_END && load8(&b_cmd + B_POS) == 32) { B_POS = B_POS + 1; }
+    var s = B_POS;
+    while (B_POS < B_END && load8(&b_cmd + B_POS) > 32) { B_POS = B_POS + 1; }
+    B_WL = B_POS - s;
+    return &b_cmd + s;
+}
+fn b_arg_num() {
+    var p = b_word_at();
+    var v = 0;
+    var i = 0;
+    while (i < B_WL) { v = v * 10 + (load8(p + i) - 48); i = i + 1; }
+    return v;
+}
+
+# The 8 bytes at offset o of a file of generation g (o a multiple of 8). The host computes the same word.
+fn b_word(g, o) { return (o / 8 + 1) * 0x9E3779B97F4A7C15 + g * 0x0101010101010101; }
+
+# Write n bytes of generation g at the fd's position, which is offset o of the file. The bytes written.
+fn b_write(fd, o, n, g) {
+    var done = 0;
+    while (done < n) {
+        var c = n - done;
+        if (c > 65536) { c = 65536; }
+        var k = 0;
+        while (k < c) { store64(&b_io + k, b_word(g, o + done + k)); k = k + 8; }
+        var w = syscall(1, fd, &b_io, c, 0);
+        if (w < 0) { return done; }
+        done = done + w;
+        if (w != c) { return done; }
+    }
+    return done;
+}
+
+# Read n bytes at the fd's position (offset o) and compare. zero = 1: against zeros. The count of right bytes before the
+# first wrong one or the end of the file.
+fn b_verify(fd, o, n, g, zero) {
+    var done = 0;
+    while (done < n) {
+        var c = n - done;
+        if (c > 65536) { c = 65536; }
+        var r = syscall(5, fd, &b_io, c, 0);
+        if (r <= 0) { return done; }
+        var k = 0;
+        while (k < r) {
+            var want = 0;
+            if (zero == 0) { want = (b_word(g, (o + done + k) - ((o + done + k) % 8)) >> (((o + done + k) % 8) * 8)) & 0xFF; }
+            if (load8(&b_io + k) != want) { return done + k; }
+            k = k + 1;
+        }
+        done = done + r;
+    }
+    return done;
+}
+
+fn b_run(op) {
+    var p  = b_word_at();
+    var pl = B_WL;
+    var fd = 0 - 1;
+    var r  = 0 - 1;
+    var off = 0;
+    var n = 0;
+    var g = 0;
+    if (op == 119 || op == 116) {                            # w, t
+        n = b_arg_num();
+        g = b_arg_num();
+        var fl = 0x2101;                                     # AO_WRONLY|AO_CREAT|AO_EXCL
+        if (op == 116) { fl = 0x301; }                       # AO_WRONLY|AO_CREAT|AO_TRUNC
+        fd = syscall(7, p, pl, fl, 0);
+        if (fd < 0) { return 0 - 1; }
+        r = b_write(fd, 0, n, g);
+        syscall(6, fd, 0, 0, 0);
+        return r;
+    }
+    if (op == 112 || op == 118 || op == 122) {               # p, v, z
+        off = b_arg_num();
+        n = b_arg_num();
+        if (op != 122) { g = b_arg_num(); }
+        if (op == 112) { fd = syscall(7, p, pl, 0x101, 0); } # AO_WRONLY|AO_CREAT
+        else           { fd = syscall(7, p, pl, 0, 0); }
+        if (fd < 0) { return 0 - 1; }
+        if (syscall(58, fd, off, 0, 0) != off) { syscall(6, fd, 0, 0, 0); return 0 - 2; }
+        if (op == 112) { r = b_write(fd, off, n, g); }
+        if (op == 118) { r = b_verify(fd, off, n, g, 0); }
+        if (op == 122) { r = b_verify(fd, off, n, 0, 1); }
+        syscall(6, fd, 0, 0, 0);
+        return r;
+    }
+    if (op == 101) {                                         # e
+        fd = syscall(7, p, pl, 0x201, 0);
+        if (fd < 0) { return fd; }
+        syscall(6, fd, 0, 0, 0);
+        return 0;
+    }
+    if (op == 102) {                                         # f
+        g = b_arg_num();
+        fd = syscall(7, p, pl, 0x2101, 0);
+        if (fd < 0) { return 0 - 1; }
+        r = b_write(fd, 0, 0x40000000, g);
+        syscall(6, fd, 0, 0, 0);
+        return r;
+    }
+    if (op == 114) {                                         # r
+        var q = b_word_at();
+        return syscall(31, p, pl, q, B_WL);
+    }
+    if (op == 117) { return syscall(30, p, pl, 0, 0); }      # u
+    if (op == 100) { return syscall(10, p, pl, 0, 0); }      # d
+    if (op == 115) {                                         # s
+        if (syscall(33, p, pl, &b_st, 0) != 0) { return 0 - 1; }
+        return load64(&b_st + 16);
+    }
+    return 0 - 99;                                           # no such command
+}
+
+fn main(): i64 {
+    b_out("BIG-ALIVE\n");
+    var fd = syscall(7, "/cmds", 5, 0, 0);
+    if (fd < 0) { b_out("BIG-NOCMDS\n"); return 0; }
+    while (B_END < 4096) {
+        var r = syscall(5, fd, &b_cmd + B_END, 4096 - B_END, 0);
+        if (r <= 0) { break; }
+        B_END = B_END + r;
+    }
+    syscall(6, fd, 0, 0, 0);
+    var n = 0;
+    while (B_POS < B_END) {
+        var op = load8(&b_cmd + B_POS);
+        B_POS = B_POS + 1;
+        if (op <= 32) { continue; }
+        n = n + 1;
+        var rv = b_run(op);
+        b_out("BIG "); b_num(n); b_out(" "); b_putc(op); b_out(" ret="); b_num(rv); b_out("\n");
+    }
+    var sy = syscall(12, 0, 0, 0, 0);
+    b_out("BIG-DONE cmds="); b_num(n); b_out(" sync="); b_num(sy); b_out("\n");
+    return 0;
+}
+
+fn _entry(): i64 { var rc = main(); syscall(0, rc, 0, 0, 0); return 0; }
+_entry();

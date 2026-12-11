@@ -16,6 +16,11 @@
 #           ark agnos build at ../ark/build/ark_agnos (cyrius build --agnos)
 #           fixture at ../takumi/build/fixture/symlink-test.ark (tests/mkfixture)
 # KVM strongly recommended (16 MB load); set ARK_NO_KVM=1 to force TCG.
+#
+# FIXTURE_ROOT=<dir> (with FIXTURE): the directory the package was made from. Every regular file in it must then be on
+# the agnos-fs, byte for byte — the way to check a package of your own, e.g. one holding a file over 4,243,456 bytes
+# (issue 2026-12-10-ext2-writer-stops-at-4-mib-and-cannot-free-larger-files: until its fix such a package could not be
+# installed). It must hold lib/libfoo.so.1 and the lib/libfoo.so symlink like the stock one.
 
 set -u
 # ⚠ TWO levels up: this script lives in scripts/<group>/ since the 1.56.22 split.
@@ -107,6 +112,22 @@ if [ "$FILE_OK" = "1" ]; then
     echo "  PASS: /arkroot/lib/libfoo.so.1 (the regular file) was laid down"
 else
     echo "  FAIL: /arkroot/lib/libfoo.so.1 missing (pass-1 file install failed)"; rc=1
+fi
+if [ -n "${FIXTURE_ROOT:-}" ]; then
+    n_files=0
+    while IFS= read -r f; do
+        n_files=$((n_files + 1))
+        want_sum="$(md5sum < "$FIXTURE_ROOT/$f" | cut -d' ' -f1)"
+        got_sum="$(debugfs -R "cat /arkroot/$f" "$WORK/part-post.img" 2>/dev/null | md5sum | cut -d' ' -f1)"
+        if [ "$got_sum" = "$want_sum" ]; then
+            echo "  PASS: /arkroot/$f holds the package's $(stat -c%s "$FIXTURE_ROOT/$f") bytes"
+        else
+            echo "  FAIL: /arkroot/$f is not the package's file"; rc=1
+        fi
+    done <<LIST
+$(cd "$FIXTURE_ROOT" && find . -type f | sed 's|^\./||' | sort)
+LIST
+    [ "$n_files" -gt 0 ] || { echo "  FAIL: FIXTURE_ROOT holds no file"; rc=1; }
 fi
 echo ""; echo "  --- e2fsck -fn ---"
 if e2fsck -fn "$WORK/part-post.img" > "$LOGS/e2fsck.log" 2>&1; then

@@ -1,0 +1,17 @@
+[package]
+name = "bigfile"
+version = "0.1.0"
+description = "ring-3 exerciser for ext2 / ext4 files past the single-indirect range: runs the commands the host seeds in /cmds (write, rewrite with AO_TRUNC, write at an offset, rename over, unlink, verify). Seeded as /bin/agnsh by scripts/smoke/ext2-bigfile-smoke.sh."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.18"
+
+[build]
+src = "bigfile.cyr"
+output = "build/bigfile"
+
+# AGNOS ONLY — build with `cyrius build --agnos bigfile.cyr build/bigfile`.
+[deps]
+# The FULL closure, transitives included (the tests/sock / tests/fork closure: alloc -> atomic, fnptr, poison).
+stdlib = ["syscalls", "alloc", "atomic", "fnptr", "poison"]

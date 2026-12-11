@@ -10,6 +10,18 @@ type: state
 >
 >
 >
+> ### Unreleased (2026-12-10) — ext2 / ext4 files past 4,243,456 bytes, and every block freed
+>
+> ✅ **`CHANGELOG.md` [Unreleased]** — new. ✅ New **`architecture/ext2-block-maps.md`**. ✅ **`development/agnos-userland-abi.md`**
+> — rows #1 and #30 and the `AO_TRUNC` flag, marked "After 1.57.19". ✅ **`development/roadmap.md`** — the ext2 orphan row
+> lost its extent half; the 4,243,456-byte row now lists what is left. ✅ Issue `2026-12-10-ext2-writer-stops-…` — Status
+> rewritten and an Outcome section added; it stays in `issues/` until the release that ships it. ✅ One issue filed:
+> `2026-12-10-a-directory-with-extents-cannot-take-names-past-its-blocks.md`. ⚠ For that release:
+> `version-bump.sh` opens its section above `[Unreleased]`, so move the entries by hand; `development/state.md` and
+> `CLAUDE.md`'s row counts (86 → 87) are untouched until then.
+>
+>
+>
 > ### 1.57.19 (2026-11-09) — repairs: the ZFS write row's edgec count, the EXEC + RING3 spawn lanes
 >
 > ✅ **`CHANGELOG.md` [1.57.19]** — new; [1.57.18]'s issue pointer moved to `archived/`. ✅ **`development/state.md`** —
