@@ -9,6 +9,10 @@
 > 1.57.6 — Path 2 step S3, bites S3.1–S3.3: per-process kernel stacks, the deferred `on_cpu` release,
 > preempt-disabling spinlocks, region-7 guard pages.)
 >
+> **1.58.0**: slots 16–47 (threads, [`threads.md`](threads.md)) have their kernel stacks in one more 2 MB region taken at boot
+> (`vmm.cyr` `kstack_ext_init`), laid out as region 7 is, guard pages included. `kstack_slot_lo(idx)` names any slot's stack.
+> `kstack_install` also writes the slot's FS base. Every "16 per-process stacks" below is about region 7.
+>
 > Code: the switch tail (`sched_leave_old`, `sched_frame_iretq`), `do_context_switch`'s return contract,
 > tripwire and pre-lock guard (`sched_cpl0_switch_ok`, `sched_live_cr3_ok`), `sched_next`'s fallback and the
 > KSTACK hooks in [`kernel/core/sched.cyr`](../../kernel/core/sched.cyr) · the SYSCALL stub, the `SCF_*` frame,

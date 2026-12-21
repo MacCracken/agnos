@@ -118,6 +118,8 @@ var net_csum_drop_udp  = 0;
 var net_csum_drop_tcp  = 0;
 # 1.56.52 — IPv4 fragments, neither reassembled nor (until now) rejected. See net_demux_frame.
 var net_drop_ip_frag   = 0;
+# 1.58.0 — UDP datagrams whose own length field is under 8 or more than arrived. See net_demux_frame.
+var net_drop_udp_len   = 0;
 # 1.57.7 (S5) — wire martians dropped by net_wire_frame (127/8 source or destination, a >= 224 source, our own
 # address as a source). Diagnostic only, written from ISR and thread context (same rationale as above).
 var net_drop_martian   = 0;
@@ -504,12 +506,12 @@ fn udp_owner_is(uo_lid, uo_own) {
     var uo_lb = udp_listener_base(uo_lid);
     if (load64(uo_lb + 48) != uo_own) { return 0; }
     if (uo_own == 0) { return 1; }
-    if (uo_own > 16) { return 0; }
+    if (uo_own > PROC_MAX) { return 0; }
     if (load64(uo_lb + 56) != proc_epoch_get(uo_own - 1)) { return 0; }
     return 1;
 }
 fn udp_auth(ua_lid) {
-    if (udp_owner_is(ua_lid, proc_current_get() + 1) == 1) { return ua_lid; }
+    if (udp_owner_is(ua_lid, proc_self() + 1) == 1) { return ua_lid; }
     return 0 - 1;
 }
 
@@ -566,7 +568,7 @@ fn udp_q_len(lid) {
 
 fn udp_bind_owned(ub_port, ub_own) {
     if (udp_pool_ready != 1) { return 0 - 1; }
-    if (ub_own < 0 || ub_own > 16) { return 0 - 1; }
+    if (ub_own < 0 || ub_own > PROC_MAX) { return 0 - 1; }
     var ub_ep = 0;
     if (ub_own != 0) { ub_ep = proc_epoch_get(ub_own - 1); }
     var ubd_f = udp_begin();
@@ -660,7 +662,7 @@ fn udp_unbind(listener_id) { return udp_unbind_own(listener_id, 0); }   # in-ker
 # Both death sites (S7: proc_death_release). Heap-free, IRQ-safe; one hold per slot. Idempotent.
 fn udp_release_pid(ur_pid) {
     if (ur_pid < 0) { return 0; }
-    if (ur_pid >= 16) { return 0; }
+    if (ur_pid >= PROC_MAX) { return 0; }
     for (var uri = 0; uri < udp_listener_count; uri = uri + 1) {
         var ur_f = udp_begin();
         if (load64(udp_listener_base(uri)) == 1 && udp_owner_is(uri, ur_pid + 1) == 1) {

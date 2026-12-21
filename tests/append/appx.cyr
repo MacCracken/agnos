@@ -1,0 +1,616 @@
+# appx — the RING-3 half of agnos 1.58.0's AO_APPEND (open#7 0x400), on every filesystem the kernel mounts.
+#
+# Issue: 2026-12-21-an-append-open-writes-from-the-start-of-the-file (from thoth 0.56.4): the bit was accepted and ignored,
+# so an append overwrote the start of the file and answered its full count. Seeded as /bin/agnsh on a PLAIN kernel by
+# scripts/smoke/append-smoke.sh (an ext2 root, a ZFS pool at /mnt/zfs, a FAT32 partition at /mnt/fat, an exFAT one at
+# /mnt/exfat). Raw `syscall(N, a1, a2, a3, a4)` with explicit zeros. A pass prints `APPX-<fs>-<name>-OK`; a failure
+# `APPX-FAIL-<fs>-<name> v=...` and never the OK. It ends `APPX-DONE pass=P fail=F`, exit 0. It is also its own child
+# (`/bin/agnsh <role> ...`).
+#
+#   STREAMED files (ext2, ZFS)          the issue's table — one append, `tee -a` twice, two fds in turn, the same with
+#                                       each fd seeked first — and SEEK_CUR / SEEK_END after it; two PROCESSES appending
+#                                       200 records each at once; one fd shared by a parent and a forked child; a reader
+#                                       opened earlier sees the new bytes; AO_TRUNC and AO_CREAT with it; an append after
+#                                       another fd emptied the file; ZFS: two processes appending 6 MiB each (several
+#                                       transaction groups, the lock released between them).
+#   BUFFERED files (FAT, exFAT)         the table; two processes; a child that exits without closing; past 4096 bytes
+#                                       refused, never cut; the write-back pool — six children that die with a file open,
+#                                       an inherited copy closed under the parent, a child's stdout redirected to a file —
+#                                       and the read fd: two files open at once, a file over 4096 bytes, an empty one.
+#   DIRECTORIES (FAT, exFAT)            unlink#30 refuses one; exFAT: one grown past a cluster, emptied from the front,
+#                                       is not empty; a 45-file one Linux could have written is read to its end.
+
+# Module-scope `var X[N]` is N u64 = 8N BYTES.
+var a_lb[32];           # 256 B the current output line
+var A_LN = 0;
+var A_PASS = 0;
+var A_FAIL = 0;
+var A_FS = 0;           # the filesystem's tag ("EXT2") and the directory the tests run in
+var A_DIR = 0;
+var a_pb[128];          # 1024 B path builder, four slots of 256
+var a_rb[1024];         # 8192 B read buffer
+var a_big[8192];        # 65536 B big write chunk
+var a_line[8];
+
+fn a_flush() { if (A_LN > 0) { syscall(1, 1, &a_lb, A_LN, 0); } A_LN = 0; return 0; }
+fn a_putc(ch) {
+    if (A_LN >= 250) { a_flush(); }
+    store8(&a_lb + A_LN, ch);
+    A_LN = A_LN + 1;
+    if (ch == 10) { a_flush(); }
+    return 0;
+}
+fn a_out(s) { var i = 0; while (load8(s + i) != 0) { a_putc(load8(s + i)); i = i + 1; } return 0; }
+fn a_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { a_putc(45); n = 0 - n; }
+    if (n == 0) { a_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; a_putc(load8(&b + i)); }
+    return 0;
+}
+fn a_len(s) { var n = 0; while (load8(s + n) != 0) { n = n + 1; } return n; }
+fn a_eq(a, b) {
+    var i = 0;
+    while (1 == 1) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        if (load8(a + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn a_check(cond, name, v) {
+    if (cond != 0) {
+        a_out("APPX-"); a_out(A_FS); a_out("-"); a_out(name); a_out("-OK\n");
+        A_PASS = A_PASS + 1;
+    } else {
+        a_out("APPX-FAIL-"); a_out(A_FS); a_out("-"); a_out(name); a_out(" v="); a_num(v); a_out("\n");
+        A_FAIL = A_FAIL + 1;
+    }
+    return 0;
+}
+# A_DIR/name in path slot s.
+fn a_p(s, name) {
+    var d = &a_pb + s * 256;
+    var o = 0;
+    var i = 0;
+    while (load8(A_DIR + i) != 0) { store8(d + o, load8(A_DIR + i)); o = o + 1; i = i + 1; }
+    store8(d + o, 47); o = o + 1;
+    i = 0;
+    while (load8(name + i) != 0) { store8(d + o, load8(name + i)); o = o + 1; i = i + 1; }
+    store8(d + o, 0);
+    return d;
+}
+fn a_open(p, fl) { return syscall(7, p, a_len(p), fl, 0); }
+fn a_close(fd) { return syscall(6, fd, 0, 0, 0); }
+fn a_write(fd, s) { return syscall(1, fd, s, a_len(s), 0); }
+fn a_read(fd, buf, n) { return syscall(5, fd, buf, n, 0); }
+fn a_seek(fd, off, wh) { return syscall(58, fd, off, wh, 0); }
+fn a_unlink(p) { return syscall(30, p, a_len(p), 0, 0); }
+fn a_mkdir(p) { return syscall(9, p, a_len(p), 0, 0); }
+fn a_rmdir(p) { return syscall(10, p, a_len(p), 0, 0); }
+fn a_wait(pid) { return syscall(4, 0x100 | pid, 0, 0, 0); }
+fn a_fork() { return syscall(96, 0, 0, 0, 0); }
+fn a_exit(c) { syscall(0, c, 0, 0, 0); return 0; }
+var AP = 0x401;         # AO_WRONLY | AO_APPEND
+var CR = 0x301;         # AO_WRONLY | AO_CREAT | AO_TRUNC
+
+fn a_put(p, text) {
+    var fd = a_open(p, CR);
+    if (fd < 0) { return 0 - 1; }
+    var w = 0;
+    if (a_len(text) > 0) { w = a_write(fd, text); }
+    if (a_close(fd) != 0) { return 0 - 1; }
+    if (w != a_len(text)) { return 0 - 1; }
+    return 0;
+}
+# The whole file p in a_rb (8191 bytes at most, NUL after them); its length, or -1.
+fn a_slurp(p) {
+    var fd = a_open(p, 0);
+    if (fd < 0) { return 0 - 1; }
+    var got = 0;
+    while (got < 8191) {
+        var want = 1000;
+        if (want > 8191 - got) { want = 8191 - got; }
+        var r = a_read(fd, &a_rb + got, want);
+        if (r <= 0) { break; }
+        got = got + r;
+    }
+    a_close(fd);
+    store8(&a_rb + got, 0);
+    return got;
+}
+fn a_holds(p, text) { if (a_slurp(p) < 0) { return 0; } return a_eq(&a_rb, text); }
+# One append of `text` to p in its own open: write count, close result folded in (-1 on any failure).
+fn a_app1(p, text) {
+    var fd = a_open(p, AP);
+    if (fd < 0) { return 0 - 2; }
+    var w = a_write(fd, text);
+    if (a_close(fd) != 0) { return 0 - 1; }
+    return w;
+}
+# spawn_path#43 of the line, waited for: its exit code, or 1000 - the refusal.
+fn a_run(line) {
+    var pid = syscall(43, line, a_len(line), 0, 0);
+    if (pid < 0) { return 1000 - pid; }
+    return a_wait(pid);
+}
+
+# ═══════════════════════ the issue's table, on every filesystem ═══════════════════════
+# `seeks` = 1 where the fd can seek (ext2, ZFS): SEEK_CUR and SEEK_END are the file's size after the write.
+fn t_table(seeks) {
+    var p = a_p(0, "LOG.TXT");
+    a_put(p, "old line 1\nold line 2\n");
+    var fd = a_open(p, AP);
+    var w = a_write(fd, "NEW\n");
+    var c1 = 26;
+    var e1 = 26;
+    if (seeks == 1) { c1 = a_seek(fd, 0, 1); e1 = a_seek(fd, 0, 2); }
+    var cl = a_close(fd);
+    a_check(w == 4 && cl == 0 && a_holds(p, "old line 1\nold line 2\nNEW\n") == 1, "ROW1", a_slurp(p));
+    if (seeks == 1) { a_check(c1 == 26 && e1 == 26, "POSITION", c1 * 100 + e1); }
+
+    a_put(p, "line one\nline two\nline three\n");
+    var t1 = a_app1(p, "added 1\n");
+    var t2 = a_app1(p, "added 2\n");
+    a_check(t1 == 8 && t2 == 8 && a_holds(p, "line one\nline two\nline three\nadded 1\nadded 2\n") == 1, "ROW2", a_slurp(p));
+
+    # two fds of one process, in turn
+    a_put(p, "");
+    var f1 = a_open(p, AP);
+    var f2 = a_open(p, AP);
+    a_write(f1, "a1\n"); a_write(f2, "b1\n"); a_write(f1, "a2\n"); a_write(f2, "b2\n");
+    var s1 = 12;
+    var s2 = 12;
+    if (seeks == 1) { s1 = a_seek(f1, 0, 2); s2 = a_seek(f2, 0, 2); }
+    var k1 = a_close(f1);
+    var k2 = a_close(f2);
+    # a FAT / exFAT fd's bytes reach the file when it is closed: f1's two, then f2's
+    var want = "a1\nb1\na2\nb2\n";
+    if (seeks == 0) { want = "a1\na2\nb1\nb2\n"; }
+    a_check(k1 == 0 && k2 == 0 && s1 == 12 && s2 == 12 && a_holds(p, want) == 1, "ROW3", s1 * 100 + s2);
+    # left for the host to read off the disk
+    var kp = a_p(1, "KEEP.TXT");
+    a_put(kp, "k1\n");
+    a_app1(kp, "k2\n");
+    return 0;
+}
+
+# ═══════════════════════ ext2 and ZFS ═══════════════════════
+# n records "<tag>NNN......\n" (16 bytes) through one append fd of its own.
+fn w_records(p, tag, n) {
+    var fd = a_open(p, AP);
+    if (fd < 0) { return 30; }
+    var i = 0;
+    while (i < n) {
+        store8(&a_line, tag);
+        store8(&a_line + 1, 48 + i / 100);
+        store8(&a_line + 2, 48 + (i / 10) % 10);
+        store8(&a_line + 3, 48 + i % 10);
+        var k = 4;
+        while (k < 15) { store8(&a_line + k, 46); k = k + 1; }
+        store8(&a_line + 15, 10);
+        if (syscall(1, fd, &a_line, 16, 0) != 16) { return 31; }
+        i = i + 1;
+    }
+    if (a_close(fd) != 0) { return 32; }
+    return 0;
+}
+# Every record of `tag` in order and whole in p (2 * n records in all): 1 / a negative code.
+fn records_ok(p, tag, n) {
+    var fd = a_open(p, 0);
+    if (fd < 0) { return 0 - 2; }
+    var next = 0;
+    var r = a_read(fd, &a_rb, 4096);
+    while (r > 0) {
+        if ((r & 15) != 0) { a_close(fd); return 0 - 3; }
+        var o = 0;
+        while (o < r) {
+            if (load8(&a_rb + o + 15) != 10) { a_close(fd); return 0 - 4; }
+            if (load8(&a_rb + o) == tag) {
+                var v = (load8(&a_rb + o + 1) - 48) * 100 + (load8(&a_rb + o + 2) - 48) * 10 + load8(&a_rb + o + 3) - 48;
+                if (v != next) { a_close(fd); return 0 - 5; }
+                next = next + 1;
+            }
+            o = o + 16;
+        }
+        r = a_read(fd, &a_rb, 4096);
+    }
+    a_close(fd);
+    if (next != n) { return 0 - 100 - next; }
+    return 1;
+}
+fn a_size(p) {
+    var fd = a_open(p, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = a_seek(fd, 0, 2);
+    a_close(fd);
+    return n;
+}
+fn t_stream(big) {
+    t_table(1);
+    var p = a_p(0, "LOG.TXT");
+    # row 4: each fd seeked first — to the end after its open, and to 0 before a later write
+    a_put(p, "");
+    var f1 = a_open(p, AP);
+    a_seek(f1, 0, 2);
+    var f2 = a_open(p, AP);
+    a_seek(f2, 0, 2);
+    a_write(f1, "a1\n"); a_write(f2, "b1\n");
+    a_seek(f1, 0, 0);
+    a_write(f1, "a2\n"); a_write(f2, "b2\n");
+    a_close(f1); a_close(f2);
+    a_check(a_holds(p, "a1\nb1\na2\nb2\n") == 1, "ROW4", a_slurp(p));
+
+    # two processes at once, each with its own fd
+    a_put(p, "");
+    var pid = a_fork();
+    if (pid == 0) { a_exit(w_records(p, 67, 200)); }
+    var pr = w_records(p, 80, 200);
+    var cr = a_wait(pid);
+    a_check(pr == 0 && cr == 0 && a_size(p) == 6400 && records_ok(p, 80, 200) == 1 && records_ok(p, 67, 200) == 1,
+      "TWO-PROCESSES", a_size(p));
+
+    # one append fd, inherited: the parent's and the child's copies
+    a_put(p, "");
+    var sf = a_open(p, AP);
+    a_write(sf, "p1\n");
+    pid = a_fork();
+    if (pid == 0) { a_write(sf, "c1\n"); a_write(sf, "c2\n"); a_exit(0); }
+    a_wait(pid);
+    a_write(sf, "p2\n");
+    a_close(sf);
+    a_check(a_holds(p, "p1\nc1\nc2\np2\n") == 1, "INHERITED", a_slurp(p));
+
+    # a reader opened earlier, at its end of file, sees what is appended later
+    a_put(p, "one\n");
+    var rf = a_open(p, 0);
+    var r1 = a_read(rf, &a_rb, 100);
+    var r2 = a_read(rf, &a_rb, 100);
+    a_app1(p, "two\n");
+    var r3 = a_read(rf, &a_rb, 100);
+    var ok3 = 0;
+    if (r3 == 4) { if (load8(&a_rb) == 116 && load8(&a_rb + 3) == 10) { ok3 = 1; } }
+    a_check(r1 == 4 && r2 == 0 && ok3 == 1, "READER-SEES", r3);
+    a_close(rf);
+
+    # AO_TRUNC empties it at the open; AO_CREAT makes it; an append after another fd emptied it starts at 0
+    var tf = a_open(p, AP | 0x200);
+    var tz = a_seek(tf, 0, 2);
+    a_write(tf, "x\n");
+    a_close(tf);
+    a_check(tz == 0 && a_holds(p, "x\n") == 1, "TRUNC", tz);
+    a_unlink(p);
+    var miss = a_open(p, AP);
+    var cf = a_open(p, AP | 0x100);
+    a_write(cf, "made\n");
+    a_close(cf);
+    a_check(miss == 0 - 1 && a_holds(p, "made\n") == 1, "CREAT", miss);
+    var g = a_open(p, AP);
+    a_write(g, "long enough to leave a hole\n");
+    a_put(p, "");
+    a_write(g, "y\n");
+    a_close(g);
+    a_check(a_holds(p, "y\n") == 1, "AFTER-TRUNC", a_slurp(p));
+    # read and append through one AO_RDWR fd
+    a_put(p, "head\n");
+    var rw = a_open(p, 0x402);
+    var h1 = a_read(rw, &a_rb, 2);
+    a_write(rw, "tail\n");
+    var at = a_seek(rw, 0, 1);
+    a_seek(rw, 0, 0);
+    var h2 = a_read(rw, &a_rb, 100);
+    store8(&a_rb + 10, 0);
+    a_check(h1 == 2 && at == 10 && h2 == 10 && a_eq(&a_rb, "head\ntail\n") == 1, "RDWR", at * 100 + h2);
+    a_close(rw);
+
+    if (big == 1) {
+        # 6 MiB from each of two processes at once, in one write of 1 MiB at a time: more than one transaction group holds
+        a_put(p, "");
+        pid = a_fork();
+        if (pid == 0) { a_exit(w_big(p, 67)); }
+        pr = w_big(p, 80);
+        cr = a_wait(pid);
+        var np = count_byte(p, 80);
+        var nc = count_byte(p, 67);
+        a_check(pr == 0 && cr == 0 && a_size(p) == 12582912 && np == 6291456 && nc == 6291456, "BIG", a_size(p));
+        if (np != 6291456 || nc != 6291456) { a_out("APPX-BIG parent="); a_num(np); a_out(" child="); a_num(nc); a_out("\n"); }
+    }
+    a_unlink(p);
+    return 0;
+}
+# 6 MiB of `ch` appended in one write#1 (the kernel cuts it into transaction groups).
+fn w_big(p, ch) {
+    var m = syscall(27, 6291456, 0, 0, 0);
+    if (m <= 0) { return 40; }
+    var i = 0;
+    var v = ch | (ch << 8) | (ch << 16) | (ch << 24);
+    v = v | (v << 32);
+    while (i < 6291456) { store64(m + i, v); i = i + 8; }
+    var fd = a_open(p, AP);
+    if (fd < 0) { return 41; }
+    var w = syscall(1, fd, m, 6291456, 0);
+    if (a_close(fd) != 0) { return 42; }
+    syscall(28, m, 6291456, 0, 0);
+    if (w != 6291456) { return 43; }
+    return 0;
+}
+fn count_byte(p, ch) {
+    var fd = a_open(p, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = 0;
+    var r = a_read(fd, &a_big, 65536);
+    while (r > 0) {
+        var i = 0;
+        while (i < r) { if (load8(&a_big + i) == ch) { n = n + 1; } i = i + 1; }
+        r = a_read(fd, &a_big, 65536);
+    }
+    a_close(fd);
+    return n;
+}
+
+# ═══════════════════════ FAT and exFAT ═══════════════════════
+# `seeks_up` = 1 where a directory has a ".." entry to go through (FAT; exFAT has none, so such a path is -1).
+fn t_buffered(seeks_up) {
+    t_table(0);
+    var p = a_p(0, "LOG.TXT");
+    # two processes: the child's bytes are there when it is, closed by its exit
+    a_put(p, "start\n");
+    var pf = a_open(p, AP);
+    a_write(pf, "parent\n");
+    var pid = a_fork();
+    if (pid == 0) {
+        a_close(pf);
+        var cf = a_open(p, AP);
+        if (cf < 0) { a_exit(50); }
+        a_write(cf, "child\n");
+        a_exit(0);                       # never closed
+    }
+    var cr = a_wait(pid);
+    var kc = a_close(pf);
+    # the child's close of its COPY wrote what the parent had buffered; then its own line, at its exit
+    a_check(cr == 0 && kc == 0 && a_holds(p, "start\nparent\nchild\n") == 1, "TWO-PROCESSES", a_slurp(p));
+
+    # 4096 bytes are the buffer: the last ones fit, the next do not, and nothing is lost
+    var i = 0;
+    while (i < 4090) { store8(&a_big + i, 65 + (i % 26)); i = i + 1; }
+    store8(&a_big + 4090, 0);
+    a_put(p, &a_big);
+    var lf = a_open(p, AP);
+    var w1 = syscall(1, lf, "0123456789", 10, 0);
+    var w2 = syscall(1, lf, "x", 1, 0);
+    var k = a_close(lf);
+    var n = a_slurp(p);
+    var tail = 0;
+    if (n == 4096) { if (load8(&a_rb) == 65 && load8(&a_rb + 4089) == 65 + 4089 % 26 && load8(&a_rb + 4095) == 53) { tail = 1; } }
+    a_check(w1 == 6 && w2 == 0 - 1 && k == 0 && tail == 1, "AT-4096", w1 * 10000 + n);
+
+    # AO_TRUNC | AO_APPEND; AO_APPEND of a missing name; AO_CREAT
+    var tf = a_open(p, AP | 0x200);
+    a_write(tf, "x\n");
+    var tk = a_close(tf);
+    a_check(tk == 0 && a_holds(p, "x\n") == 1, "TRUNC", tk);
+    a_unlink(p);
+    var miss = a_open(p, AP);
+    var mis2 = a_open(p, 1);
+    var c2 = a_open(p, AP | 0x100);
+    a_write(c2, "made\n");
+    a_close(c2);
+    a_check(miss == 0 - 1 && mis2 == 0 - 1 && a_holds(p, "made\n") == 1, "CREAT", miss * 10 + mis2);
+
+    # fsync#115 puts the bytes in the file and the close does not put them there twice
+    var yf = a_open(p, AP);
+    a_write(yf, "s1\n");
+    var y = syscall(115, yf, 0, 0, 0);
+    var y1 = a_holds(p, "made\ns1\n");
+    a_write(yf, "s2\n");
+    a_close(yf);
+    a_check(y == 0 && y1 == 1 && a_holds(p, "made\ns1\ns2\n") == 1, "FSYNC", y * 10 + y1);
+
+    # ── the write-back pool: four buffers, and a child that dies holding one ──
+    var q = a_p(1, "POOL.TXT");
+    var j = 0;
+    var cfail = 0;
+    while (j < 6) {
+        pid = a_fork();
+        if (pid == 0) {
+            var of = a_open(q, CR);
+            if (of < 0) { a_exit(60); }
+            a_write(of, "left by a dead child\n");
+            a_exit(0);
+        }
+        if (a_wait(pid) != 0) { cfail = cfail + 1; }
+        j = j + 1;
+    }
+    a_check(cfail == 0 && a_holds(q, "left by a dead child\n") == 1, "POOL-NOT-LEAKED", cfail);
+
+    # a child closes the copy it inherited; another file is opened; the parent's bytes still go to the parent's file
+    var u = a_p(2, "OTHER.TXT");
+    a_put(u, "other\n");
+    var hf = a_open(q, CR);
+    a_write(hf, "mine 1\n");
+    pid = a_fork();
+    if (pid == 0) { a_close(hf); a_exit(0); }
+    a_wait(pid);
+    var xf = a_open(u, CR);
+    a_write(xf, "OTHER\n");
+    a_write(hf, "mine 2\n");
+    a_close(xf);
+    a_close(hf);
+    a_check(a_holds(q, "mine 1\nmine 2\n") == 1 && a_holds(u, "OTHER\n") == 1, "INHERITED-CLOSED", a_slurp(q) * 100 + a_slurp(u));
+
+    # a child's stdout is the file (exec_redirect#62)
+    var rf = a_open(q, CR);
+    syscall(62, 1, rf, 0, 0);
+    var rr = a_run("/bin/agnsh say redirected");
+    a_close(rf);
+    a_check(rr == 0 && a_holds(q, "redirected\n") == 1, "REDIRECTED", a_slurp(q));
+
+    # ── the read fd ──
+    a_put(q, "file q\n");
+    a_put(u, "and file u\n");
+    var q1 = a_open(q, 0);
+    var u1 = a_open(u, 0);
+    var g1 = a_read(q1, &a_rb, 100);
+    var gq = 0;
+    if (g1 == 7) { if (load8(&a_rb + 5) == 113) { gq = 1; } }
+    var g2 = a_read(u1, &a_rb, 4);
+    var g3 = a_read(u1, &a_rb + 4, 100);
+    var gu = 0;
+    if (g2 == 4 && g3 == 7) { if (load8(&a_rb) == 97 && load8(&a_rb + 9) == 117) { gu = 1; } }
+    a_close(q1); a_close(u1);
+    a_check(gq == 1 && gu == 1, "TWO-READERS", g1 * 100 + g2 + g3);
+    a_put(q, "");
+    var z = a_open(q, 0);
+    var zr = a_read(z, &a_rb, 10);
+    a_check(z >= 3 && zr == 0, "EMPTY", z * 100 + zr);
+    if (z >= 0) { a_close(z); }
+    a_unlink(q);
+    a_unlink(u);
+    a_unlink(p);
+
+    # unlink#30 leaves a directory, and what is in it, alone
+    var dp = a_p(1, "UD");
+    a_mkdir(dp);
+    a_put(a_p(2, "UD/IN.TXT"), "kept\n");
+    var ud = a_unlink(dp);
+    var rd = a_rmdir(dp);
+    a_check(ud == 0 - 1 && rd == 0 - 1 && a_holds(a_p(2, "UD/IN.TXT"), "kept\n") == 1, "UNLINK-DIR", ud * 10 + rd);
+    a_unlink(a_p(2, "UD/IN.TXT"));
+    # ".." is the parent, and no entry to remove or make; a name neither format can hold is refused, not half made
+    a_mkdir(a_p(1, "UD/SUB"));
+    a_put(a_p(2, "UD/UP.TXT"), "up\n");
+    var du = a_open(a_p(2, "UD/SUB/../UP.TXT"), 0);
+    if (seeks_up == 1) { if (du >= 0) { a_close(du); du = 1; } } else { du = 1; }
+    var d1 = a_rmdir(a_p(2, "UD/SUB/.."));
+    var d2 = a_unlink(a_p(2, "UD/SUB/.."));
+    var d3 = a_mkdir(a_p(2, "UD/SUB/.."));
+    var d4 = a_open(a_p(2, "UD/.."), CR);
+    var d5 = a_open(a_p(2, "UD/A*B.TXT"), CR);
+    var d6 = a_rmdir(a_p(1, "UD/SUB"));
+    a_check(du == 1 && d1 == 0 - 1 && d2 == 0 - 1 && d3 == 0 - 1 && d4 == 0 - 1 && d5 == 0 - 1 && d6 == 0, "DOTS", d1 * 1000 + d2 * 100 + d3 * 10 + d6);
+    a_unlink(a_p(2, "UD/UP.TXT"));
+    var de = a_rmdir(a_p(1, "UD"));
+    a_check(de == 0, "UD-GONE", de);
+    return 0;
+}
+# BIG.BIN, 10000 bytes of (i * 7 + i / 256) & 255 put there by the host: read whole through 1000-byte reads, and never opened
+# for append.
+fn t_bigfile() {
+    var p = a_p(0, "BIG.BIN");
+    var fd = a_open(p, 0);
+    if (fd < 0) { a_check(0, "BIG-READ", fd); return 0; }
+    var got = 0;
+    var bad = 0;
+    var r = a_read(fd, &a_rb, 1000);
+    while (r > 0) {
+        var i = 0;
+        while (i < r) {
+            var x = got + i;
+            if (load8(&a_rb + i) != ((x * 7 + x / 256) & 255)) { bad = bad + 1; }
+            i = i + 1;
+        }
+        got = got + r;
+        r = a_read(fd, &a_rb, 1000);
+    }
+    a_close(fd);
+    a_check(got == 10000 && bad == 0 && r == 0, "BIG-READ", got);
+    var ap = a_open(p, AP);
+    a_check(ap == 0 - 1, "BIG-APPEND-REFUSED", ap);
+    if (ap >= 0) { a_close(ap); }
+    return 0;
+}
+# exFAT directories: a name past the first cluster of a contiguous one the host wrote (HOSTDIR: F000.TXT .. F099.TXT); 60 files
+# in one agnos made (more than its first cluster), the first 45 deleted: it is not empty.
+fn nm(s, dir, i) {
+    var d = a_p(s, dir);
+    var n = a_len(d);
+    store8(d + n, 47); store8(d + n + 1, 70);
+    store8(d + n + 2, 48 + (i / 100) % 10); store8(d + n + 3, 48 + (i / 10) % 10); store8(d + n + 4, 48 + i % 10);
+    store8(d + n + 5, 46); store8(d + n + 6, 84); store8(d + n + 7, 88); store8(d + n + 8, 84); store8(d + n + 9, 0);
+    return d;
+}
+fn t_exdirs() {
+    var fd = a_open(nm(0, "HOSTDIR", 99), 0);
+    a_check(fd >= 0, "HOSTDIR-READ", fd);
+    if (fd >= 0) { a_close(fd); }
+    # 30 more names take it past its three clusters: the fourth is somewhere else, so it goes into the FAT
+    var i = 100;
+    var bad = 0;
+    while (i < 130) { if (a_put(nm(0, "HOSTDIR", i), "new\n") != 0) { bad = bad + 1; } i = i + 1; }
+    var x0 = a_open(nm(0, "HOSTDIR", 50), 0);
+    a_check(bad == 0 && x0 >= 0 && a_holds(nm(1, "HOSTDIR", 129), "new\n") == 1, "HOSTDIR-GROW", bad);
+    if (x0 >= 0) { a_close(x0); }
+    a_mkdir(a_p(1, "GROW"));
+    i = 0;
+    bad = 0;
+    while (i < 60) { if (a_put(nm(0, "GROW", i), "g\n") != 0) { bad = bad + 1; } i = i + 1; }
+    i = 0;
+    while (i < 45) { if (a_unlink(nm(0, "GROW", i)) != 0) { bad = bad + 1; } i = i + 1; }
+    var rd = a_rmdir(a_p(1, "GROW"));
+    a_check(bad == 0 && rd == 0 - 1 && a_holds(nm(0, "GROW", 59), "g\n") == 1, "GROWN-NOT-EMPTY", bad * 10 + rd);
+    # a file longer than 4 GiB keeps its length through a rename (the host reads it back)
+    var o = a_p(2, "HUGE.BIN");
+    var h = a_p(3, "HUGE2.BIN");
+    var rn = syscall(31, o, a_len(o), h, a_len(h));
+    a_check(rn == 0, "HUGE-RENAME", rn);
+    return 0;
+}
+
+# ═══════════════════════ a hostile disk (scripts/smoke/fs-hostile-smoke.sh; the file /hostile picks this) ═══════════════════════
+# Write a file on every mount. The disk says there is room where there is none, or that a directory is somewhere it is not: the
+# smoke reads the partitions behind on the host, so all this must do is try, and live.
+fn h_try(tag, dir) {
+    A_DIR = dir;
+    var p = a_p(0, "NEW.TXT");
+    var fd = a_open(p, CR);
+    var w = 0 - 1;
+    var c = 0 - 1;
+    if (fd >= 0) {
+        var i = 0;
+        while (i < 3000) { store8(&a_big + i, 88); i = i + 1; }
+        w = syscall(1, fd, &a_big, 3000, 0);
+        c = a_close(fd);
+    }
+    var m = a_mkdir(a_p(1, "ND"));
+    a_out("APPX-HOSTILE "); a_out(tag); a_out(" open="); if (fd >= 0) { a_out("ok"); } else { a_out("-1"); }
+    a_out(" write="); a_num(w); a_out(" close="); a_num(c); a_out(" mkdir="); a_num(m); a_out("\n");
+    return 0;
+}
+fn t_hostile() {
+    h_try("EXT2", "");
+    h_try("FAT", "/mnt/fat");
+    h_try("EXFAT", "/mnt/exfat");
+    a_out("APPX-HOSTILE-DONE\n");
+    return 0;
+}
+
+fn main(): i64 {
+    if (argc() >= 3) {
+        if (a_eq(argv(1), "say") == 1) { a_out(argv(2)); a_out("\n"); return 0; }
+        return 99;
+    }
+    a_out("APPX-ALIVE\n");
+    if (a_open("/hostile", 0) >= 0) { return t_hostile(); }
+    A_FS = "EXT2"; A_DIR = "/ap";
+    a_mkdir("/ap");
+    t_stream(0);
+    if (a_open("/mnt/zfs/agnostank/hello.txt", 0) >= 0) {
+        a_out("APPX-ZFS-PRESENT\n");
+        A_FS = "ZFS"; A_DIR = "/mnt/zfs/agnostank";
+        t_stream(1);
+    } else { a_out("APPX-ZFS-ABSENT\n"); }
+    A_FS = "FAT"; A_DIR = "/mnt/fat";
+    t_buffered(1);
+    t_bigfile();
+    A_FS = "EXFAT"; A_DIR = "/mnt/exfat";
+    t_buffered(0);
+    t_bigfile();
+    t_exdirs();
+    a_out("APPX-DONE pass="); a_num(A_PASS); a_out(" fail="); a_num(A_FAIL); a_out("\n");
+    return 0;
+}
+
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

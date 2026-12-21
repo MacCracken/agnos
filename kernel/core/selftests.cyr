@@ -78,6 +78,21 @@
     if (cok == 1) { kprintln("dns: cache PASS", 15); }
     if (cok == 0) { kprintln("dns: cache FAIL", 15); }
 
+    # 1.58.0 — whose answer is it? (dns_reply_ok) Our query for Example.com against the response above, then from
+    # another host, from another port, for another name, and a response shorter than the question.
+    var dq[64];
+    var dql = dns_build_query(&dq, 0xABCD, "Example.com", 11);
+    var rok = 1;
+    var dsrv = ip4(10, 0, 2, 3);
+    if (dns_reply_ok(dsrv, 53, dsrv, &dq, dql, &resp, 45) != 1) { rok = 0; }
+    if (dns_reply_ok(ip4(10, 0, 2, 9), 53, dsrv, &dq, dql, &resp, 45) != 0) { rok = 0; }
+    if (dns_reply_ok(dsrv, 5353, dsrv, &dq, dql, &resp, 45) != 0) { rok = 0; }
+    if (dns_reply_ok(dsrv, 53, dsrv, &dq, dql, &resp, dql - 1) != 0) { rok = 0; }
+    dql = dns_build_query(&dq, 0xABCD, "exbmple.com", 11);
+    if (dns_reply_ok(dsrv, 53, dsrv, &dq, dql, &resp, 45) != 0) { rok = 0; }
+    if (rok == 1) { kprintln("dns: reply PASS", 15); }
+    if (rok == 0) { kprintln("dns: reply FAIL", 15); }
+
     var live = 0;
     if (dns_resolve("example.com", 11, &live) == 0) {
         kprint("dns: live=", 10); dhcp_print_ip(live); kprintln("", 0);
@@ -116,23 +131,43 @@ fn icst_arm_slots() {
     net_tick_pause();
     var ok = 1;
     var rx0 = icmp_rx;
-    icmp_slot_arm(14, 0x7101);
-    icmp_slot_arm(15, 0x7102);
+    icmp_slot_arm(14, 0x7101, 0x0A000203);
+    icmp_slot_arm(15, 0x7102, 0x0A000202);
     icst_frame(0x7102);
+    net_handle_icmp(&icst_buf, 34, 16, 0x0A000209, net_ip);      # 1.58.0: the right id and sequence from a host we did not ping
+    if (load64(&icmp_slot_rtt + 15 * 8) != 0 - 1 || icmp_rx != rx0) { ok = 0; }
     net_handle_icmp(&icst_buf, 34, 16, 0x0A000202, net_ip);
     if (load64(&icmp_slot_rtt + 15 * 8) < 0 || load64(&icmp_slot_rtt + 14 * 8) != 0 - 1) { ok = 0; }
     icst_frame(0x7101);
     net_handle_icmp(&icst_buf, 34, 16, 0x0A000203, net_ip);
     if (load64(&icmp_slot_rtt + 14 * 8) < 0) { ok = 0; }
-    if (load64(&icmp_slot_from + 14 * 8) != 0x0A000203 || load64(&icmp_slot_from + 15 * 8) != 0x0A000202) { ok = 0; }
     icst_frame(0x7100);
     net_handle_icmp(&icst_buf, 34, 16, 0x0A000202, net_ip);
     if (icmp_rx != rx0 + 2) { ok = 0; }
+    icmp_slot_arm(15, 0x7103, 0xFFFFFFFF);                       # a broadcast ping takes any answer
+    icst_frame(0x7103);
+    net_handle_icmp(&icst_buf, 34, 16, 0x0A000209, net_ip);
+    if (load64(&icmp_slot_rtt + 15 * 8) < 0) { ok = 0; }
     icmp_slot_clear(14);
     icmp_slot_clear(15);
     net_tick_resume();
     if (ok == 1) { kprintln("icmp: slots PASS", 16); } else { kprintln("icmp: slots FAIL", 16); }
     return ok;
+}
+# 1.58.0 — a flood of ICMP errors prints at most one line a second (icmp_err_said): 200 of them, handled inside a few
+# ticks, print one or none more.
+fn icst_arm_errflood() {
+    var said = icmp_err_said;
+    var tk = timer_ticks;
+    icst_frame(1);
+    store8(&icst_buf + 34, 3);
+    var i = 0;
+    while (i < 200) { net_handle_icmp(&icst_buf, 34, 16, 0x0A000202, net_ip); i = i + 1; }
+    var more = icmp_err_said - said;
+    var room = 1 + (timer_ticks - tk) / 100;
+    kprint("icmp: errflood lines=", 21); kprint_num(more); kprintln("", 0);
+    if (more <= room) { kprintln("icmp: errflood PASS", 19); } else { kprintln("icmp: errflood FAIL", 19); }
+    return 0;
 }
 # A pinger BLOCKED directly in icmp_block (no loop-top poll) is woken by the reply net_tick delivers from lo (M-S11).
 fn icst_arm_wake() {
@@ -141,7 +176,7 @@ fn icst_arm_wake() {
     var ok = 1;
     var me = proc_current_get();
     if (me < 0 || me >= 16) { me = 0; }
-    icmp_slot_arm(me, 0x7201);
+    icmp_slot_arm(me, 0x7201, net_ip);
     var len = icst_frame(0x7201);
     var tf = net_tx_begin();
     net_lo_enqueue(&icst_buf, len);
@@ -192,6 +227,7 @@ fn icst_arm_wake() {
     }
     icst_arm_slots();
     icst_arm_wake();
+    icst_arm_errflood();
     kprintln("icmp: selftest done", 19);
 }
 #endif
@@ -905,7 +941,7 @@ fn tcpst_arm_rstwake() {
     var g = tcp_conn_gen_get(c);
     tcp_unlock(f);
     tcpst_drain();
-    tcpst_lo(tcpst_frame(0xEE3B, 0xEE3A, 0, 0, 0x04, 0, 0));
+    tcpst_lo(tcpst_frame(0xEE3B, 0xEE3A, 0, 0x5001, 0x14, 0, 0));   # 1.58.0: a reset of a SYN must ACK it
     var sf = kbd_irq_save();
     net_tick_resume();
     var t0 = sched_clock_us();
@@ -1045,6 +1081,199 @@ fn tcpst_arm_finfold() {
     return tcpst_verdict(ok, "finfold", 7);
 }
 
+# closedata — 1.58.0 (issue 2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s): what a held FIN slot
+# answers. Our FIN advertises the ring's room, not 0. Bytes ACKed before the close: an ACK, the slot stays. Data past
+# the window: an ACK, it stays. New data, whole, overlapping old bytes with a FIN on it, or past a gap: ONE reset
+# <SEQ=SEG.ACK><CTL=RST> and the slot is free. After the peer's FIN: an ACK, it stays. The mute is down for each
+# injection only. NEGATIVE (1.57.20's arm): the new data is ACKed and the slot stays -> FAIL.
+fn tcpst_cd_one(o_len, o_fl, o_st, o_id) {              # inject tcpst_buf: exactly one frame back with flags o_fl
+    tcpst_drain();
+    var q0 = lo_count;
+    tcp_rst_mute = 0;
+    tcpst_inject(o_len);
+    tcp_rst_mute = 1;
+    if (lo_count != q0 + 1) { return 0; }
+    if (tcpst_lo_byte(0, 47) != o_fl) { return 0; }
+    if (tcpst_st(o_id) != o_st) { return 0; }
+    return 1;
+}
+fn tcpst_cd_new(lp, rp) {                                # a closed conn: snd 0x1000 (the FIN), SND.NXT 0x1001, rcv 0x2000
+    var n = tcpst_fake(lp, rp, 0);
+    if (n < 0) { return n; }
+    tcpst_drain();
+    tcp_close(n);
+    return n;
+}
+fn tcpst_arm_closedata() {
+    var bad = 0;
+    var c = tcpst_cd_new(0xEE4C, 0xEE4D);
+    if (c < 0) { return tcpst_verdict(0, "closedata", 9); }
+    var cb = tcp_conn_base(c);
+    if (tcpst_st(c) != 3 || tcpst_lo_byte(0, 47) != 0x11 || ((tcpst_lo_byte(0, 48) << 8) | tcpst_lo_byte(0, 49)) != TCP_RX_RING) { bad = bad | 1; }
+    if (tcpst_cd_one(tcpst_frame(0xEE4D, 0xEE4C, 0x1FF8, 0x1001, 0x18, "OLDBYTES", 8), 0x10, 3, c) == 0) { bad = bad | 2; }
+    if (tcpst_cd_one(tcpst_frame(0xEE4D, 0xEE4C, 0x2000 + TCP_RX_RING, 0x1001, 0x18, "FAR", 3), 0x10, 3, c) == 0) { bad = bad | 4; }
+    if (load64(cb + 40) != 0x2000) { bad = bad | 8; }
+    if (tcpst_cd_one(tcpst_frame(0xEE4D, 0xEE4C, 0x2000, 0x1001, 0x18, "NEW!", 4), 0x04, 0, c) == 0) { bad = bad | 16; }
+    if (tcpst_seq32(0) != 0x1001 || load64(cb + 128) != 0) { bad = bad | 32; }
+    c = tcpst_cd_new(0xEE4E, 0xEE4F);
+    if (c < 0) { bad = bad | 64; } else {
+        if (tcpst_cd_one(tcpst_frame(0xEE4F, 0xEE4E, 0x1FFC, 0x1000, 0x19, "OLD+NEW!", 8), 0x04, 0, c) == 0) { bad = bad | 128; }
+    }
+    c = tcpst_cd_new(0xEE52, 0xEE53);
+    if (c < 0) { bad = bad | 64; } else {
+        if (tcpst_cd_one(tcpst_frame(0xEE53, 0xEE52, 0x2100, 0x1000, 0x18, "GAP", 3), 0x04, 0, c) == 0) { bad = bad | 256; }
+    }
+    c = tcpst_cd_new(0xEE54, 0xEE55);
+    if (c < 0) { bad = bad | 64; } else {
+        if (tcpst_cd_one(tcpst_frame(0xEE55, 0xEE54, 0x2000, 0x1000, 0x11, 0, 0), 0x10, 3, c) == 0) { bad = bad | 512; }   # its FIN first
+        if (tcpst_cd_one(tcpst_frame(0xEE55, 0xEE54, 0x2001, 0x1000, 0x18, "LATE", 4), 0x10, 3, c) == 0) { bad = bad | 1024; }
+        tcpst_inject(tcpst_frame(0xEE55, 0xEE54, 0x2001, 0x1001, 0x10, 0, 0));
+        if (tcpst_st(c) != 0) { bad = bad | 2048; tcpst_rel(c); }
+    }
+    tcpst_drain();
+    if (bad != 0) { kprint("tcp: closedata bad=", 19); kprint_num(bad); kprintln("", 0); }
+    var ok = 0;
+    if (bad == 0) { ok = 1; }
+    return tcpst_verdict(ok, "closedata", 9);
+}
+
+# closeunread — 1.58.0 (the same issue): a close over bytes the program never read is ONE RST|ACK at SND.NXT, from
+# ESTABLISHED and from CLOSE_WAIT, and the slot is free at once with its owner unstamped; at SND.UNA when a held
+# segment sits outside a shut window; once everything was read the close is a FIN as before; and when the reset cannot
+# be sent (the loopback queue is full) the close is a held FIN, which is resent, not a reset nobody ever sees.
+fn tcpst_arm_closeunread() {
+    var bad = 0;
+    var k = 0;
+    while (k < 4) {
+        var c = tcpst_fake(0xEE56, 0xEE57, 16);
+        if (c < 0) { return tcpst_verdict(0, "closeunread", 11); }
+        var cb = tcp_conn_base(c);
+        var f = tcp_lock();
+        tcp_rx_append(cb, "HELLO", 5);
+        if (k == 1) { store64(cb, 4); }
+        if (k == 2) {
+            tcp_arm_retx(cb, 0x1000, 0x18, "P", 1);
+            store64(cb + 32, 0x1001);
+            store64(cb + 88, 0);
+        }
+        if (k == 3) { store64(cb + 80, 5); }                    # all of it read
+        tcp_unlock(f);
+        tcpst_drain();
+        var q0 = lo_count;
+        if (tcp_close_own(c, 16) != 0) { bad = bad | 1; }
+        if (lo_count != q0 + 1 || tcpst_seq32(0) != 0x1000) { bad = bad | (2 << (k * 4)); }
+        if (k < 3) {
+            if (tcpst_lo_byte(0, 47) != 0x14) { bad = bad | (4 << (k * 4)); }
+            if (tcpst_st(c) != 0 || load64(cb + 128) != 0 || load64(cb + 152) != 0 || load64(cb + 48) != 0) { bad = bad | (8 << (k * 4)); }
+        } else {
+            if (tcpst_lo_byte(0, 47) != 0x11 || tcpst_st(c) != 3) { bad = bad | (4 << (k * 4)); }
+        }
+        tcpst_rel(c);
+        k = k + 1;
+    }
+    tcpst_drain();
+    var cq = tcpst_fake(0xEE56, 0xEE57, 16);
+    if (cq < 0) { return tcpst_verdict(0, "closeunread", 11); }
+    var fq = tcp_lock();
+    tcp_rx_append(tcp_conn_base(cq), "HELLO", 5);
+    tcp_unlock(fq);
+    k = 0;
+    while (k < 8) { tcpst_lo(tcpst_echo(k)); k = k + 1; }
+    tcp_close_own(cq, 16);
+    if (tcpst_st(cq) != 3 || load64(tcp_conn_base(cq) + 128) != 0x11 || load64(tcp_conn_base(cq) + 152) != 0) { bad = bad | 0x10000; }
+    tcpst_rel(cq);
+    tcpst_drain();
+    if (bad != 0) { kprint("tcp: closeunread bad=", 21); kprint_num(bad); kprintln("", 0); }
+    var ok = 0;
+    if (bad == 0) { ok = 1; }
+    return tcpst_verdict(ok, "closeunread", 11);
+}
+
+# segcheck — 1.58.0 (tcp_seg_refused, RFC 9293 § 3.10.7.3 / .4, RFC 5961): one forged segment does not end or confuse a
+# connection. ESTABLISHED with 4 bytes in flight: a RST outside the window is dropped, one inside it but not at RCV.NXT
+# draws one ACK, an ACK past SND.NXT does not cover the held bytes, a SYN-ACK draws one ACK (our handshake ACK was
+# lost), a keepalive or window probe (RCV.NXT - 1, no data) draws one ACK, from CLOSE_WAIT and a held FIN slot too, a
+# pure ACK past RCV.NXT draws none, and the RST at RCV.NXT still resets. SYN_SENT: a RST with no ACK or a wrong one is dropped, a segment with a
+# wrong ACK draws <SEQ=SEG.ACK><CTL=RST>, and the RST that ACKs our SYN still refuses the dial.
+fn tcpst_arm_segcheck() {
+    var bad = 0;
+    var c = tcpst_fake(0xEE58, 0xEE59, 0);
+    if (c < 0) { return tcpst_verdict(0, "segcheck", 8); }
+    var cb = tcp_conn_base(c);
+    var f = tcp_lock();
+    tcp_arm_retx(cb, 0x1000, 0x18, "HELD", 4);
+    store64(cb + 32, 0x1004);
+    store64(cb + 88, 700);
+    tcp_unlock(f);
+    tcpst_drain();
+    var q0 = lo_count;
+    tcpst_inject(tcpst_frame(0xEE59, 0xEE58, 0x12345678, 0, 0x04, 0, 0));
+    if (tcpst_st(c) != 2 || lo_count != q0) { bad = bad | 1; }
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x2001, 0, 0x04, 0, 0), 0x10, 2, c) == 0) { bad = bad | 2; }
+    tcpst_drain();
+    q0 = lo_count;
+    tcpst_inject(tcpst_frame(0xEE59, 0xEE58, 0x2000, 0x00200000, 0x18, "FORGED", 6));
+    if (load64(cb + 128) != 0x18 || load64(cb + 56) != 0x1000 || load64(cb + 88) != 700 || lo_count != q0) { bad = bad | 4; }
+    if (load64(cb + 40) != 0x2000) { bad = bad | 8; }
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x1FFF, 0x1000, 0x12, 0, 0), 0x10, 2, c) == 0) { bad = bad | 16; }
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x1FFF, 0x1000, 0x10, 0, 0), 0x10, 2, c) == 0) { bad = bad | 4096; }
+    tcpst_set_state(c, 4);
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x1FFF, 0x1000, 0x10, 0, 0), 0x10, 4, c) == 0) { bad = bad | 8192; }
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x1FFC, 0x1000, 0x18, "OLD.", 4), 0x10, 4, c) == 0) { bad = bad | 16384; }
+    tcpst_set_state(c, 3);
+    if (tcpst_cd_one(tcpst_frame(0xEE59, 0xEE58, 0x1FFF, 0x1000, 0x10, 0, 0), 0x10, 3, c) == 0) { bad = bad | 32768; }
+    tcpst_set_state(c, 2);
+    tcpst_drain();
+    q0 = lo_count;
+    tcpst_inject(tcpst_frame(0xEE59, 0xEE58, 0x2001, 0x1000, 0x10, 0, 0));
+    if (lo_count != q0) { bad = bad | 65536; }
+    tcpst_inject(tcpst_frame(0xEE59, 0xEE58, 0x2000, 0x1004, 0x10, 0, 0));
+    if (load64(cb + 128) != 0) { bad = bad | 32; }
+    tcpst_inject(tcpst_frame(0xEE59, 0xEE58, 0x2000, 0, 0x04, 0, 0));
+    if (tcpst_st(c) != 0) { bad = bad | 64; }
+    tcpst_rel(c);
+    c = tcp_slot_claim(1, 0xEE5A, 0xEE5B, net_ip, 0x5000, 0, 0, 536, 0, net_ip);
+    if (c < 0) { bad = bad | 128; } else {
+        cb = tcp_conn_base(c);
+        f = tcp_lock();
+        tcp_arm_retx(cb, 0x5000, 0x02, 0, 0);
+        store64(cb + 32, 0x5001);
+        tcp_unlock(f);
+        tcpst_inject(tcpst_frame(0xEE5B, 0xEE5A, 0, 0, 0x04, 0, 0));
+        tcpst_inject(tcpst_frame(0xEE5B, 0xEE5A, 0, 0x5000, 0x14, 0, 0));
+        if (tcpst_st(c) != 1 || load64(cb + 128) != 0x02) { bad = bad | 256; }
+        if (tcpst_cd_one(tcpst_frame(0xEE5B, 0xEE5A, 0x9000, 0x7777, 0x10, 0, 0), 0x04, 1, c) == 0) { bad = bad | 512; }
+        if (tcpst_seq32(0) != 0x7777 || load64(cb + 128) != 0x02) { bad = bad | 1024; }
+        tcpst_inject(tcpst_frame(0xEE5B, 0xEE5A, 0, 0x5001, 0x14, 0, 0));
+        if (tcpst_st(c) != 0) { bad = bad | 2048; }
+        tcpst_rel(c);
+    }
+    tcpst_drain();
+    if (bad != 0) { kprint("tcp: segcheck bad=", 18); kprint_num(bad); kprintln("", 0); }
+    var ok = 0;
+    if (bad == 0) { ok = 1; }
+    return tcpst_verdict(ok, "segcheck", 8);
+}
+
+# sendgone — 1.58.0: a caller's buffer that is no longer mapped when its chunk's turn comes (a sibling thread unmapped it
+# while #48 slept) ends the call, -1 with nothing committed, and is not read. 0x1000 stands for it: no user address.
+fn tcpst_arm_sendgone() {
+    var ok = 1;
+    var c = tcpst_fake(0xEE5C, 0xEE5D, 16);
+    if (c < 0) { return tcpst_verdict(0, "sendgone", 8); }
+    var cb = tcp_conn_base(c);
+    var f = tcp_lock();
+    store64(cb + 88, 8192);
+    tcp_unlock(f);
+    tcpst_drain();
+    var q0 = lo_count;
+    if (tcp_send_ex(c, 0x1000, 100, 16, 300000, 0) != 0 - 1) { ok = 0; }
+    if (lo_count != q0 || load64(cb + 128) != 0 || load64(cb + 32) != 0x1000) { ok = 0; }
+    tcpst_rel(c);
+    tcpst_drain();
+    return tcpst_verdict(ok, "sendgone", 8);
+}
+
 # finboth — a real loopback pair closes from both sides: the second FIN is ACKed and both slots are released with no
 # retransmit (M-FW2: releasing on any ACK leaves the server's FIN un-ACKed).
 fn tcpst_arm_finboth() {
@@ -1124,8 +1353,12 @@ fn tcpst_arm_orphan() {
 fn tcpst_arm_connfail() {
     var ok = 1;
     tcpst_drain();
+    # 1.58.0: a reset of a SYN must ACK it, and the ISN is not known before the call, so this host's own closed port
+    # answers (unmuted for the one dial); a pre-queued bare RST is ignored, and is left in front of it to show that.
     tcpst_lo(tcpst_frame(0xEE81, 0xEE80, 0, 0, 0x04, 0, 0));
+    tcp_rst_mute = 0;
     var r = tcp_connect_ex(net_ip, 0xEE81, 0xEE80, 16, 300000);
+    tcp_rst_mute = 1;
     var s1 = tcpst_find_lr(0xEE80, 0xEE81);
     if (r != 0 - 1 || s1 < 0) { ok = 0; } else {
         if (tcpst_st(s1) != 0 || load64(tcp_conn_base(s1) + 152) != 0) { ok = 0; }
@@ -1276,6 +1509,10 @@ fn tcpst_s6_arms() {
     tcpst_arm_legacyif();
     tcpst_arm_finretx();
     tcpst_arm_finfold();
+    tcpst_arm_closedata();
+    tcpst_arm_closeunread();
+    tcpst_arm_segcheck();
+    tcpst_arm_sendgone();
     tcpst_arm_finboth();
     tcpst_arm_orphan();
     tcpst_arm_connfail();
@@ -1395,6 +1632,7 @@ fn tcpst_s6_arms() {
         if (tcp_eff_mss(0) != 536) { ok3 = 0; }
         if (tcp_eff_mss(1000) != 1000) { ok3 = 0; }
         if (tcp_eff_mss(9000) != 1460) { ok3 = 0; }
+        if (tcp_eff_mss(1) != 48) { ok3 = 0; }                # 1.58.0: the floor
         if (ok3 == 1) { kprintln("tcp: mss PASS", 13); }
         if (ok3 == 0) { kprintln("tcp: mss FAIL", 13); }
 
@@ -1449,6 +1687,33 @@ fn tcpst_s6_arms() {
     if (tod / 3600 != 1) { ok = 0; }
     if ((tod % 3600) / 60 != 1) { ok = 0; }
     if (tod % 60 != 1) { ok = 0; }
+    # 1.58.0 — the era that starts in 2036 (1 = 2036-02-07 06:28:17 UTC, not 1900).
+    store32(&resp + 40, 0x01000000);
+    if (ntp_parse_unix(&resp) != 2085978497) { ok = 0; }
+    # 1.58.0 — whose reply is it? (ntp_reply_ok) The server's own with our nonce; then from another host, another port,
+    # with another nonce, unsynchronised, and a kiss of death.
+    var req[48];
+    i = 0;
+    while (i < 48) { store8(&req + i, i + 1); i = i + 1; }
+    i = 0;
+    while (i < 8) { store8(&resp + 24 + i, i + 41); i = i + 1; }
+    store8(&resp + 1, 2);
+    var nsrv = ip4(10, 0, 2, 2);
+    var rok = 1;
+    if (ntp_reply_ok(nsrv, 123, nsrv, &req, &resp, 48) != 1) { rok = 0; }
+    if (ntp_reply_ok(ip4(10, 0, 2, 9), 123, nsrv, &req, &resp, 48) != 0) { rok = 0; }
+    if (ntp_reply_ok(nsrv, 124, nsrv, &req, &resp, 48) != 0) { rok = 0; }
+    if (ntp_reply_ok(nsrv, 123, nsrv, &req, &resp, 47) != 0) { rok = 0; }
+    store8(&resp + 31, 0);
+    if (ntp_reply_ok(nsrv, 123, nsrv, &req, &resp, 48) != 0) { rok = 0; }
+    store8(&resp + 31, 48);
+    store8(&resp + 1, 0);
+    if (ntp_reply_ok(nsrv, 123, nsrv, &req, &resp, 48) != 0) { rok = 0; }
+    store8(&resp + 1, 2);
+    store8(&resp, 0xDC);
+    if (ntp_reply_ok(nsrv, 123, nsrv, &req, &resp, 48) != 0) { rok = 0; }
+    if (rok == 1) { kprintln("ntp: reply PASS", 15); }
+    if (rok == 0) { kprintln("ntp: reply FAIL", 15); }
     if (ok == 1) { kprintln("ntp: parse PASS", 15); }
     if (ok == 0) { kprintln("ntp: parse FAIL", 15); }
 }
@@ -1807,6 +2072,17 @@ ext2_jbd2_crash_selftest();
                 # Minimal HTTP/1.0 200 so `curl http://<ip>:8080` returns a body
                 # and closes. Version-derived + strlen-sized — no stale literal,
                 # no hardcoded send length (the two bugs the old banner had).
+                # 1.58.0: read the request first, as any HTTP server does. A close over bytes nobody read is a RST now,
+                # and that can overtake the reply. Byte by byte up to the blank line, so whatever follows it stays unread
+                # (tcp-rst-smoke's U case); a client that sends nothing is answered after half a second.
+                var rq[8];
+                var rq_eol = 0;
+                var rq_dl = timer_ticks + 50;
+                while (rq_eol < 2 && timer_ticks < rq_dl) {
+                    if (tcp_recv(c, &rq, 1) == 1) {
+                        if (load8(&rq) == 10) { rq_eol = rq_eol + 1; } elif (load8(&rq) != 13) { rq_eol = 0; }
+                    } else { arch_wait(); }
+                }
                 var hdr = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nAGNOS ";
                 var tail = " tcp_listen smoke\n";
                 var ver = agnos_version_str();   # program-body-safe (not the gvar)
@@ -2789,4 +3065,170 @@ fn dma_shadow_selftest() {
     return 0;
 }
 dma_shadow_selftest();
+#endif
+
+#ifdef DEVHARD_SELFTEST
+# ═══ 1.58.0 DEVHARD_SELFTEST — the drivers against a hostile device or firmware table (scripts/smoke/dev-hostile-smoke.sh) ═══
+# Each arm is one defect found in the 1.58.0 driver sweep, driven the way a device or a table would, and FAILS on the
+# code before the fix. Needs a usb-kbd, a usb-storage stick (scratch: sector 1 may be written) and an HDA codec; a missing
+# device is a VOID line, never a pass.
+var dh_fails = 0;
+var dh_evt[16];              # a private event ring: 8 TRBs
+var dh_rt[32];               # a private interrupter register block (ERDP / IMAN writes land here)
+fn dh_say(name, ok) {
+    kprint("devhard: ", 9);
+    kprint(name, strlen(name));
+    if (ok == 1) { kprintln(" OK", 3); } else { kprintln(" FAIL", 5); dh_fails = dh_fails + 1; }
+    return 0;
+}
+fn dh_report(rp, k0) {       # a boot report with one key code in all six slots' first (k0) or, for 1, in all six
+    var rk = dma_kva(rp);
+    for (var i = 0; i < 8; i = i + 1) { store8(rk + i, 0); }
+    store8(rk + 2, k0);
+    if (k0 == 1) { for (var j = 3; j < 8; j = j + 1) { store8(rk + j, 1); } }
+    hid_process_report(rp);
+    return 0;
+}
+fn dh_usb(pg) {
+    var s = msc_first_slot;
+    if (s == 0 || hid_kbd_slot_id == 0) { kprintln("devhard: VOID - needs a usb-kbd and a usb-storage stick", 55); dh_fails = dh_fails + 1; return 0; }
+    # A short control-IN posts two events; the request after it must be judged by its own.
+    xhci_zero_page(xhci_desc_buf_phys);
+    var r1 = xhci_control_in(s, 0x80, 0x06, 0x0200, 0, 255, xhci_desc_buf_phys);
+    var r2 = xhci_control_in(s, 0xA1, 0x77, 0, 0, 1, xhci_desc_buf_phys);         # an unknown class request: STALL
+    var ok = 0;
+    if (r1 == 1) { if (r2 == 0) { ok = 1; } }
+    dh_say("a request the stick STALLs fails, after a short one", ok);
+    dh_say("the control endpoint works again after the STALL", xhci_get_device_descriptor(s, 18));
+    var n = 0;
+    ok = 1;
+    while (n < 120) { if (xhci_get_device_descriptor(s, 18) == 0) { ok = 0; n = 120; } n = n + 1; }
+    dh_say("360 control TRBs: the ring wraps", ok);
+    ok = 0;
+    if ((xhci_op_read32(XHCI_OP_CONFIG) & 0xFF) <= XHCI_MAX_SLOTS_GUARD) {
+        if (xhci_slot_max_packet + (XHCI_MAX_SLOTS_GUARD + 1) * 8 - xhci_slot_input_ctx <= 4096) { ok = 1; }
+    }
+    dh_say("every slot id the controller may assign fits the slot tables", ok);
+    # A bulk STALL: a 30-byte command wrapper is not one (31), so the stick halts the endpoint. The next command recovers.
+    var cb = msc_bulk_enqueue(s, 0, load64(msc_row_addr(s) + 48), 30);
+    xhci_evt_own();
+    var cr = xhci_wait_transfer_for_trb(s, cb, 30);
+    xhci_evt_disown();
+    var cc = xhci_last_cmd_ccode;
+    store8(msc_row_addr(s) + 69, 1);
+    ok = 0;
+    if (cr == 0) { if (cc == XHCI_CC_STALL_ERROR) { if (msc_read_lba(s, 0, 0, 1, pg) == 1) { ok = 1; } } }
+    dh_say("a disk endpoint the stick STALLed is recovered", ok);
+    # LBA 2^32 + 1 is LBA 1 in a 10-byte CDB.
+    var last = load64(msc_row_addr(s) + 72);
+    xhci_zero_page(pg);
+    ok = 0;
+    if (msc_read_lba(s, 0, 0x100000001, 1, pg) == 0) { if (msc_write_lba(s, 0, 0x100000001, 1, pg) == 0) { ok = 1; } }
+    dh_say("an LBA past the stick is refused, not cut to 32 bits", ok);
+    dh_say("the last sector still reads", msc_read_lba(s, 0, last, 1, pg));
+    dh_steal = 1;
+    var sr = msc_read_lba(s, 0, 0, 1, pg);
+    dh_steal = 0;
+    dh_say("a drain inside a disk command does not eat its completion", sr);
+    # Rollover: one key down, "too many keys", the same key, up. One make and one break.
+    xhci_evt_own();
+    var h0 = kb_head;
+    dh_report(pg, 4);
+    dh_report(pg, 1);
+    dh_report(pg, 4);
+    dh_report(pg, 0);
+    ok = 0;
+    if (((kb_head - h0) & 0xFF) == 2) { ok = 1; }
+    kb_head = h0;
+    dh_say("a rollover report releases no key", ok);
+    # A waiter that finds a HID report folds it, and a Babble (3) flags the endpoint halted: a private event ring.
+    var row = hid_ep_find(hid_kbd_slot_id, xhci_dci_for_ep(hid_kbd_ep_addr));
+    var sv_phys = xhci_evt_ring_phys;
+    var sv_kva = xhci_evt_ring_kva;
+    var sv_idx = xhci_evt_ring_idx;
+    var sv_cyc = xhci_evt_ring_cycle;
+    var sv_rt = xhci_rt_base;
+    for (var z = 0; z < 16; z = z + 1) { store64(&dh_evt + z * 8, 0); }
+    for (var e = 0; e < 2; e = e + 1) {
+        store64(&dh_evt + e * 16, hid_kbd_xfer_ring + (hid_kbd_xfer_idx + e) * 16);
+        store32(&dh_evt + e * 16 + 12, (hid_kbd_slot_id << 24) | (xhci_dci_for_ep(hid_kbd_ep_addr) << 16) | (XHCI_TRB_TRANSFER_EVENT << 10) | 1);
+    }
+    store32(&dh_evt + 8, XHCI_CC_SUCCESS << 24);
+    store32(&dh_evt + 24, XHCI_CC_BABBLE_DETECTED << 24);
+    var hr = dma_kva(hid_row_evt_buf(row, &dh_evt));
+    for (var q = 0; q < 8; q = q + 1) { store8(hr + q, 0); }
+    store8(hr + 2, 5);
+    xhci_evt_ring_phys = &dh_evt;
+    xhci_evt_ring_kva = &dh_evt;
+    xhci_evt_ring_idx = 0;
+    xhci_evt_ring_cycle = 1;
+    xhci_rt_base = &dh_rt;
+    var f0 = hid_halt_flagged;
+    var took = hid_take_events(load32(&dh_evt + 12));
+    ok = 0;
+    if (took == 1) { if (((kb_head - h0) & 0xFF) == 1) { if (xhci_evt_ring_idx == 2) { ok = 1; } } }
+    dh_say("a waiter folds the key report it finds", ok);
+    ok = 0;
+    if (hid_halt_flagged == f0 + 1) { ok = 1; }
+    dh_say("a Babble flags the endpoint halted", ok);
+    store64(&hid_ep_needs_reset + row * 8, 0);
+    xhci_evt_ring_phys = sv_phys;
+    xhci_evt_ring_kva = sv_kva;
+    xhci_evt_ring_idx = sv_idx;
+    xhci_evt_ring_cycle = sv_cyc;
+    xhci_rt_base = sv_rt;
+    dh_report(pg, 0);
+    kb_head = h0;
+    xhci_evt_disown();
+    ok = 0;
+    if (hid_ep_mps(0xFFFF) == 0) { if (hid_ep_mps(0) == 8) { if (hid_ep_mps(0x0840) == 64) { ok = 1; } } }
+    dh_say("wMaxPacketSize over 1024 is refused, its burst bits dropped", ok);
+    return 0;
+}
+fn dh_tables(pg) {
+    var ok = 0;
+    # An IDENTIFY that says 4096-byte logical sectors (word 106 bits 14 + 12, words 117-118 = 2048 words).
+    var ik = dma_kva(pg);
+    memset(ik, 0, 512);
+    if (ahci_id_sector_bytes(ik) == 512) { ok = 1; }
+    store16(ik + 212, 0x5000);
+    store16(ik + 234, 2048);
+    if (ahci_id_sector_bytes(ik) != 4096) { ok = 0; }
+    dh_say("a 4Kn IDENTIFY reads as 4096-byte sectors", ok);
+    # An XSDT whose first entries point nowhere: bit 63, all ones, far past RAM. The FADT after them is still found.
+    memset(ik, 0, 512);
+    store32(ik + 4, 36 + 4 * 8);
+    store64(ik + 36, 0x8000000000001000);
+    store64(ik + 44, 0 - 1);
+    store64(ik + 52, 0x7F0000000000);
+    store64(ik + 60, acpi_fadt_addr);
+    ok = 0;
+    if (acpi_fadt_addr != 0) { if (acpi_xsdt_find(pg, 0x46, 0x41, 0x43, 0x50) == acpi_fadt_addr) { ok = 1; } }
+    dh_say("an XSDT entry that points nowhere is skipped", ok);
+    return 0;
+}
+fn dh_hda() {
+    if (load64(&hda_vendor) == 0) { kprintln("devhard: VOID - needs an HDA codec", 34); dh_fails = dh_fails + 1; return 0; }
+    var c = load64(&hda_codec0);
+    var v = hda_verb(c, 0, (V_GET_PARAM << 8) | P_VENDOR);
+    dh_hda_late = 1;
+    hda_verb(c, 0, (V_GET_PARAM << 8) | P_NODECOUNT);
+    hda_udelay(2000);
+    var ok = 0;
+    if (hda_verb(c, 0, (V_GET_PARAM << 8) | P_VENDOR) == v) { ok = 1; }
+    if (hda_verb(c, 0, (V_GET_PARAM << 8) | P_VENDOR) != v) { ok = 0; }
+    dh_say("a late codec response is not the next verb's answer", ok);
+    return 0;
+}
+fn devhard_selftest() {
+    var pg = pmm_alloc();
+    if (pg == 0) { kprintln("devhard: VOID - no page", 23); return 0; }
+    iommu_register_dma(pg);
+    dh_tables(pg);
+    dh_hda();
+    dh_usb(pg);
+    pmm_free(pg);
+    if (dh_fails == 0) { kprintln("devhard: PASS", 13); } else { kprintln("devhard: FAIL", 13); }
+    return 0;
+}
 #endif

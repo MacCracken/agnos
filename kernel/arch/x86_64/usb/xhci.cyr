@@ -624,7 +624,9 @@ fn xhci_start() {
     # CONFIG.MaxSlotsEn — open all device slots the controller advertises.
     # Bits [7:0] only; preserve U3E / CIE bits in the upper byte.
     var cfg = xhci_op_read32(XHCI_OP_CONFIG) & 0xFFFFFF00;
-    xhci_op_write32(XHCI_OP_CONFIG, cfg | (xhci_max_slots & 0xFF));
+    var slots_en = xhci_max_slots & 0xFF;
+    if (slots_en > XHCI_MAX_SLOTS_GUARD) { slots_en = XHCI_MAX_SLOTS_GUARD; }   # 1.58.0: the per-slot tables' size
+    xhci_op_write32(XHCI_OP_CONFIG, cfg | slots_en);
 
     # DCBAAP — 64-bit, 64-byte aligned (page-aligned satisfies).
     xhci_op_write64(XHCI_OP_DCBAAP, xhci_dcbaa_phys);
@@ -808,6 +810,9 @@ fn xhci_ring_ep0_doorbell(slot_id) {
 # i.e., 0 bytes transferred — the direct cause of Attempt 86's "CSW
 # signature mismatch" cascade).
 var xhci_last_xfer_bytes = 0;
+#ifdef DEVHARD_SELFTEST
+var dh_steal = 0;            # 1 = xhci_wait_transfer_for_trb calls hid_poll() on every spin (selftests.cyr)
+#endif
 
 # Strict transfer-event wait — matches on (slot_id, TRB Pointer). Skips
 # stale events for other TRBs on the same slot (late completions for
@@ -825,6 +830,9 @@ fn xhci_wait_transfer_for_trb(slot_id, expected_trb_phys, expected_len) {
     var wait = 0;
     xhci_last_xfer_bytes = 0;
     while (wait < XHCI_BULK_TIMEOUT_SPINS) {
+        #ifdef DEVHARD_SELFTEST
+        if (dh_steal != 0) { hid_poll(); }      # stand in for the tick / MSI-X drain landing right here
+        #endif
         var evt_off = xhci_evt_ring_idx * 16;
         var evt     = xhci_evt_ring_kva + evt_off;
         var evt_dw3 = load32(evt + 12);
@@ -860,11 +868,13 @@ fn xhci_wait_transfer_for_trb(slot_id, expected_trb_phys, expected_len) {
                 var ir0 = xhci_rt_base + XHCI_RT_IR0_BASE;
                 var new_erdp = xhci_evt_ring_phys + xhci_evt_ring_idx * 16;
                 xhci_rt_write64(ir0 + XHCI_IR_ERDP, new_erdp | 0x8);
-                if (ccode == XHCI_CC_SUCCESS) {
+                # 1.58.0: some controllers report a transfer the device cut short as Success with a residue (Linux
+                # XHCI_TRUST_TX_LENGTH, process_bulk_intr_td): the residue says what moved, whatever the code.
+                if (ccode == XHCI_CC_SUCCESS && residue == 0) {
                     xhci_last_xfer_bytes = expected_len;
                     return 1;
                 }
-                if (ccode == XHCI_CC_SHORT_PACKET) {
+                if (ccode == XHCI_CC_SHORT_PACKET || ccode == XHCI_CC_SUCCESS) {
                     # Residue == expected_len means 0 bytes transferred —
                     # device sent ZLP or similar. Treat as failure so the
                     # caller doesn't read a buffer the controller never
@@ -886,9 +896,7 @@ fn xhci_wait_transfer_for_trb(slot_id, expected_trb_phys, expected_len) {
             # while a bulk transfer is in flight arrives here, and consuming it without telling the HID
             # layer costs that interrupt-IN endpoint one of its 16 armed TRBs forever. See the reclaim
             # banner in hid.cyr — sixteen of these and the keyboard is dead for the rest of the boot.
-            if (evt_type == XHCI_TRB_TRANSFER_EVENT) {
-                hid_reclaim_event((evt_dw3 >> 24) & 0xFF, (evt_dw3 >> 16) & 0x1F);
-            }
+            if (hid_take_events(evt_dw3) == 1) { wait = wait + 1; continue; }   # 1.58.0: served in place
             xhci_evt_ring_idx = xhci_evt_ring_idx + 1;
             if (xhci_evt_ring_idx == XHCI_EVT_RING_SEGMENT_SIZE) {
                 xhci_evt_ring_idx = 0;
@@ -913,7 +921,12 @@ fn xhci_wait_transfer_for_trb(slot_id, expected_trb_phys, expected_len) {
 # Drain one Transfer Event from the event ring matching the given slot
 # ID. Returns 1 on Success ccode, 0 otherwise. Populates
 # xhci_last_cmd_ccode (re-used for any cmd/xfer event surface).
-fn xhci_wait_transfer_event(slot_id) {
+# 1.58.0: it waits for THE STATUS STAGE of the transfer just queued (`status_phys`), on EP0 (DCI 1). Any transfer
+# event on the slot used to end it: a short control-IN posts two (the Data Stage, then the Status Stage), so the second
+# one stayed queued and "completed" the NEXT request, and a failed SET_CONFIGURATION read as done. A data-stage event
+# that is not an error is passed over; an error ends the wait; a Stopped event (26..28) belongs to an older, cancelled
+# transfer. CALLER HOLDS THE RING (xhci_evt_own).
+fn xhci_wait_transfer_event(slot_id, status_phys) {
     var wait = 0;
     while (wait < XHCI_CMD_TIMEOUT_SPINS) {
         var evt_off = xhci_evt_ring_idx * 16;
@@ -924,9 +937,17 @@ fn xhci_wait_transfer_event(slot_id) {
             var evt_type = (evt_dw3 >> 10) & 0x3F;
             if (evt_type == XHCI_TRB_TRANSFER_EVENT) {
                 var evt_slot = (evt_dw3 >> 24) & 0xFF;
-                if (evt_slot == slot_id) {
-                    var evt_dw2 = load32(evt + 8);
-                    xhci_last_cmd_ccode = (evt_dw2 >> 24) & 0xFF;
+                var evt_cc   = (load32(evt + 8) >> 24) & 0xFF;
+                var evt_mine = 0;
+                if (evt_slot == slot_id && ((evt_dw3 >> 16) & 0x1F) == 1) {
+                    evt_mine = 1;
+                    if (load32(evt + 0) != (status_phys & 0xFFFFFFFF)) {
+                        if (evt_cc == XHCI_CC_SUCCESS || evt_cc == XHCI_CC_SHORT_PACKET) { evt_mine = 0; }
+                        if (evt_cc >= 26) { if (evt_cc <= 28) { evt_mine = 0; } }
+                    }
+                }
+                if (evt_mine == 1) {
+                    xhci_last_cmd_ccode = evt_cc;
                     xhci_evt_ring_idx = xhci_evt_ring_idx + 1;
                     if (xhci_evt_ring_idx == XHCI_EVT_RING_SEGMENT_SIZE) {
                         xhci_evt_ring_idx = 0;
@@ -950,9 +971,7 @@ fn xhci_wait_transfer_event(slot_id) {
             # Non-matching or non-transfer event — consume and continue.
             # ⛔ A HID Transfer Event consumed here is a TRB stolen from an interrupt-IN endpoint that
             # will never get it back. Reclaim before advancing — see the banner in hid.cyr.
-            if (evt_type == XHCI_TRB_TRANSFER_EVENT) {
-                hid_reclaim_event((evt_dw3 >> 24) & 0xFF, (evt_dw3 >> 16) & 0x1F);
-            }
+            if (hid_take_events(evt_dw3) == 1) { wait = wait + 1; continue; }   # 1.58.0: served in place
             xhci_evt_ring_idx = xhci_evt_ring_idx + 1;
             if (xhci_evt_ring_idx == XHCI_EVT_RING_SEGMENT_SIZE) {
                 xhci_evt_ring_idx = 0;
@@ -1028,6 +1047,16 @@ fn xhci_drain_transfer_events(slot_id) {
 # Write one TRB at the given slot's EP0 transfer ring enqueue index,
 # advance the index + cycle (no Link TRB on transfer rings — xfer
 # rings are smaller than one page and won't wrap during Phase 3).
+# 1.58.0: the EP0 ring's Link TRB, written at each wrap with the producer cycle the 255 TRBs before it carry (the
+# hid_arm_row_trb idiom). The ring had none, so the controller stopped at slot 255 for ever: 255 EP0 TRBs - about 38 USB
+# disk recoveries after a boot's enumeration - and the device was dead until reboot.
+fn xhci_ep0_link(ring, cycle) {
+    var lk = dma_kva(ring) + 255 * 16;
+    store64(lk, ring);
+    store32(lk + 8, 0);
+    store32(lk + 12, (XHCI_TRB_LINK << 10) | 0x2 | (cycle & 0x1));
+    return 0;
+}
 fn xhci_ep0_enqueue(slot_id, p_lo, p_hi, status, ctrl_partial) {
     var ring  = xhci_slot_get(xhci_slot_xfer_ring,  slot_id);
     var cycle = xhci_slot_get(xhci_slot_xfer_cycle, slot_id);
@@ -1043,7 +1072,7 @@ fn xhci_ep0_enqueue(slot_id, p_lo, p_hi, status, ctrl_partial) {
     idx = idx + 1;
     # 256-slot transfer ring; Phase 3 issues at most 3 TRBs per device
     # so wrap is moot — just guard.
-    if (idx >= 255) { idx = 0; if (cycle == 1) { cycle = 0; } else { cycle = 1; } }
+    if (idx >= 255) { xhci_ep0_link(ring, cycle); idx = 0; if (cycle == 1) { cycle = 0; } else { cycle = 1; } }
     xhci_slot_set(xhci_slot_xfer_idx,   slot_id, idx);
     xhci_slot_set(xhci_slot_xfer_cycle, slot_id, cycle);
     return trb;
@@ -1065,10 +1094,39 @@ fn xhci_ep0_enqueue_raw(slot_id, p_lo, p_hi, status, ctrl_full) {
     store32(trb + 12, ctrl_full);
 
     idx = idx + 1;
-    if (idx >= 255) { idx = 0; if (cycle == 1) { cycle = 0; } else { cycle = 1; } }
+    if (idx >= 255) { xhci_ep0_link(ring, cycle); idx = 0; if (cycle == 1) { cycle = 0; } else { cycle = 1; } }
     xhci_slot_set(xhci_slot_xfer_idx,   slot_id, idx);
     xhci_slot_set(xhci_slot_xfer_cycle, slot_id, cycle);
     return trb;
+}
+
+# Run the control transfer just queued: doorbell, then its Status Stage completion, holding the event ring for both.
+# 1.58.0 — A FAILED ONE LEAVES EP0 USABLE. A STALL answers one request, but the xHC halts EP0 on it and fetches nothing
+# more until Reset Endpoint + Set TR Dequeue Pointer (xHCI 1.2 4.6.8; Linux finish_td / xhci_cleanup_halted_endpoint).
+# Nothing did that for DCI 1, so a stick that STALLs GET MAX LUN - which a single-LUN device may - worked until its first
+# transport error and then failed every I/O for the rest of the boot. A timed-out transfer is stopped the same way: its
+# TRBs would otherwise stay live, and its late data would land in the buffer of the next request.
+fn xhci_ep0_run(slot_id, status_trb) {
+    var er_ring = xhci_slot_get(xhci_slot_xfer_ring, slot_id);
+    xhci_evt_own();
+    xhci_ring_ep0_doorbell(slot_id);
+    var er_ok = xhci_wait_transfer_event(slot_id, er_ring + (status_trb - dma_kva(er_ring)));
+    xhci_evt_disown();
+    if (er_ok != 0) { return 1; }
+    var er_cc = xhci_last_cmd_ccode;                 # the transfer's own code, not the recovery commands'
+    # The completion code decides, not the endpoint state: the controller may write Halted into the context after it posts
+    # the event, so a state read here can still say Running. Stop first for the rest (0 = timed out); Reset is a no-op
+    # Context State Error where nothing is halted.
+    if (xhci_ep_state(slot_id, 1) == XHCI_EP_STATE_DISABLED) { return 0; }
+    var er_go = 1;
+    if (er_cc != XHCI_CC_STALL_ERROR) { er_go = xhci_cmd_stop_endpoint(slot_id, 1); }
+    if (er_go == 1) { er_go = xhci_cmd_reset_endpoint(slot_id, 1); }
+    if (er_go == 1) {
+        xhci_cmd_set_tr_dequeue(slot_id, 1, er_ring + xhci_slot_get(xhci_slot_xfer_idx, slot_id) * 16,
+          xhci_slot_get(xhci_slot_xfer_cycle, slot_id));
+    }
+    xhci_last_cmd_ccode = er_cc;
+    return 0;
 }
 
 # Build a 3-TRB control IN transfer: Setup + Data + Status. Per xHCI
@@ -1117,20 +1175,18 @@ fn xhci_control_in(slot_id, bm_req, b_req, w_val, w_idx, w_len, buf_phys) {
     #   ctrl      = IOC=1 (bit 5) | DIR=0 (OUT — opposite of IN data) |
     #               type=STATUS_STAGE(4)<<10 | cycle
     var status_ctrl = (1 << 5) | (XHCI_TRB_STATUS_STAGE << 10);
-    if (xhci_ep0_enqueue(slot_id, 0, 0, 0, status_ctrl) == 0) { return 0; }
+    var status_trb = xhci_ep0_enqueue(slot_id, 0, 0, 0, status_ctrl);
+    if (status_trb == 0) { return 0; }
 
     # RR.B fixup — atomically flip Setup TRB cycle to the live value. HW
     # sees a fully-formed TD on its next prefetch / doorbell-driven walk.
     store32(setup_trb + 12, setup_ctrl | start_cycle);
 
     # Ring EP0 doorbell — controller starts processing all three TRBs.
-    xhci_ring_ep0_doorbell(slot_id);
-
     # Wait for the Status Stage TRB's Transfer Event (it carries IOC=1).
     # Data Stage may also emit a SHORT_PACKET event first (RR.A); the wait
-    # helper accepts SHORT_PACKET as a soft success and returns on the
-    # first matching event.
-    return xhci_wait_transfer_event(slot_id);
+    # helper passes it over.
+    return xhci_ep0_run(slot_id, status_trb);
 }
 
 # Generic H-to-D control transfer with no data stage. Used for SET_*
@@ -1155,13 +1211,13 @@ fn xhci_control_no_data(slot_id, bm_req, b_req, w_val, w_idx) {
     # Status Stage TRB: DIR=1 (IN ack — opposite of an H-to-D data flow,
     # but when there's no data, status direction is IN per §4.11.2).
     var status_ctrl = (1 << 16) | (1 << 5) | (XHCI_TRB_STATUS_STAGE << 10);
-    if (xhci_ep0_enqueue(slot_id, 0, 0, 0, status_ctrl) == 0) { return 0; }
+    var status_trb = xhci_ep0_enqueue(slot_id, 0, 0, 0, status_ctrl);
+    if (status_trb == 0) { return 0; }
 
     # RR.B fixup.
     store32(setup_trb + 12, setup_ctrl | start_cycle);
 
-    xhci_ring_ep0_doorbell(slot_id);
-    return xhci_wait_transfer_event(slot_id);
+    return xhci_ep0_run(slot_id, status_trb);
 }
 
 # Phase 4 — Configure Endpoint command (TRB type 12). Takes a populated

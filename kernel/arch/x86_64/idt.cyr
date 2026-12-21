@@ -171,9 +171,25 @@ fn exc_pf_report(frame, cr2) {
     return 0;
 }
 
+# 1.58.0 — the same for every other vector with a stub (#DE 0, #UD 6, #TS 10, #NP 11, #SS 12, #GP 13, #MF 16, #AC 17, #XM 19) at
+# CPL0. frame = what the CPU pushed: an error code first on 10-13 and 17, then RIP, CS, RFLAGS, RSP, SS. Lock-free, COM1 only.
+fn exc_k_report(frame, v) {
+    var kr_e = 0;
+    if (v >= 10 && v <= 13) { kr_e = 8; }
+    if (v == 17) { kr_e = 8; }
+    serial_print("PANIC: kernel exception vec=", 28);
+    exc_serial_hex(v);
+    serial_print(" rip=", 5);
+    exc_serial_hex(load64(frame + kr_e));
+    serial_print(" err=", 5);
+    if (kr_e == 8) { exc_serial_hex(load64(frame)); } else { exc_serial_hex(0); }
+    serial_println(" -- halting", 11);
+    return 0;
+}
+
 fn exc_handlers_init() {
     var base = &exc_stub;
-    var nvec = 9;   # 1.56.18: +v=0 (#DE) — was 8; 1.53.x B3 added v=19 (#XM)
+    var nvec = 11;  # 1.56.18: +v=0 (#DE); 1.53.x B3: +v=19 (#XM); 1.58.0: +v=16 (#MF), +v=17 (#AC)
     var off = 0;
     for (var k = 0; k < nvec; k = k + 1) {
         var v = 6;
@@ -184,6 +200,8 @@ fn exc_handlers_init() {
         if (k == 5) { v = 13; }
         if (k == 6) { v = 14; }
         if (k == 8) { v = 0; }    # ⭐ 1.56.18: #DE. No error code, so it takes csoff = 8 like #UD.
+        if (k == 9) { v = 16; }   # 1.58.0: #MF. It was on the bare-iretq default, which returned to the faulting x87 instruction for ever
+        if (k == 10) { v = 17; }  # 1.58.0: #AC (needs CR0.AM, which firmware may leave set). It pushes an error code the default never popped
         if (k == 7) { v = 19; }   # 1.53.x B3: #XM (SSE numeric exception). B1 set CR4.OSXMMEXCPT
         # but left vector 19 on the bare-iretq default (silently swallowed
         # a real SSE fault); now it takes the CMOS-stamp + canary + halt like
@@ -196,6 +214,28 @@ fn exc_handlers_init() {
         var stub0 = base + off;
         store8(stub0, 0x0F); store8(stub0 + 1, 0x01); store8(stub0 + 2, 0xCA);   # clac
         var stub = stub0 + 3;
+        # ⭐ 1.58.0 — PRIVILEGE FIRST. A CPL3 fault, on EVERY vector but #DF, ends the process (fault_kill_current(vector,
+        # frame), which never returns) and touches nothing else. Until now the split came after the CMOS stamps and covered
+        # {0, 6, 13, 14} only, so a ring-3 #SS (`mov rsp, 1 << 63; push rax`) or #XM (an unmasked SSE divide by zero) ran on
+        # into the canary and HALTED THE MACHINE, without a line. The stamps are for a kernel fault: from ring 3 they were
+        # also port writes outside the RTC lock, one per fault, beside another CPU's time_unix#46 (a stamp's data byte could
+        # land in a clock register).
+        # REGISTER CONTRACT: in — rsp = the frame the CPU pushed; CPL3: rdi = v, rsi = the frame, rsp 16-aligned below it, the
+        # call never returns; CPL0: falls through with every register but the flags as it was. 34 bytes.
+        var csoff = 16;                                         # an error code sits at [rsp]: the saved CS is at [rsp+16]
+        if (v == 0 || v == 6 || v == 16 || v == 19) { csoff = 8; }  # none pushed: the saved CS is at [rsp+8]
+        if (v != 8) {
+            var fk = &exc_ring3_kill_fn;                        # indirect hook (resolved in core/main.cyr)
+            store8(stub + 0, 0xF6); store8(stub + 1, 0x44); store8(stub + 2, 0x24); store8(stub + 3, csoff); store8(stub + 4, 0x03);   # test byte [rsp+csoff], 3
+            store8(stub + 5, 0x74); store8(stub + 6, 27);                                                       # jz +27 (CPL0)
+            store8(stub + 7, 0xBF); store32(stub + 8, v);                                                       # mov edi, v
+            store8(stub + 12, 0x48); store8(stub + 13, 0x89); store8(stub + 14, 0xE6);                          # mov rsi, rsp
+            store8(stub + 15, 0x48); store8(stub + 16, 0x83); store8(stub + 17, 0xE4); store8(stub + 18, 0xF0); # and rsp, ~15
+            store8(stub + 19, 0x48); store8(stub + 20, 0xB8); store64(stub + 21, fk);                           # mov rax, imm64
+            store8(stub + 29, 0x48); store8(stub + 30, 0x8B); store8(stub + 31, 0x00);                          # mov rax, [rax]
+            store8(stub + 32, 0xFF); store8(stub + 33, 0xD0);                                                   # call rax
+            stub = stub + 34;
+        }
         # mov al,0x54 ; out 0x70,al      (select CMOS slot 0x54)
         store8(stub + 0, 0xB0); store8(stub + 1, 0x54);
         store8(stub + 2, 0xE6); store8(stub + 3, 0x70);
@@ -566,60 +606,17 @@ fn exc_handlers_init() {
             store8(stub + 402, 0xE6); store8(stub + 403, 0x71);  # out 0x71,al
             tail = 404;
         }
-        # 1.47.x proc-teardown-on-fault: for the ring-3-recoverable vectors (#UD 6, #GP 13,
-        # #PF 14), gate the canary+halt on PRIVILEGE — a CPL3 (ring-3) fault routes to
-        # fault_kill_current (kill the proc + return to the agnsh prompt) instead of halting
-        # the box; a CPL0 (kernel) fault falls through to the canary+halt below, UNCHANGED.
-        # The saved-frame CS sits at [rsp+16] for the errcode-pushing vectors (#GP/#PF) and
-        # [rsp+8] for #UD (no errcode) — same frame invariant the diagnostic blocks above use
-        # (this stub does no push/pop). On CPL3 we 16-align rsp (the exception frame is
-        # abandoned — fault_kill_current never returns through it: a FOREGROUND child
-        # kernel_resume()s back to agnsh, a BACKGROUND child sti+hlt-loops until the next
-        # timer tick context-switches it away — see fault_kill_current, syscall.cyr) and
-        # `call &fault_kill_current` (the &fn-from-hand-asm pattern, cf. main.cyr &timer_isr).
-        # 1.50.7: fault_kill_current NO LONGER returns for a bg-job fault (it yields to the
-        # scheduler instead of halting), so the canary+halt below is now reached ONLY by a
-        # CPL0 (kernel) fault — exactly its intent. Emitted at the current `tail`, then
-        # `tail += 34` so the canary block + `off` below shift past it unchanged.
-        # ⭐ 1.56.18: #DE (v == 0) joins the ring3-kill set. A ring-3 divide by zero now kills
-        # the PROCESS and returns to the agnsh prompt, where before it froze the machine in an
-        # infinite #DE loop (the bare-iretq default retries the faulting idiv forever).
-        if (v == 0 || v == 6 || v == 13 || v == 14) {
-            var csoff = 16;                 # #GP/#PF push an errcode → saved CS at [rsp+16]
-            if (v == 6) { csoff = 8; }      # #UD: no errcode → saved CS at [rsp+8]
-            if (v == 0) { csoff = 8; }      # #DE: no errcode either → saved CS at [rsp+8]
-            var fk = &exc_ring3_kill_fn;    # indirect hook (resolved in core/main.cyr; see above)
-            # mov rax,[rsp+csoff]           48 8B 44 24 <csoff>
-            store8(stub + tail + 0, 0x48); store8(stub + tail + 1, 0x8B);
-            store8(stub + tail + 2, 0x44); store8(stub + tail + 3, 0x24); store8(stub + tail + 4, csoff);
-            # and eax,3                     83 E0 03
-            store8(stub + tail + 5, 0x83); store8(stub + tail + 6, 0xE0); store8(stub + tail + 7, 0x03);
-            # cmp eax,3                     83 F8 03
-            store8(stub + tail + 8, 0x83); store8(stub + tail + 9, 0xF8); store8(stub + tail + 10, 0x03);
-            # jne +24 → fall through to the canary (CPL0: not ring 3)   75 18
-            store8(stub + tail + 11, 0x75); store8(stub + tail + 12, 0x18);
-            # and rsp,~15  (16-align; the exception frame is abandoned)  48 83 E4 F0
-            store8(stub + tail + 13, 0x48); store8(stub + tail + 14, 0x83);
-            store8(stub + tail + 15, 0xE4); store8(stub + tail + 16, 0xF0);
-            # mov edi, vector  (arg1)       BF <imm32 LE>
-            store8(stub + tail + 17, 0xBF);
-            store8(stub + tail + 18, v & 0xFF); store8(stub + tail + 19, 0x00);
-            store8(stub + tail + 20, 0x00); store8(stub + tail + 21, 0x00);
-            # mov rax, imm64(&exc_ring3_kill_fn)    48 B8 <addr64 LE>
-            store8(stub + tail + 22, 0x48); store8(stub + tail + 23, 0xB8);
-            store8(stub + tail + 24, fk & 0xFF);
-            store8(stub + tail + 25, (fk >> 8) & 0xFF);
-            store8(stub + tail + 26, (fk >> 16) & 0xFF);
-            store8(stub + tail + 27, (fk >> 24) & 0xFF);
-            store8(stub + tail + 28, (fk >> 32) & 0xFF);
-            store8(stub + tail + 29, (fk >> 40) & 0xFF);
-            store8(stub + tail + 30, (fk >> 48) & 0xFF);
-            store8(stub + tail + 31, (fk >> 56) & 0xFF);
-            # mov rax,[rax]  (deref the hook → fault_kill_current)   48 8B 00
-            store8(stub + tail + 32, 0x48); store8(stub + tail + 33, 0x8B); store8(stub + tail + 34, 0x00);
-            # call rax                      FF D0
-            store8(stub + tail + 35, 0xFF); store8(stub + tail + 36, 0xD0);
-            tail = tail + 37;
+        # (1.47.x's ring-3 kill block stood here, after the stamps. Since 1.58.0 it is the first thing in the stub.)
+        # ⭐ 1.58.0: every other kernel fault says so on COM1 too (exc_k_report), as #PF and #DF do below: a CPL0 #GP — a bad
+        # iretq frame, a non-canonical pointer — halted without a word. 24 bytes. REGISTER CONTRACT: in — rsp = the frame;
+        # out — rdi = frame, rsi = v; clobbers rax and every caller-saved register (the frame is abandoned: the canary halts).
+        if (v != 8 && v != 14) {
+            store8(stub + tail + 0, 0x48); store8(stub + tail + 1, 0x89); store8(stub + tail + 2, 0xE7);        # mov rdi, rsp
+            store8(stub + tail + 3, 0xBE); store32(stub + tail + 4, v);                                         # mov esi, v
+            store8(stub + tail + 8, 0x48); store8(stub + tail + 9, 0x83); store8(stub + tail + 10, 0xE4); store8(stub + tail + 11, 0xF0);   # and rsp, ~15
+            store8(stub + tail + 12, 0x48); store8(stub + tail + 13, 0xB8); store64(stub + tail + 14, &exc_k_report);   # mov rax, imm64
+            store8(stub + tail + 22, 0xFF); store8(stub + tail + 23, 0xD0);                                     # call rax
+            tail = tail + 24;
         }
         # ⭐ 1.57.6 (S3-fix): #DF (v == 8) calls exc_df_report (above) for its one COM1 line, then falls into the
         # canary + halt like every other vector. 22 bytes; the stub does no push/pop before this, so rsp IS the
@@ -648,8 +645,8 @@ fn exc_handlers_init() {
             store8(stub + tail + 20, 0xFF); store8(stub + tail + 21, 0xD0);
             tail = tail + 22;
         }
-        # ⭐ 1.57.12 (ROOM): #PF (v == 14) calls exc_pf_report (above) the same way — 22 bytes, emitted AFTER the CPL3
-        # kill block, whose `jne +24` lands exactly here for a CPL0 fault (a CPL3 fault never comes back). The stub has
+        # ⭐ 1.57.12 (ROOM): #PF (v == 14) calls exc_pf_report (above) the same way — 22 bytes, reached by a CPL0
+        # fault only (a CPL3 one took the split at the top of the stub). The stub has
         # done no push/pop, so rsp IS the #PF frame. REGISTER CONTRACT: in — rsp = the #PF frame; out — rdi = frame,
         # rsi = CR2 (the SysV args); clobbers rax and every caller-saved register (the frame is abandoned: the canary
         # below halts). The `and rsp, ~15` is the #DF block's: the call's alignment then never depends on the frame.
@@ -726,10 +723,10 @@ fn exc_handlers_init() {
         # to 0. tss_init_cpu points TSS.IST1 at a per-CPU stack in region 7; see its banner for why
         # #DF specifically cannot be delivered on RSP0.
         if (v == 8) { idt_set_ist(8, 1); }
-        off = off + 3 + tail + 35;
+        off = (stub - base) + tail + 35;
     }
     # ⚠ 1.57.6 (S3-fix): nine stubs share exc_stub[160] = 1280 B (boot_data.cyr) and nothing ever checked the sum
     # (1154 B before the #DF call, 1176 B with it; 1210 B with the 1.57.7 clac + the #GP CPL guard; 1232 B with the 1.57.12 #PF report call). Too late to prevent — the stores above already ran — but loud.
-    if (off > 1280) { serial_println("exc: STUB OVERFLOWED exc_stub (1280 B) -- the fault stubs overran their buffer", 78); }
+    if (off > 2048) { serial_println("exc: STUB OVERFLOWED exc_stub (2048 B) -- the fault stubs overran their buffer", 78); }   # 1.58.0: 11 stubs, ~1.75 KB
     return 0;
 }

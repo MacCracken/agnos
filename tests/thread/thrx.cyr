@@ -1,0 +1,826 @@
+# thrx — the RING-3 half of agnos 1.58.0's threads (docs/architecture/threads.md; issue
+# 2026-12-21-ring-3-has-no-threads-so-a-server-answers-one-client-at-a-time). Seeded as /bin/agnsh (the driver, launched by
+# kybernet on a PLAIN kernel) AND /bin/thrx (the children, selected by argv: every phase that ends a process).
+# Each phase prints one line `THR-<name>-OK` or `THR-<name>-BAD code=N`; the smoke gates them. The driver ends `THR-DONE`
+# and exits 0.
+# A thread starts at a cyrius function with rsp = a value that is 8 mod 16 (as a call leaves it) and never returns.
+
+var o_lb[32];
+var O_LN = 0;
+fn o_flush() { if (O_LN > 0) { syscall(1, 1, &o_lb, O_LN, 0); } O_LN = 0; return 0; }
+fn o_putc(ch) {
+    if (O_LN >= 250) { o_flush(); }
+    store8(&o_lb + O_LN, ch);
+    O_LN = O_LN + 1;
+    if (ch == 10) { o_flush(); }
+    return 0;
+}
+fn o_out(s) { var i = 0; while (load8(s + i) != 0) { o_putc(load8(s + i)); i = i + 1; } return 0; }
+fn o_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { o_putc(45); n = 0 - n; }
+    if (n == 0) { o_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; o_putc(load8(&b + i)); }
+    return 0;
+}
+fn o_kv(k, v) { o_out(" "); o_out(k); o_out("="); o_num(v); return 0; }
+fn verdict(name, code, x, y) {
+    o_out("THR-"); o_out(name);
+    if (code == 0) { o_out("-OK"); } else { o_out("-BAD"); o_kv("code", code); }
+    o_kv("x", x); o_kv("y", y); o_out("\n");
+    return code;
+}
+fn s_eq(a, b) {
+    var i = 0;
+    while (1) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        if (load8(a + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn us() { return syscall(95, 0, 0, 0, 0); }
+fn sleep(m) { return syscall(41, m, 0, 0, 0); }
+fn getpid() { return syscall(2, 0, 0, 0, 0); }
+fn gettid() { return syscall(120, 0, 0, 0, 0); }
+fn texit() { syscall(118, 0, 0, 0, 0); while (1) { } return 0; }
+fn die(code) { syscall(0, code, 0, 0, 0); while (1) { } return 0; }
+fn fwait(p, v, tmo) { return syscall(119, p, 0, v, tmo); }
+fn fwake(p, n) { return syscall(119, p, 1, n, 0); }
+fn mmap(n) { return syscall(27, n, 0, 0, 0); }
+fn munmap(p, n) { return syscall(28, p, n, 0, 0); }
+fn free_ram() { syscall(35, &si, 0, 0, 0); return load64(&si + 16); }
+var si[64];
+
+# ── thread helpers. Stacks come from one arena: STK bytes each, slot i. ctid[i] is thread i's tid word (0 = ended). ──
+const STK = 16384;
+var arena = 0;                 # 2 MB: 64 stacks and 1 MB of spare
+var ctid[48];
+var desc[8];
+fn spawn_at(i, f, arg, tls) {
+    var d[40];                 # function-local: 40 BYTES
+    store64(&d, f);
+    store64(&d + 8, arena + (i + 1) * STK - 8);
+    store64(&d + 16, arg);
+    store64(&d + 24, tls);
+    store64(&d + 32, &ctid + i * 8);
+    return syscall(117, &d, 40, 0, 0);
+}
+fn join(i) {
+    var g = 0;
+    while (load32(&ctid + i * 8) != 0) {
+        fwait(&ctid + i * 8, load32(&ctid + i * 8), 2000);
+        g = g + 1;
+        if (g > 10) { return 0 - 1; }
+    }
+    return 0;
+}
+# A futex mutex (Drepper's mutex2: 0 free, 1 held, 2 held with waiters).
+fn lock(m) {
+    if (atomic_cas(m, 0, 1) == 1) { return 0; }
+    while (1) {
+        var c = load64(m);
+        if (c == 2 || (c == 1 && atomic_cas(m, 1, 2) == 1)) { fwait(m, 2, 1000); }
+        if (atomic_cas(m, 0, 2) == 1) { return 0; }
+    }
+    return 0;
+}
+fn unlock(m) {
+    if (atomic_fetch_add(m, 0 - 1) != 1) { atomic_store(m, 0); fwake(m, 1); }
+    return 0;
+}
+
+# ── ID: who am I ──
+var id_pid = 0;
+var id_tid = 0;
+var id_arg = 0;
+fn w_id(a) { id_pid = getpid(); id_tid = gettid(); id_arg = a; texit(); return 0; }
+fn ph_id() {
+    var p = getpid();
+    if (gettid() != p) { return verdict("ID", 1, gettid(), p); }
+    var t = spawn_at(0, &w_id, 0x1234567, 0);
+    if (t < 1) { return verdict("ID", 2, t, 0); }
+    if (join(0) != 0) { return verdict("ID", 3, t, 0); }
+    if (id_pid != p) { return verdict("ID", 4, id_pid, p); }
+    if (id_tid != t || t == p) { return verdict("ID", 5, id_tid, t); }
+    if (id_arg != 0x1234567) { return verdict("ID", 6, id_arg, 0); }
+    return verdict("ID", 0, t, p);
+}
+
+# ── ARGS: a bad descriptor is refused, and nothing is created ──
+fn ph_args() {
+    var d[40];
+    var z = 0;
+    store64(&d, &w_id); store64(&d + 8, arena + STK - 8); store64(&d + 16, 0); store64(&d + 24, 0); store64(&d + 32, 0);
+    if (syscall(117, &d, 32, 0, 0) != 0 - 1) { z = 1; }
+    if (syscall(117, 0x300000, 40, 0, 0) != 0 - 1) { z = 2; }                    # the kernel image as the descriptor
+    store64(&d, 0x300000);     if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 3; }   # ... as the entry
+    store64(&d, &w_id); store64(&d + 8, 0xE10000); if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 4; }   # a kernel stack as the stack
+    store64(&d + 8, arena + STK - 8); store64(&d + 24, 0x8000000000000000);
+    if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 5; }                          # a non-canonical thread pointer
+    store64(&d + 24, 0x0000800000000000); if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 6; }
+    store64(&d + 24, 0); store64(&d + 32, 0x300000); if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 7; }
+    store64(&d + 32, &ctid + 1); if (syscall(117, &d, 40, 0, 0) != 0 - 1) { z = 8; }
+    if (syscall(120, 1, 0x0000800000000000, 0, 0) != 0 - 1) { z = 9; }
+    if (syscall(120, 9, 0, 0, 0) != 0 - 1) { z = 10; }
+    if (syscall(119, 0x300000, 1, 1, 0) != 0 - 1) { z = 11; }
+    if (syscall(119, &ctid + 2, 0, 0, 0) != 0 - 1) { z = 12; }
+    if (syscall(119, &ctid, 7, 0, 0) != 0 - 1) { z = 13; }
+    return verdict("ARGS", z, 0, 0);
+}
+
+# ── CONC: both sides must run at once — each waits, spinning, for the other's store ──
+var cc_a = 0;
+var cc_b = 0;
+fn w_conc(a) {
+    cc_a = 1;
+    var t = us();
+    while (atomic_load(&cc_b) == 0) { if (us() - t > 3000000) { texit(); } }
+    cc_a = 2;
+    texit();
+    return 0;
+}
+fn ph_conc() {
+    var t0 = us();
+    var t = spawn_at(0, &w_conc, 0, 0);
+    if (t < 1) { return verdict("CONC", 1, t, 0); }
+    while (atomic_load(&cc_a) == 0) { if (us() - t0 > 3000000) { return verdict("CONC", 2, 0, 0); } }
+    atomic_store(&cc_b, 1);
+    if (join(0) != 0) { return verdict("CONC", 3, 0, 0); }
+    if (cc_a != 2) { return verdict("CONC", 4, cc_a, 0); }
+    return verdict("CONC", 0, us() - t0, 0);
+}
+
+# ── FUTEX: value mismatch, timeout, check-only, a wake count, and a ping-pong that must not miss one wake ──
+var fx[4];
+var pp_turn = 0;
+fn w_pp(n) {
+    var i = 0;
+    while (i < n) {
+        while (atomic_load(&pp_turn) != 1) { fwait(&pp_turn, 0, 2000); }
+        atomic_store(&pp_turn, 0);
+        fwake(&pp_turn, 1);
+        i = i + 1;
+    }
+    texit();
+    return 0;
+}
+fn w_park(a) { while (atomic_load(&fx) == 0) { fwait(&fx, 0, 5000); } atomic_fetch_add(&fx + 8, 1); texit(); return 0; }
+fn ph_futex() {
+    store64(&fx, 5);
+    if (fwait(&fx, 4, 1000) != 0 - 11) { return verdict("FUTEX", 1, 0, 0); }
+    if (fwait(&fx, 5, 0) != 0 - 110) { return verdict("FUTEX", 2, 0, 0); }
+    var t0 = us();
+    var r = fwait(&fx, 5, 100);
+    var d = us() - t0;
+    if (r != 0 - 110) { return verdict("FUTEX", 3, r, d); }
+    if (d < 100000 || d > 400000) { return verdict("FUTEX", 4, r, d); }
+    if (fwake(&fx, 1) != 0) { return verdict("FUTEX", 5, 0, 0); }
+    # the wake count: 6 sleepers, wake 2, then the rest
+    store64(&fx, 0); store64(&fx + 8, 0);
+    var i = 0;
+    while (i < 6) { if (spawn_at(i, &w_park, 0, 0) < 1) { return verdict("FUTEX", 6, i, 0); } i = i + 1; }
+    sleep(300);
+    var w = fwake(&fx, 2);                                       # they re-check, read 0 and sleep again
+    if (w != 2) { return verdict("FUTEX", 7, w, 0); }
+    sleep(100);
+    atomic_store(&fx, 1);
+    w = fwake(&fx, 1000);
+    if (w != 6) { return verdict("FUTEX", 8, w, 0); }
+    i = 0;
+    while (i < 6) { if (join(i) != 0) { return verdict("FUTEX", 9, i, 0); } i = i + 1; }
+    if (load64(&fx + 8) != 6) { return verdict("FUTEX", 10, load64(&fx + 8), 0); }
+    return verdict("FUTEX", 0, d, w);
+}
+fn ph_pp() {
+    var n = 5000;
+    pp_turn = 0;
+    if (spawn_at(0, &w_pp, n, 0) < 1) { return verdict("PINGPONG", 1, 0, 0); }
+    var t0 = us();
+    var i = 0;
+    while (i < n) {
+        atomic_store(&pp_turn, 1);
+        fwake(&pp_turn, 1);
+        while (atomic_load(&pp_turn) != 0) {
+            fwait(&pp_turn, 1, 2000);
+            if (us() - t0 > 60000000) { return verdict("PINGPONG", 2, i, 0); }
+        }
+        i = i + 1;
+    }
+    var d = us() - t0;
+    if (join(0) != 0) { return verdict("PINGPONG", 3, 0, 0); }
+    if (d > 10000000) { return verdict("PINGPONG", 4, d, 0); }   # one missed wake costs a 2 s timeout
+    return verdict("PINGPONG", 0, d / n, n);
+}
+
+# ── MUTEX: 4 threads, 20,000 plain increments each under a futex mutex ──
+var mx = 0;
+var mx_n = 0;
+fn w_mutex(n) {
+    var i = 0;
+    while (i < n) { lock(&mx); mx_n = mx_n + 1; unlock(&mx); i = i + 1; }
+    texit();
+    return 0;
+}
+fn ph_mutex() {
+    var i = 0;
+    var t0 = us();
+    while (i < 4) { if (spawn_at(i, &w_mutex, 20000, 0) < 1) { return verdict("MUTEX", 1, i, 0); } i = i + 1; }
+    i = 0;
+    while (i < 4) { if (join(i) != 0) { return verdict("MUTEX", 2, i, mx_n); } i = i + 1; }
+    if (mx_n != 80000) { return verdict("MUTEX", 3, mx_n, 0); }
+    return verdict("MUTEX", 0, mx_n, us() - t0);
+}
+
+# ── TLS: each thread's FS base is its own, across preemption and migration ──
+# REGISTER CONTRACT: no inputs; out — rax, stored to the one local at [rbp-8] (a function with asm is not regalloc'd).
+fn fs0() {
+    var v = 0;
+    asm {
+        0x64; 0x48; 0x8B; 0x04; 0x25; 0x00; 0x00; 0x00; 0x00;   # mov rax, fs:[0]
+        0x48; 0x89; 0x45; 0xF8;                                 # mov [rbp-8], rax
+    }
+    return v;
+}
+var tls_blk[64];
+var tls_bad = 0;
+fn w_tls(k) {
+    var i = 0;
+    while (i < 300000) {
+        if (fs0() != 0x5000 + k) { atomic_fetch_add(&tls_bad, 1); }
+        if ((i & 0x3FFF) == 0) { syscall(44, 0, 0, 0, 0); }
+        i = i + 1;
+    }
+    if (syscall(120, 2, 0, 0, 0) != &tls_blk + k * 64) { atomic_fetch_add(&tls_bad, 1000); }
+    texit();
+    return 0;
+}
+fn ph_tls() {
+    var i = 0;
+    while (i < 6) { store64(&tls_blk + i * 64, 0x5000 + i); i = i + 1; }
+    if (syscall(120, 1, &tls_blk + 5 * 64, 0, 0) != 0) { return verdict("TLS", 1, 0, 0); }
+    if (fs0() != 0x5005) { return verdict("TLS", 2, fs0(), 0); }
+    i = 0;
+    while (i < 5) { if (spawn_at(i, &w_tls, i, &tls_blk + i * 64) < 1) { return verdict("TLS", 3, i, 0); } i = i + 1; }
+    var j = 0;
+    while (j < 300000) { if (fs0() != 0x5005) { atomic_fetch_add(&tls_bad, 1); } j = j + 1; }
+    i = 0;
+    while (i < 5) { if (join(i) != 0) { return verdict("TLS", 4, i, 0); } i = i + 1; }
+    syscall(120, 1, 0, 0, 0);
+    if (tls_bad != 0) { return verdict("TLS", 5, tls_bad, 0); }
+    return verdict("TLS", 0, 0, 0);
+}
+
+# ── FDS: one descriptor table; a thread asleep in a read does not hold up the others; a close ends its read ──
+var pfd[2];
+var rd_buf[8];
+var rd_r = 0;
+fn w_read(fd) { rd_r = 0 - 99; var r = syscall(5, fd, &rd_buf, 8, 0); atomic_store(&rd_r, r); texit(); return 0; }
+fn ph_fds() {
+    if (syscall(25, &pfd, 0, 0, 0) != 0) { return verdict("FDS", 1, 0, 0); }
+    var rfd = load64(&pfd);
+    var wfd = load64(&pfd + 8);
+    var i = 0;
+    var t0 = us();
+    while (i < 200) { syscall(33, "/bin", 4, &si, 0); i = i + 1; }
+    var d0 = us() - t0;                                              # 200 stats with nobody asleep
+    if (spawn_at(0, &w_read, rfd, 0) < 1) { return verdict("FDS", 2, 0, 0); }
+    sleep(200);
+    i = 0;
+    t0 = us();
+    while (i < 200) { syscall(33, "/bin", 4, &si, 0); i = i + 1; }
+    var d = us() - t0;
+    if (d > d0 * 3 + 20000) { return verdict("FDS", 3, d, d0); }     # the sleeping read holds no lock
+    if (atomic_load(&rd_r) != 0 - 99) { return verdict("FDS", 4, rd_r, 0); }
+    syscall(1, wfd, "abcdefgh", 8, 0);
+    if (join(0) != 0) { return verdict("FDS", 5, 0, 0); }
+    if (rd_r != 8 || load8(&rd_buf + 7) != 104) { return verdict("FDS", 6, rd_r, 0); }
+    if (spawn_at(0, &w_read, rfd, 0) < 1) { return verdict("FDS", 7, 0, 0); }
+    sleep(100);
+    syscall(6, rfd, 0, 0, 0);                                        # closed under a sleeping reader: its read answers -1
+    if (join(0) != 0) { return verdict("FDS", 8, 0, 0); }
+    if (rd_r != 0 - 1) { return verdict("FDS", 9, rd_r, 0); }
+    # ... and so does a close whose slot is another pipe, with bytes in it, before the sleeper looks again
+    syscall(6, wfd, 0, 0, 0);
+    if (syscall(25, &pfd, 0, 0, 0) != 0) { return verdict("FDS", 10, 0, 0); }
+    rfd = load64(&pfd);
+    wfd = load64(&pfd + 8);
+    if (spawn_at(0, &w_read, rfd, 0) < 1) { return verdict("FDS", 11, 0, 0); }
+    sleep(20);
+    syscall(6, rfd, 0, 0, 0);
+    var p2[16];
+    syscall(25, &p2, 0, 0, 0);
+    syscall(1, load64(&p2 + 8), "stranger", 8, 0);
+    if (join(0) != 0) { return verdict("FDS", 12, 0, 0); }
+    if (load64(&p2) != rfd) { return verdict("FDS", 13, load64(&p2), rfd); }      # the number must be reused or this proves nothing
+    if (rd_r != 0 - 1) { return verdict("FDS", 14, rd_r, 0); }
+    syscall(6, load64(&p2), 0, 0, 0); syscall(6, load64(&p2 + 8), 0, 0, 0);
+    syscall(6, wfd, 0, 0, 0);
+    return verdict("FDS", 0, d, d0);
+}
+
+# ── MUNMAP: a range a sibling's sleeping syscall uses is refused; the same range goes once the syscall ends ──
+fn w_rdmap(p) { var r = syscall(5, load64(&pfd), p, 8, 0); atomic_store(&rd_r, r); texit(); return 0; }
+fn ph_munmap() {
+    if (syscall(25, &pfd, 0, 0, 0) != 0) { return verdict("MUNMAP", 1, 0, 0); }
+    var m = mmap(0x400000);
+    if (m == 0) { return verdict("MUNMAP", 2, 0, 0); }
+    if (spawn_at(0, &w_rdmap, m + 0x200000, 0) < 1) { return verdict("MUNMAP", 3, 0, 0); }
+    sleep(150);
+    if (munmap(m, 0x400000) != 0 - 1) { return verdict("MUNMAP", 4, 0, 0); }
+    if (munmap(m, 0x200000) != 0) { return verdict("MUNMAP", 5, 0, 0); }     # the half nobody uses goes
+    syscall(1, load64(&pfd + 8), "01234567", 8, 0);
+    if (join(0) != 0) { return verdict("MUNMAP", 6, 0, 0); }
+    if (load8(m + 0x200000 + 3) != 51) { return verdict("MUNMAP", 7, 0, 0); }
+    if (munmap(m + 0x200000, 0x200000) != 0) { return verdict("MUNMAP", 8, 0, 0); }
+    if (syscall(5, 0, m, 8, 0) != 0 - 1) { return verdict("MUNMAP", 9, 0, 0); }   # a syscall refuses it now
+    syscall(6, load64(&pfd), 0, 0, 0); syscall(6, load64(&pfd + 8), 0, 0, 0);
+    return verdict("MUNMAP", 0, 0, 0);
+}
+
+# ── TLB: a page unmapped here must not stay readable through another CPU's TLB. The VA is reused at once (the last map is
+# rewound), so a sibling holding the old translation would read the OLD frame's value. ──
+var tb_p = 0;
+var tb_v = 0;
+var tb_seq = 0;
+var tb_ack = 0;
+var tb_bad = 0;
+fn w_tlb(n) {
+    var i = 0;
+    while (i < n) {
+        while (atomic_load(&tb_seq) != i + 1) { }
+        if (load64(tb_p + 64) != tb_v) { atomic_fetch_add(&tb_bad, 1); }
+        atomic_store(&tb_ack, i + 1);
+        i = i + 1;
+    }
+    texit();
+    return 0;
+}
+# Each round: a = X (frame F1, the lowest free one) and b = X+2M (F2); a goes, so F1 is what the next map gets. The sibling
+# reads b, b goes, and d comes back at b's address on F1. Without the shootdown the sibling still reads F2's old value. The
+# two reads are one unmap and one map apart (~3 ms): a longer gap lets a stale entry age out by itself.
+fn ph_tlb() {
+    var n = 60;
+    var same = 0;
+    if (spawn_at(0, &w_tlb, n * 2, 0) < 1) { return verdict("TLB", 1, 0, 0); }
+    var i = 0;
+    while (i < n) {
+        var a = mmap(0x200000);
+        var b = mmap(0x200000);
+        if (munmap(a, 0x200000) != 0) { return verdict("TLB", 2, i, 0); }
+        tb_p = b;
+        tb_v = 0x7000 + i;
+        store64(b + 64, tb_v);
+        atomic_store(&tb_seq, i * 2 + 1);
+        while (atomic_load(&tb_ack) != i * 2 + 1) { }
+        if (munmap(b, 0x200000) != 0) { return verdict("TLB", 3, i, 0); }
+        var d = mmap(0x200000);
+        if (d == b) { same = same + 1; }
+        tb_p = d;
+        tb_v = 0x9000 + i;
+        store64(d + 64, tb_v);
+        atomic_store(&tb_seq, i * 2 + 2);
+        while (atomic_load(&tb_ack) != i * 2 + 2) { }
+        if (munmap(d, 0x200000) != 0) { return verdict("TLB", 4, i, 0); }
+        i = i + 1;
+    }
+    if (join(0) != 0) { return verdict("TLB", 5, 0, 0); }
+    if (tb_bad != 0) { return verdict("TLB", 6, tb_bad, same); }
+    if (same < n / 2) { return verdict("TLB", 7, tb_bad, same); }     # the address must really be reused or this proves nothing
+    return verdict("TLB", 0, n, same);
+}
+
+# ── HANDOFF: exactly two threads in system calls all the time. A lost wake of the process lock leaves one asleep for good. ──
+var ho_n = 0;
+var ch_stop = 0;
+fn w_call(n) {
+    var b[256];
+    var i = 0;
+    while (i < n) { if (syscall(113, &b, 256, 0, 0) < 1) { atomic_fetch_add(&ho_n, 1000000); } i = i + 1; }
+    atomic_fetch_add(&ho_n, n);
+    texit();
+    return 0;
+}
+fn w_storm(a) { var b[256]; while (atomic_load(&ch_stop) == 0) { syscall(113, &b, 256, 0, 0); } texit(); return 0; }
+fn ph_handoff() {
+    var t0 = us();
+    var r = 0;
+    while (r < 3) {
+        ho_n = 0;
+        if (spawn_at(0, &w_call, 15000, 0) < 1) { return verdict("HANDOFF", 1, r, 0); }
+        if (spawn_at(1, &w_call, 15000, 0) < 1) { return verdict("HANDOFF", 2, r, 0); }
+        if (join(0) != 0) { return verdict("HANDOFF", 3, r, ho_n); }
+        if (join(1) != 0) { return verdict("HANDOFF", 4, r, ho_n); }
+        if (ho_n != 30000) { return verdict("HANDOFF", 5, r, ho_n); }
+        r = r + 1;
+    }
+    # FAIRNESS: a sibling that does nothing but system calls may not shut this thread out. 200 calls against its storm.
+    atomic_store(&ch_stop, 0);
+    if (spawn_at(0, &w_storm, 0, 0) < 1) { return verdict("HANDOFF", 6, 0, 0); }
+    sleep(50);
+    var b[256];
+    var worst = 0;
+    r = 0;
+    while (r < 200) {
+        var c0 = us();
+        syscall(113, &b, 256, 0, 0);
+        c0 = us() - c0;
+        if (c0 > worst) { worst = c0; }
+        r = r + 1;
+    }
+    atomic_store(&ch_stop, 1);
+    if (join(0) != 0) { return verdict("HANDOFF", 7, 0, 0); }
+    atomic_store(&ch_stop, 0);
+    if (worst > 200000) { return verdict("HANDOFF", 8, worst, 0); }
+    return verdict("HANDOFF", 0, us() - t0, worst);
+}
+
+# ── MANY: fill the table, be refused with -11, and get every slot back; then 300 create / join rounds leak nothing ──
+var mh = 0;
+fn w_hold(a) { while (atomic_load(&mh) == 0) { fwait(&mh, 0, 5000); } texit(); return 0; }
+fn w_nop(a) { texit(); return 0; }
+fn ph_many() {
+    var n = 0;
+    var r = 0;
+    while (n < 47) { r = spawn_at(n, &w_hold, 0, 0); if (r < 1) { break; } n = n + 1; }
+    atomic_store(&mh, 1);
+    fwake(&mh, 1000);
+    var i = 0;
+    while (i < n) { if (join(i) != 0) { return verdict("MANY", 1, i, n); } i = i + 1; }
+    if (r != 0 - 11) { return verdict("MANY", 2, r, n); }
+    if (n < 30) { return verdict("MANY", 3, r, n); }
+    var f0 = free_ram();
+    i = 0;
+    while (i < 300) {
+        r = spawn_at(0, &w_nop, 0, 0);
+        if (r < 1) { return verdict("MANY", 4, r, i); }
+        if (join(0) != 0) { return verdict("MANY", 5, i, 0); }
+        i = i + 1;
+    }
+    if (free_ram() != f0) { return verdict("MANY", 6, f0 - free_ram(), 0); }
+    return verdict("MANY", 0, n, 300);
+}
+
+# ── CHURN: 6 threads for 3 s — mmap / munmap, open / read / close, pipes, futex wakes, yields, all in one process ──
+var ch_bad = 0;
+var ch_ops = 0;
+fn w_churn(k) {
+    var i = 0;
+    var p[16];
+    var b[64];
+    while (atomic_load(&ch_stop) == 0) {
+        var m = mmap(0x200000);
+        if (m != 0) {
+            if (load64(m + 4096) != 0) { atomic_fetch_add(&ch_bad, 1); }
+            store64(m + 4096, k + 1); store64(m + 0x1FFFF8, i);
+            if (load64(m + 4096) != k + 1) { atomic_fetch_add(&ch_bad, 1); }
+        }
+        var fd = syscall(7, "/bin/thrx", 9, 0, 0);
+        if (fd >= 0) {
+            if (syscall(5, fd, &b, 4, 0) != 4) { atomic_fetch_add(&ch_bad, 100); }
+            if (load32(&b) != 0x464C457F) { atomic_fetch_add(&ch_bad, 100); }
+            syscall(6, fd, 0, 0, 0);
+        }
+        if (syscall(25, &p, 0, 0, 0) == 0) {
+            store64(&b, k * 1000 + i);
+            syscall(1, load64(&p + 8), &b, 8, 0);
+            store64(&b, 0);
+            if (syscall(5, load64(&p), &b, 8, 0) != 8) { atomic_fetch_add(&ch_bad, 10000); }
+            if (load64(&b) != k * 1000 + i) { atomic_fetch_add(&ch_bad, 10000); }
+            syscall(6, load64(&p), 0, 0, 0); syscall(6, load64(&p + 8), 0, 0, 0);
+        }
+        if (m != 0) { if (munmap(m, 0x200000) != 0) { atomic_fetch_add(&ch_bad, 1000000); } }
+        lock(&mx); mx_n = mx_n + 1; unlock(&mx);
+        i = i + 1;
+    }
+    atomic_fetch_add(&ch_ops, i);
+    texit();
+    return 0;
+}
+fn ph_churn(ms) {
+    var f0 = free_ram();
+    var i = 0;
+    while (i < 6) { if (spawn_at(i, &w_churn, i, 0) < 1) { return verdict("CHURN", 1, i, 0); } i = i + 1; }
+    sleep(ms);
+    atomic_store(&ch_stop, 1);
+    i = 0;
+    while (i < 6) { if (join(i) != 0) { return verdict("CHURN", 2, i, 0); } i = i + 1; }
+    if (ch_bad != 0) { return verdict("CHURN", 3, ch_bad, ch_ops); }
+    if (ch_ops < 6) { return verdict("CHURN", 4, 0, ch_ops); }
+    if (f0 - free_ram() > 65536) { return verdict("CHURN", 5, f0 - free_ram(), ch_ops); }
+    return verdict("CHURN", 0, f0 - free_ram(), ch_ops);
+}
+
+# ── EPOLL: a sibling adds a ready watch to an instance another thread is asleep in; a sibling closes the instance ──
+var ev[16];
+var ep_r = 0;
+fn w_epw(ep) { ep_r = 0 - 99; var r = syscall(21, ep, &ev, 4 | 0x100000000, 3000); atomic_store(&ep_r, r); texit(); return 0; }
+var tspec[4];
+fn ph_epoll() {
+    var ep = syscall(19, 0, 0, 0, 0);
+    if (spawn_at(0, &w_epw, ep, 0) < 1) { return verdict("EPOLL", 1, 0, 0); }
+    sleep(150);
+    var s = syscall(22, 0, 0, 0, 0);                              # a timerfd that is already due
+    var t0 = us();
+    if (syscall(20, ep, 3, s, 1) != 0) { return verdict("EPOLL", 2, 0, 0); }
+    if (join(0) != 0) { return verdict("EPOLL", 3, ep_r, 0); }
+    var d = us() - t0;
+    if (ep_r != 1) { return verdict("EPOLL", 4, ep_r, d); }
+    if (d > 500000) { return verdict("EPOLL", 5, ep_r, d); }
+    syscall(20, ep, 3, s, 0);
+    if (spawn_at(0, &w_epw, ep, 0) < 1) { return verdict("EPOLL", 6, 0, 0); }
+    sleep(100);
+    syscall(6, ep, 0, 0, 0);
+    var fd = syscall(7, "/bin/thrx", 9, 0, 0);                     # very likely the same slot, another type
+    if (join(0) != 0) { return verdict("EPOLL", 7, ep_r, fd); }
+    if (ep_r != 0 - 1) { return verdict("EPOLL", 8, ep_r, fd); }
+    syscall(6, fd, 0, 0, 0); syscall(6, s, 0, 0, 0);
+    # a sibling re-arms the timer the sleeper took its deadline from (10 s -> 1 s), and adds a legacy (op 1) watch
+    ep = syscall(19, 0, 0, 0, 0);
+    s = syscall(22, 0, 0, 0, 0);
+    store64(&tspec, 0); store64(&tspec + 8, 0); store64(&tspec + 16, 10); store64(&tspec + 24, 0);
+    syscall(23, s, 0, &tspec, 0);
+    syscall(20, ep, 3, s, 1);
+    if (spawn_at(0, &w_epw, ep, 0) < 1) { return verdict("EPOLL", 9, 0, 0); }
+    sleep(100);
+    t0 = us();
+    store64(&tspec + 16, 1);
+    syscall(23, s, 0, &tspec, 0);
+    if (join(0) != 0) { return verdict("EPOLL", 10, ep_r, 0); }
+    if (ep_r != 1) { return verdict("EPOLL", 11, ep_r, us() - t0); }
+    syscall(6, ep, 0, 0, 0);
+    ep = syscall(19, 0, 0, 0, 0);
+    if (spawn_at(0, &w_epw, ep, 0) < 1) { return verdict("EPOLL", 12, 0, 0); }
+    sleep(100);
+    t0 = us();
+    syscall(20, ep, 1, s, 0);
+    if (join(0) != 0) { return verdict("EPOLL", 13, ep_r, 0); }
+    if (ep_r != 1 || us() - t0 > 1000000) { return verdict("EPOLL", 14, ep_r, us() - t0); }
+    syscall(6, ep, 0, 0, 0); syscall(6, s, 0, 0, 0);
+    return verdict("EPOLL", 0, d, fd);
+}
+
+# ── JOINFREE: the tid word reads 0 -> the joiner frees the mapping that holds the stack AND the word, at once, on another CPU ──
+fn ph_joinfree() {
+    var i = 0;
+    var d[40];
+    while (i < 60) {
+        var m = mmap(0x200000);
+        if (m == 0) { return verdict("JOINFREE", 1, i, 0); }
+        store64(&d, &w_nop);
+        store64(&d + 8, m + 0x8000 - 8);
+        store64(&d + 16, 0); store64(&d + 24, 0);
+        store64(&d + 32, m + 0x8000);                                # the word sits right above the stack (a TCB)
+        if (syscall(117, &d, 40, 0, 0) < 1) { return verdict("JOINFREE", 2, i, 0); }
+        var t = us();
+        while (atomic_load(m + 0x8000) != 0) { if (us() - t > 3000000) { return verdict("JOINFREE", 3, i, 0); } }
+        if (munmap(m, 0x200000) != 0) { return verdict("JOINFREE", 4, i, 0); }
+        i = i + 1;
+    }
+    return verdict("JOINFREE", 0, i, 0);
+}
+
+# ── PING: an ICMP reply finds a pinger in a slot past 15. The target is this machine (10.0.2.15; an echo to 127.x is refused) ──
+var pg_r = 0;
+var pg_t = 0;
+fn w_ping(a) { pg_t = gettid(); pg_r = syscall(55, 0x0A00020F, 0, 0, 0); texit(); return 0; }
+fn ph_ping() {
+    var n = 0;
+    if (syscall(55, 0x0A00020F, 0, 0, 0) < 0) { return verdict("PING", 9, 0, 0); }   # the control: this low slot's ping works
+    atomic_store(&mh, 0);
+    while (n < 16) { if (spawn_at(n, &w_hold, 0, 0) < 1) { return verdict("PING", 1, n, 0); } n = n + 1; }
+    pg_r = 0 - 99;
+    if (spawn_at(16, &w_ping, 0, 0) < 1) { return verdict("PING", 2, 0, 0); }
+    var j = join(16);
+    atomic_store(&mh, 1);
+    fwake(&mh, 1000);
+    n = 0;
+    while (n < 16) { join(n); n = n + 1; }
+    if (j != 0) { return verdict("PING", 3, pg_r, pg_t); }
+    if (pg_t < 16) { return verdict("PING", 4, pg_r, pg_t); }          # it must be such a slot or this proves nothing
+    if (pg_r < 0) { return verdict("PING", 5, pg_r, pg_t); }
+    return verdict("PING", 0, pg_r, pg_t);
+}
+
+# ── EXECWAIT: the child one thread waits for in #37 is not another thread's to reap ──
+var ew_r = 0;
+var ew_w = 0;
+fn w_ew(a) { ew_r = 0 - 99; var r = syscall(37, "/bin/thrx nap", 13, 0, 0); atomic_store(&ew_r, r); texit(); return 0; }
+fn w_any(a) { ew_w = 0 - 99; var r = syscall(4, 0x1FF, 0, 0, 0); atomic_store(&ew_w, r); texit(); return 0; }
+fn ph_execwait() {
+    if (spawn_at(0, &w_ew, 0, 0) < 1) { return verdict("EXECWAIT", 1, 0, 0); }
+    sleep(100);
+    if (spawn_at(1, &w_any, 0, 0) < 1) { return verdict("EXECWAIT", 2, 0, 0); }
+    var t = us();
+    var seen = 0;
+    while (atomic_load(&ew_r) == 0 - 99) {
+        var r = syscall(4, 0 - 1, 0, 0, 0);
+        if (r >= 0) { return verdict("EXECWAIT", 3, r, 0); }           # stolen
+        if (r == 0 - 2) { seen = seen + 1; }
+        if (syscall(37, "/bin/thrx nap", 13, 0, 0) != 0 - 1) { if (ew_r == 0 - 99) { return verdict("EXECWAIT", 4, 0, 0); } }   # one foreground child per process
+        if (us() - t > 5000000) { return verdict("EXECWAIT", 5, 0, 0); }
+    }
+    if (join(0) != 0) { return verdict("EXECWAIT", 6, 0, 0); }
+    if (ew_r != 5) { return verdict("EXECWAIT", 7, ew_r, seen); }
+    if (join(1) != 0) { return verdict("EXECWAIT", 8, ew_w, seen); }
+    if (ew_w != 0 - 1) { return verdict("EXECWAIT", 9, ew_w, seen); }  # it slept through, and learned there is no child left
+    if (seen == 0) { return verdict("EXECWAIT", 10, 0, 0); }
+    return verdict("EXECWAIT", 0, ew_r, seen);
+}
+
+# ── The children: every way a multi-threaded process ends. /bin/thrx <mode> ──
+var never = 0;
+var spin_n = 0;
+fn w_never(a) { while (1) { fwait(&never, 0, 0 - 1); } return 0; }
+fn w_spin(a) { while (1) { spin_n = spin_n + 1; } return 0; }
+fn w_exit(c) { sleep(100); die(c); return 0; }
+fn w_late(c) { sleep(200); die(c); return 0; }
+fn w_lateret(c) { sleep(200); texit(); return 0; }
+fn w_fault(a) { sleep(100); store64(0x3F000000, 1); return 0; }
+fn w_fork(a) {
+    var p = syscall(96, 0, 0, 0, 0);
+    if (p == 0) { if (getpid() != gettid()) { die(90); } die(33); }
+    var st = syscall(4, 0x100 | p, 0, 0, 0);                       # a WORKER waits for the process's child
+    die(st);
+    return 0;
+}
+# The first thread ends while the process has the console's echo off: the mode is the process's, so a worker still reads it.
+fn w_echo(a) { sleep(200); die(syscall(110, 0, 0, 0, 0) & 1); return 0; }
+fn child(m) {
+    if (s_eq(m, "nap") == 1) { sleep(400); die(5); }
+    arena = mmap(0x200000);
+    if (s_eq(m, "exit") == 1) { spawn_at(0, &w_never, 0, 0); spawn_at(1, &w_spin, 0, 0); spawn_at(2, &w_exit, 7, 0); while (1) { fwait(&never, 0, 0 - 1); } }
+    if (s_eq(m, "mainexit") == 1) { spawn_at(0, &w_never, 0, 0); spawn_at(1, &w_spin, 0, 0); sleep(100); die(8); }
+    if (s_eq(m, "echo") == 1) { syscall(110, 1, 0, 0, 0); spawn_at(0, &w_echo, 0, 0); texit(); }
+    if (s_eq(m, "leader") == 1) { spawn_at(0, &w_late, 9, 0); texit(); }
+    if (s_eq(m, "allret") == 1) { spawn_at(0, &w_lateret, 0, 0); spawn_at(1, &w_lateret, 0, 0); texit(); }
+    if (s_eq(m, "fault") == 1) { spawn_at(0, &w_never, 0, 0); spawn_at(1, &w_fault, 0, 0); while (1) { sleep(1000); } }
+    if (s_eq(m, "busy") == 1) { spawn_at(0, &w_never, 0, 0); spawn_at(1, &w_spin, 0, 0); spawn_at(2, &w_spin, 0, 0); spawn_at(3, &w_churn, 0, 0); while (1) { sleep(1000); } }
+    if (s_eq(m, "deadlead") == 1) { spawn_at(0, &w_spin, 0, 0); spawn_at(1, &w_never, 0, 0); texit(); }
+    if (s_eq(m, "fork") == 1) { spawn_at(0, &w_fork, 0, 0); while (1) { fwait(&never, 0, 0 - 1); } }
+    if (s_eq(m, "count") == 1) {
+        # stop / continue: the worker counts; the main thread writes the count to the parent's pipe (fd 4) every 50 ms
+        spawn_at(0, &w_spin, 0, 0);
+        while (1) { sleep(50); syscall(1, 4, &spin_n, 8, 0); }
+    }
+    if (s_eq(m, "cap") == 1) { spawn_at(0, &w_spin, 0, 0); spawn_at(1, &w_spin, 0, 0); while (1) { sleep(1000); } }
+    die(99);
+    return 0;
+}
+var line[16];
+fn spawn(mode) {
+    var s = "/bin/thrx ";
+    var o = 0;
+    while (load8(s + o) != 0) { store8(&line + o, load8(s + o)); o = o + 1; }
+    var i = 0;
+    while (load8(mode + i) != 0) { store8(&line + o, load8(mode + i)); o = o + 1; i = i + 1; }
+    return syscall(43, &line, o, 0, 0);
+}
+fn reap(p) { return syscall(4, 0x100 | p, 0, 0, 0); }
+fn wstat(p, ms_max) {                                             # a bounded wait: a hang is a verdict, not a stuck smoke
+    var t = us();
+    while (us() - t < ms_max * 1000) { var r = syscall(4, p, 0, 0, 0); if (r != 0 - 2) { return r; } sleep(10); }
+    return 0 - 77;
+}
+var plist[384];
+fn listed(p) {
+    var n = syscall(99, &plist, 48, 0, 0);
+    var i = 0;
+    var c = 0;
+    while (i < n) { if (load64(&plist + i * 64) == p) { c = c + 1; } i = i + 1; }
+    return c * 100 + n;
+}
+fn ph_end(name, mode, want, kill_after, sig) {
+    var f0 = free_ram();
+    var p = spawn(mode);
+    if (p < 1) { return verdict(name, 1, p, 0); }
+    if (sig != 0) {
+        sleep(kill_after);
+        var k = syscall(16, p, sig, 0, 0);
+        if (k != 0) { return verdict(name, 2, k, 0); }
+    }
+    var r = wstat(p, 5000);
+    if (r != want) { return verdict(name, 3, r, want); }
+    sleep(50);
+    var f1 = free_ram();
+    if (f0 - f1 > 65536) { return verdict(name, 4, f0 - f1, 0); }
+    return verdict(name, 0, r, f0 - f1);
+}
+fn ph_kills(n) {                                                  # the same kill, landing at 40 different moments
+    var i = 0;
+    var f0 = free_ram();
+    while (i < n) {
+        var p = spawn("busy");
+        if (p < 1) { return verdict("KILLS", 1, p, i); }
+        sleep(5 + (i * 7) % 60);
+        if (syscall(16, p, 9, 0, 0) != 0) { return verdict("KILLS", 2, p, i); }
+        var r = wstat(p, 5000);
+        if (r != 0x109) { return verdict("KILLS", 3, r, i); }
+        i = i + 1;
+    }
+    sleep(50);
+    if (f0 - free_ram() > 65536) { return verdict("KILLS", 4, f0 - free_ram(), i); }
+    return verdict("KILLS", 0, n, f0 - free_ram());
+}
+fn rd_last(fd) {                                                  # drain the pipe, keep the last count
+    var v[8];
+    var l = 0 - 1;
+    while (syscall(5, fd, &v, 8, 1) == 8) { l = load64(&v); }
+    return l;
+}
+fn ph_stop() {
+    if (syscall(25, &pfd, 0, 0, 0) != 0) { return verdict("STOP", 1, 0, 0); }
+    if (load64(&pfd) != 3 || load64(&pfd + 8) != 4) { return verdict("STOP", 2, load64(&pfd), load64(&pfd + 8)); }
+    var p = spawn("count");
+    if (p < 1) { return verdict("STOP", 3, p, 0); }
+    sleep(400);
+    var k = syscall(16, p, 19, 0, 0);
+    if (k != 0) { return verdict("STOP", 4, k, 0); }
+    sleep(200);
+    var a = rd_last(3);
+    if (a <= 0) { return verdict("STOP", 5, a, 0); }
+    sleep(300);
+    if (rd_last(3) != 0 - 1) { return verdict("STOP", 6, 0, 0); }      # nobody of it runs: nothing is written
+    syscall(16, p, 18, 0, 0);
+    sleep(300);
+    var b = rd_last(3);
+    if (b <= a) { return verdict("STOP", 7, a, b); }                   # and the spinner counts again
+    syscall(16, p, 19, 0, 0);
+    sleep(50);
+    syscall(16, p, 9, 0, 0);
+    var r = wstat(p, 5000);
+    if (r != 0x109) { return verdict("STOP", 8, r, 0); }
+    syscall(6, 3, 0, 0, 0); syscall(6, 4, 0, 0, 0);
+    return verdict("STOP", 0, a, b);
+}
+fn ph_cap() {
+    syscall(107, 0, 500, 0, 0);                                    # 500 ms of CPU for the whole process
+    var t0 = us();
+    var p = spawn("cap");
+    var r = wstat(p, 5000);
+    var d = us() - t0;
+    if (r != 0x118) { return verdict("CAP", 1, r, d); }
+    return verdict("CAP", 0, r, d);
+}
+fn ph_list() {
+    var p = spawn("busy");
+    sleep(100);
+    var l = listed(p);
+    var me = spawn_at(0, &w_nop, 0, 0);
+    join(0);
+    syscall(16, p, 9, 0, 0);
+    wstat(p, 5000);
+    if (l / 100 != 1) { return verdict("LIST", 1, l, 0); }          # one record for a five-thread process
+    if (syscall(16, me, 9, 0, 0) != 0 - 1) { return verdict("LIST", 2, 0, 0); }   # a thread id is no pid
+    return verdict("LIST", 0, l, 0);
+}
+
+var argb[32];
+fn main() {
+    var ac = argc();
+    if (ac > 1) { return child(argv(1)); }
+    if (s_eq(argv(0), "/bin/agnsh") == 0) { o_out("THR-NO-ROLE\n"); die(99); }   # only kybernet's launch is the driver
+    o_out("THR-START"); o_kv("pid", getpid()); o_out("\n");
+    arena = mmap(0x200000);
+    ph_id();
+    ph_args();
+    ph_conc();
+    ph_futex();
+    ph_pp();
+    ph_mutex();
+    ph_tls();
+    ph_fds();
+    ph_munmap();
+    ph_tlb();
+    ph_handoff();
+    ph_many();
+    ph_epoll();
+    ph_joinfree();
+    ph_ping();
+    ph_execwait();
+    ph_churn(3000);
+    ph_list();
+    ph_end("EXIT", "exit", 7, 0, 0);
+    ph_end("MAINEXIT", "mainexit", 8, 0, 0);
+    ph_end("LEADER", "leader", 9, 0, 0);
+    ph_end("ALLRET", "allret", 0, 0, 0);
+    ph_end("ECHO", "echo", 1, 0, 0);
+    ph_end("FAULT", "fault", 142, 0, 0);
+    ph_end("KILL", "busy", 0x109, 200, 9);
+    ph_end("DEADLEAD", "deadlead", 0x109, 200, 9);
+    ph_end("FORK", "fork", 33, 0, 0);
+    ph_kills(40);
+    ph_stop();
+    ph_cap();
+    # THE LAST PHASE is the driver's own end: this first thread, pinned to a CPU by the kernel's launch, spins without a
+    # system call while a worker ends the process. The smoke wants kybernet to see the shell exit.
+    o_out("THR-DONE\n");
+    spawn_at(0, &w_exit, 0, 0);
+    while (1) { spin_n = spin_n + 1; }
+    return 0;
+}
+fn _entry() { args_init(); main(); die(0); return 0; }
+_entry();

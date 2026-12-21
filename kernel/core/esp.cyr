@@ -626,7 +626,12 @@ enum BootKernelErr {
 # The size of the file behind fd slot `base`, or -1 when it is not a regular file this can stream.
 fn esp_src_size(base) {
     var t = ktag(base);
-    if (t == VFS_EXT2_FILE) { return kpayload(base, 1); }
+    if (t == VFS_EXT2_FILE) {
+        fs_spin_lock();
+        var xz = ext2_fd_size(base);
+        fs_spin_unlock();
+        return xz;
+    }
     if (t == VFS_ZFS_FILE) {
         fs_spin_lock();
         var z = 0 - 1;

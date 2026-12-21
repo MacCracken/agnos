@@ -329,13 +329,13 @@ fn sp_child(mode) {
     if (l_eq(mode, "flockhold") == 1) { if (m_flock_ex("/lf") < 0) { return 1; } return m_spin(); }
     if (l_eq(mode, "flockab") == 1) {
         if (m_flock_ex("/lf") < 0) { return 1; }
-        l_sleep(100);
+        l_sleep(1000);                                     # flockba must be running by then: 100 ms was too short on a busy host
         if (m_flock_ex("/lf2") < 0) { return 2; }
         return 0;
     }
     if (l_eq(mode, "flockba") == 1) {
         if (m_flock_ex("/lf2") < 0) { return 1; }
-        l_sleep(100);
+        l_sleep(1000);
         if (m_flock_ex("/lf") < 0) { return 2; }
         return 0;
     }

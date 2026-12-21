@@ -26,7 +26,7 @@ Since S3b the child is an **ordinary scheduled IF=1 process** and the waiter **b
 - **#37** (`sys_execwait`): load the child with #43's load half (`spawn_load_child(…, strict = 1)`), record it in the
   caller's `proc_fgwait` cell, publish it READY (unpinned, any CPU), then `proc_wait_child_exit` (WK_CHILD | me, no
   deadline). On wake: the RSP0 witness, the ONE status read, `proc_reap_child` under the caller's CR3, clear the cell,
-  return the code. The caller shows #99 state 6 while it waits. Nesting is bounded only by the 16-slot table.
+  return the code. The caller shows #99 state 6 while it waits. Nesting is bounded only by the process table (48 slots since 1.58.0).
 - **kmain** (`kernel_run_child(pid, pin)`, reached through `kernel_exec_foreground` from the shared `sh_cmd_run` and
   `kybernet_exec_agnsh`): the same wait, the child BSP-pinned (D22). kmain may block: it is a real process (state 2,
   `on_cpu` = BSP) on its own boot stack (`bsp_boot_stack`, image `.bss` since 1.57.12; region 1 before) and the boot

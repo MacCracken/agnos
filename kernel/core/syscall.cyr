@@ -76,7 +76,7 @@ var sys_exit_code = 0;
 # CR3, child pid, code), with a per-CPU re-entrancy guard (ew37_busy) and per-CPU path/env staging. #37 is now a
 # BLOCKING WAIT (sys_execwait below): the child is an ordinary scheduled process, the caller sleeps in the kernel on
 # its own stack (INV-FG-4: nothing per-CPU is read after the wait), so there is nothing to save, nothing to restore
-# and no nest limit (the 16-slot table is the only bound). docs/architecture/foreground-exec.md.
+# and no nest limit (the process table is the only bound). docs/architecture/foreground-exec.md.
 # EXEC_SELFTEST witness (was ew37_rsp0_check, #37's old step (h)): after the wait TSS.RSP0 AND this CPU's syscall
 # top must be the CALLER's kernel-stack top — the resched switch tail's kstack_install is what put them back.
 # exec-smoke gates `exec: rsp0 restored` (count >= 2: exwv + envprop, post-scheduler, never at pid 0).
@@ -149,7 +149,7 @@ var REDIR_OP_CLEAR = 2;             # 0x200: empty the caller's set
 # ⚠ execwait#37 FOLDS every one of these to -1 — its success value is the child's exit code, and a
 # child may exit(-2). spawn#3 is unchanged (-1).
 var SPAWN_E_OTHER  = 1;             # reserved: -1 still means "anything else"; no 1.57.6 path produces it
-var SPAWN_E_NOPROC = 2;             # the 16-slot process table is full (retry once a slot is reaped)
+var SPAWN_E_NOPROC = 2;             # the process table is full (retry once a slot is reaped)
 var SPAWN_E_NOMEM  = 3;             # out of page-table / 2 MB pages, or a CLEANFD child got no private table
 var SPAWN_E_NOENT  = 4;             # executable missing, not a regular file, unreadable, or no ext2 root
 var SPAWN_E_NOEXEC = 5;             # not an ELF64 this kernel will load (magic/class/entry/phdr/segment, W^X, size)
@@ -365,7 +365,12 @@ fn fb_scale_rowbuf_base() {
 # pmm_setup_directmap really installed (`himmap_floor`), and the walk refuses any page whose U/S bit
 # is clear — which the direct map's entries are. Belt and braces, because the floor is a computation
 # and the U/S bit is hardware truth.
-fn user_range_mapped(cr3, ptr, len) {
+# ⛔ 1.58.0 — `wr` = 1: the kernel is about to WRITE the range, so every level must also carry the R/W bit. The walk did not
+# ask until this cut, and CR0.WP is on (UEFI leaves it set): `read(fd, &my_own_function, n)` — a buffer in the program's
+# read-only text page — passed, and the kernel's first store took a CPL0 #PF and HALTED THE MACHINE. Any program, two
+# integers. proc_copy_to_user has always asked; every arm that stores through the user VA asks with is_user_wr_range now.
+fn user_range_mapped(cr3, ptr, len) { return user_range_walk(cr3, ptr, len, 0); }
+fn user_range_walk(cr3, ptr, len, wr) {
     if (cr3 == 0) { return 0; }
     var off = 0;
     while (off < len) {
@@ -378,12 +383,14 @@ fn user_range_mapped(cr3, ptr, len) {
         if ((pml4e & 4) == 0) { return 0; }
         var pdpte = load64(pmm_kva_for_access(pml4e & 0xFFFFFFFFF000) + ((va >> 30) & 0x1FF) * 8);
         if ((pdpte & 1) == 0) { return 0; }
+        if (wr == 1) { if ((pml4e & pdpte & 2) == 0) { return 0; } }
         if ((pdpte & 4) == 0) { return 0; }      # ⭐ the direct map's PDPT entries die here
         if ((pdpte & 0x80) != 0) { return 0; }   # a 1 GB page: the kernel maps none as user — refuse
         var pde = load64(pmm_kva_for_access(pdpte & 0xFFFFFFFFF000) + ((va >> 21) & 0x1FF) * 8);
         if ((pde & 1) == 0) { return 0; }        # not present
         if ((pde & 4) == 0) { return 0; }        # ⭐ THE CHECK — supervisor identity pages die here
         if ((pde & 0x80) == 0) { return 0; }     # not a 2 MB huge page: not a shape the VMM produces
+        if (wr == 1) { if ((pde & 2) == 0) { return 0; } }   # read-only (the program's text): the kernel's store would fault
         # Advance to the next 2 MB boundary on the first step, then a full page each time. `va` is
         # re-derived from `ptr + off` every iteration, so this cannot drift.
         off = off + (0x200000 - (va & 0x1FFFFF));
@@ -524,7 +531,10 @@ fn is_user_ptr(ptr) {
     return is_user_range(ptr, 1);
 }
 
-fn is_user_range(ptr, len) {
+# The kernel will READ the range (is_user_range) or WRITE it (is_user_wr_range: an output buffer).
+fn is_user_range(ptr, len) { return user_range_ok(ptr, len, 0); }
+fn is_user_wr_range(ptr, len) { return user_range_ok(ptr, len, 1); }
+fn user_range_ok(ptr, len, wr) {
     # ⚠ WRAP FIRST, before any window comparison. A negative or wrapping len makes every subsequent
     # `ptr + len` comparison meaningless, and Cyrius comparisons are signed — so a length of -1 would
     # satisfy `ptr + len <= ceiling` while naming the whole address space.
@@ -543,7 +553,8 @@ fn is_user_range(ptr, len) {
     # does so strictly AFTER its is_user_range call.
     var cr3 = user_access_cr3();
     if (cr3 == 0x1000) { return 1; }
-    return user_range_mapped(cr3, ptr, len);
+    if (thr_groups != 0) { return uref_check(cr3, ptr, len, wr); }   # 1.58.0: a sibling may munmap it under us (core/thread.cyr)
+    return user_range_walk(cr3, ptr, len, wr);
 }
 
 # is_user_array(ptr, count, stride) — is_user_range for a COUNT of fixed-size records (1.56.51).
@@ -571,11 +582,13 @@ fn is_user_range(ptr, len) {
 # (epoll_wait#21 caps at EP_WATCH_MAX = 128 since 1.57.17 (16 before), blit#39 at 8192x8192, snd_write#66 at 1048576) — and each of those
 # carries a comment saying so. The three that were exploitable carried no such comment. A helper is
 # what makes the property structural instead of a thing each new arm has to remember.
-fn is_user_array(ptr, count, stride) {
+fn is_user_array(ptr, count, stride) { return user_array_ok(ptr, count, stride, 0); }
+fn is_user_wr_array(ptr, count, stride) { return user_array_ok(ptr, count, stride, 1); }
+fn user_array_ok(ptr, count, stride, wr) {
     if (count < 0) { return 0; }
     if (stride <= 0) { return 0; }
     if (count > 0x40000000 / stride) { return 0; }   # product cannot fit the user window — reject before multiplying
-    return is_user_range(ptr, count * stride);
+    return user_range_ok(ptr, count * stride, wr);
 }
 
 # ═══════════════ 1.57.18 — THE PATH INGRESS: one place every path a syscall takes comes through ═══════════════
@@ -658,7 +671,7 @@ fn sc_path_take(uptr, ulen, slot) {
         store8(pt_d + ulen, 0);
         return ulen;
     }
-    var pt_me = proc_current_get();
+    var pt_me = proc_self();
     return path_clean_join(proc_cwd_ptr(pt_me), proc_cwd_len_get(pt_me), uptr, ulen, pt_d);
 }
 # readdir#81 / readdir_at#101 pass a NUL-terminated path in a 256-byte window (their preamble since 1.41.x, unchanged):
@@ -720,15 +733,19 @@ fn sc_path_is_dir(p, n) {
 fn sys_chdir(uptr, ulen) {
     if (sc_path_ok(uptr, ulen) == 0) { return 0 - 1; }
     if (ulen > CWD_MAX) { return 0 - 1; }
+    # 1.58.0: copied in ONCE (slot 1: chdir holds one path), and every test below reads the copy — the bytes were tested in
+    # the caller's memory and read again by the join, so a second thread could put a NUL in the stored cwd between the two.
+    var cd_u = sc_path_buf(1);
+    memcpy(cd_u, uptr, ulen);
     var cd_i = 0;
-    while (cd_i < ulen) { if (load8(uptr + cd_i) == 0) { return 0 - 1; } cd_i = cd_i + 1; }   # a C-string consumer of getcwd
-    var cd_me = proc_current_get();
+    while (cd_i < ulen) { if (load8(cd_u + cd_i) == 0) { return 0 - 1; } cd_i = cd_i + 1; }   # a C-string consumer of getcwd
+    var cd_me = proc_self();
     if (cd_me < 0) { return 0 - 1; }
-    if (cd_me >= 16) { return 0 - 1; }
+    if (cd_me >= PROC_MAX) { return 0 - 1; }
     var cd_d = sc_path_buf(0);
     var cd_n = 0;
-    if (load8(uptr) == 47) { cd_n = path_clean_join(0, 0, uptr, ulen, cd_d); }
-    else { cd_n = path_clean_join(proc_cwd_ptr(cd_me), proc_cwd_len_get(cd_me), uptr, ulen, cd_d); }
+    if (load8(cd_u) == 47) { cd_n = path_clean_join(0, 0, cd_u, ulen, cd_d); }
+    else { cd_n = path_clean_join(proc_cwd_ptr(cd_me), proc_cwd_len_get(cd_me), cd_u, ulen, cd_d); }
     if (cd_n < 1) { return 0 - 1; }
     if (sc_path_is_dir(cd_d, cd_n) != 1) { return 0 - 1; }
     return proc_cwd_set(cd_me, cd_d, cd_n);
@@ -739,14 +756,14 @@ fn sys_chdir(uptr, ulen) {
 # written are validated. A pure read: no lookup, no lock — the string is what the caller last chdir'd to, even if that
 # directory has since been removed or renamed (Linux answers ENOENT for an unlinked cwd; see the doc).
 fn sys_getcwd(ubuf, cap) {
-    var gw_me = proc_current_get();
+    var gw_me = proc_self();
     if (gw_me < 0) { return 0 - 1; }
-    if (gw_me >= 16) { return 0 - 1; }
+    if (gw_me >= PROC_MAX) { return 0 - 1; }
     var gw_n = proc_cwd_len_get(gw_me);
     var gw_src = "/";
     if (gw_n == 0) { gw_n = 1; } else { gw_src = proc_cwd_ptr(gw_me); }
     if (cap < gw_n + 1) { return 0 - 1; }
-    if (is_user_range(ubuf, gw_n + 1) == 0) { return 0 - 1; }
+    if (is_user_wr_range(ubuf, gw_n + 1) == 0) { return 0 - 1; }
     memcpy(ubuf, gw_src, gw_n);
     store8(ubuf + gw_n, 0);
     return gw_n;
@@ -1059,6 +1076,7 @@ fn proc_death_finish(pid, sig, via) {
                 }
                 if (fz_s == 5) { lc_st_set(fz_c, 1); fz_kick = fz_kick | (1 << fz_c); }
                 lc_sp_set(fz_c, 0);
+                if (tg_is_multi(fz_c) == 1) { fz_kick = fz_kick | tg_cont_threads_locked(fz_c); }   # 1.58.0: its other threads too
             }
             fz_c = fz_c + 1;
         }
@@ -1069,7 +1087,7 @@ fn proc_death_finish(pid, sig, via) {
             if (fz_orphan == 0) {
                 lc_st_set(pid, 0);                                        # a zombie for its live parent (or kmain's fg child)
                 atomic_or64(&proc_signals + fz_pp * 8, 1 << 17);          # SIGCHLD, only to a parent validated in THIS hold
-                if (ep_sig_locked(fz_pp, 17) == 1) { fz_epk = fz_epk | (1 << fz_pp); }   # 1.57.17: ends its epoll_wait#21
+                fz_epk = fz_epk | ep_sig_locked(fz_pp, 17);   # 1.57.17: ends its epoll_wait#21
             } else {
                 lc_st_set(pid, 4);                                        # DYING while it reaps itself
                 if (fz_ih == 1) { fz_ow = fz_ow | (1 << pid); }           # 1.57.13: ... or while a process context reaps it
@@ -1086,7 +1104,7 @@ fn proc_death_finish(pid, sig, via) {
         proctab_spin_unlock();
         kbd_irq_restore(fz_f);
         var fz_z = 0;
-        while (fz_z < 16) {
+        while (fz_z < PROC_MAX) {
             if (((fz_zm >> fz_z) & 1) == 1) { proc_reap_child(fz_z); }   # I am still 2/4: my zombies are not reusable
             fz_z = fz_z + 1;
         }
@@ -1099,8 +1117,8 @@ fn proc_death_finish(pid, sig, via) {
     if (fz_kick != 0) {
         sched_kick_mask(fz_kick, 0);
         var fz_k = 0;
-        while (fz_k < 16) {
-            if (((fz_kick >> fz_k) & 1) == 1) { lifecycle_trace(LT_CONT, fz_k, 0, VIA_ORPHAN); }
+        while (fz_k < PROC_MAX) {
+            if (((fz_kick >> fz_k) & 1) == 1 && proc_is_thread(fz_k) == 0) { lifecycle_trace(LT_CONT, fz_k, 0, VIA_ORPHAN); }
             fz_k = fz_k + 1;
         }
     }
@@ -1120,6 +1138,7 @@ fn proc_death_finish(pid, sig, via) {
     # 1.57.9 (PIPEW): the same wake matches every blocked WRITER (pipe_wkey = pipe_key | 1 is in the class): its read
     # ends stopped counting too, so a writer beside a dying reader re-checks and gets its partial count / EPIPE.
     wq_wake_m(WK_PIPE, 0xFF00000000000000);
+    ep_wake_pipe(EP_PIPE_BITS);                    # 1.58.0: every epoll_wait#21 that watches any pipe, for the same reason
     return 0;
 }
 # An orphan's reap: its fd table and address space are freed, then the slot is published dead AND reaped in one
@@ -1193,14 +1212,14 @@ fn proc_orphan_owed_run() {
     proctab_spin_unlock();
     kbd_irq_restore(ow_f);
     var ow_q = 0;
-    while (ow_q < 16) {
+    while (ow_q < PROC_MAX) {
         if (((ow_m >> ow_q) & 1) == 1) { proc_destroy_fd_table_held(ow_q, 0); }   # same flush mode as proc_reap_orphan
         ow_q = ow_q + 1;
     }
     fs_spin_unlock();
     var ow_n = 0;
     ow_q = 0;
-    while (ow_q < 16) {
+    while (ow_q < PROC_MAX) {
         if (((ow_m >> ow_q) & 1) == 1) {
             proc_reap_orphan_space(ow_q);             # REMOTE: the fence waits out the killing CPU's switch tail
             lifecycle_trace(LT_ORPHAN, ow_q, 0, 0);
@@ -1210,7 +1229,7 @@ fn proc_orphan_owed_run() {
     }
     # The reaped tables stopped naming their pipes: every blocked pipe reader / writer re-checks (proc_death_finish's
     # class wake ran while these tables still stood; pipe_ends_open has skipped them since their final hold).
-    if (ow_n != 0) { wq_wake_m(WK_PIPE, 0xFF00000000000000); }
+    if (ow_n != 0) { wq_wake_m(WK_PIPE, 0xFF00000000000000); ep_wake_pipe(EP_PIPE_BITS); }
     preempt_enable();
     return ow_n;
 }
@@ -1220,7 +1239,7 @@ fn proc_exit_current(code, sig) {
     sys_exit_code = code;                          # the boot-only kernel_resume gate reads it
     var xc_via = VIA_NONE;
     if (sig != 0) { xc_via = VIA_B1; }
-    proc_death(xc_me, code, sig, xc_via);
+    proc_end(xc_me, code, sig, xc_via);            # 1.58.0: the whole process, every thread of it (core/thread.cyr)
     # If we have a saved kernel return point, jump back to it — but ONLY when the EXITING
     # proc is the one exec_and_wait is run-to-completion waiting on (exec_resume_pid). 1.44.14:
     # a PREEMPTIVELY-scheduled #43 background job exit()s with proc_current_get() = ITS pid (the
@@ -1283,9 +1302,18 @@ fn proc_exit_current(code, sig) {
 # clean exit code. agnsh surfaces it via its normal "run: exit N" path; a dedicated
 # "killed (#PF)" message is a userland (agnoshi) follow-on (kprint here is unsafe — the FB
 # may be unmapped under the faulting proc's CR3, per the idt.cyr canary-paint #DF note).
-fn fault_kill_current(vector) {
+# 1.58.0: `frame` is the exception frame the CPU pushed (idt.cyr's privilege split); the error code and RIP come from it. They
+# were read back out of CMOS, where the stub had put them: a slow round trip through ports another CPU was using.
+fn fault_kill_current(vector, frame) {
     var pid = proc_current_get();
     var code = 128 + vector;
+    var fk_eoff = 0;                                   # an error code sits below RIP on 10-14 and 17
+    if (vector >= 10 && vector <= 14) { fk_eoff = 8; }
+    if (vector == 17) { fk_eoff = 8; }
+    var fk_err = 0;
+    if (fk_eoff == 8) { fk_err = load64(frame) & 0xFFFFFFFF; }
+    pf_hw_cr3 = dm_read_cr3();
+    pf_hw_cr2 = dm_read_cr2();
     # ⭐ SAY WHERE THE FAULT WAS, not merely that there was one. Until this line, the ONLY record a
     # fault-killed proc left was `128 + vector` — so `run: exit 142` meant "#PF killed it" and
     # nothing more: no address, no localisation. That is not enough to iterate on an IRON-ONLY
@@ -1310,12 +1338,8 @@ fn fault_kill_current(vector) {
     fk_n = fmt_hex_buf(vector, &fk_hex);    klug_append(&fk_hex, fk_n);
     klug_append(" cr2=0x", 7);
     fk_n = fmt_hex_buf(dm_read_cr2(), &fk_hex);  klug_append(&fk_hex, fk_n);
-    # ⭐ THE ERROR CODE AND THE FAULTING RIP WERE ALREADY BEING CAPTURED AND THROWN AWAY. The #PF
-    # stub (idt.cyr) stamps CMOS **before** it dispatches to this kill path: 0x5F = the error-code
-    # low byte, 0x63-0x66 = the faulting RIP's low 32 bits. Nothing ever read them back on a
-    # SURVIVABLE kill — they were built for the halt/reboot path, where CMOS is the only medium that
-    # outlives the box. Reading them here costs four port reads and turns "something faulted at
-    # address X" into "this instruction did this KIND of access to X".
+    # ⭐ THE ERROR CODE AND THE FAULTING RIP turn "something faulted at address X" into "this instruction did this KIND of
+    # access to X". From the exception frame since 1.58.0 (CMOS 0x5F / 0x63-0x66 before, which the stub had just written).
     # ⚠ ERROR-CODE BITS (SDM Vol.3 4.7): 0=P (0 -> page NOT PRESENT / not visible to this CPU,
     # 1 -> protection violation on a present page) · 1=W/R (1 -> the access was a WRITE) ·
     # 2=U/S (1 -> the access was from RING 3) · 3=RSVD · 4=I/D (1 -> INSTRUCTION FETCH, i.e. the
@@ -1324,8 +1348,8 @@ fn fault_kill_current(vector) {
     # "the mapping is visible and refused the access" (a permissions problem), which is the exact
     # fork the desktop's spawn fault sits on.
     klug_append(" err=0x", 7);
-    fk_n = fmt_hex_buf(cmos_read(0x5F), &fk_hex);   klug_append(&fk_hex, fk_n);
-    var fk_rip = cmos_read(0x63) | (cmos_read(0x64) << 8) | (cmos_read(0x65) << 16) | (cmos_read(0x66) << 24);
+    fk_n = fmt_hex_buf(fk_err, &fk_hex);   klug_append(&fk_hex, fk_n);
+    var fk_rip = load64(frame + fk_eoff);
     klug_append(" rip=0x", 7);
     fk_n = fmt_hex_buf(fk_rip, &fk_hex);            klug_append(&fk_hex, fk_n);
     # ⭐ IS THE PROC EVEN RUNNING ON ITS OWN ADDRESS SPACE? A not-present fault has two very
@@ -1406,7 +1430,7 @@ fn fault_kill_current(vector) {
     # out any other CPU's ZFS commit (k.126). Its ZFS exit commit and covered-console spill still run HERE, before the
     # publish, as exit#0's do (proc_death_release: VIA_TICK alone defers them). An orphan leaves through sched_exit_tail
     # DYING (4) with its death done; kstack-smoke's `fault orphan` phase gates it.
-    proc_death(pid, code, 0, VIA_FAULT);
+    proc_end(pid, code, 0, VIA_FAULT);
     kst_note_fault_death(pid);            # KSTACK_SELFTEST: the owed drain's CR3 detach, placed in its race window (no-op twin)
     # Foreground exec child → resume its exec_and_wait caller as a clean exit would.
     # kernel_resume restores boot CR3 + the saved continuation and NEVER returns.
@@ -1541,7 +1565,7 @@ fn kbd_mode_now() {
     var mn_h = kbd_mode_holder;
     if (mn_h <= 0) { return 0; }
     var mn_p = mn_h - 1;
-    if (mn_p >= 16) { return 0; }
+    if (mn_p >= PROC_MAX) { return 0; }
     if (proc_get_state(mn_p) < 1) { return 0; }
     if (lc_dying_done(mn_p) == 1) { return 0; }      # 1.57.13 merge: a tick-killed holder waits DYING for its owed reap
     if (proc_epoch_get(mn_p) != kbd_mode_ep) { return 0; }
@@ -1572,7 +1596,7 @@ fn kbd_line_owner_live_locked() {
     var lo_o = kbd_line_owner;
     if (lo_o <= 0) { return 0; }
     var lo_p = lo_o - 1;
-    if (lo_p >= 16) { return 0; }
+    if (lo_p >= PROC_MAX) { return 0; }
     if (proc_get_state(lo_p) < 1) { return 0; }
     if (lc_dying_done(lo_p) == 1) { return 0; }      # 1.57.13 merge: DYING with its death done (an owed reap) is dead
     if (proc_epoch_get(lo_p) != kbd_line_ep) { return 0; }
@@ -1610,7 +1634,7 @@ fn kbd_line_say_reclaimed() {
 # live process owns it.
 fn kbd_line_try_take(me) {
     if (me < 0) { return 1; }
-    if (me >= 16) { return 1; }
+    if (me >= PROC_MAX) { return 1; }
     var tt_f = kbd_irq_save();
     input_spin_lock();
     var tt_r = kbd_line_claim_locked(me);
@@ -1641,7 +1665,7 @@ fn kbd_line_waiter_done() {
 # it cannot miss a waiter that saw the line busy.
 fn kbd_line_acquire(me, dl) {
     if (me < 0) { return 0; }
-    if (me >= 16) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
     while (1 == 1) {
         var ka_f = kbd_irq_save();
         input_spin_lock();
@@ -1684,7 +1708,7 @@ fn kbd_line_acquire(me, dl) {
 # only when it really released and someone is waiting. (console_mode#110's mode never holds the line: see its banner.)
 fn kbd_line_release(me) {
     if (me < 0) { return 0; }
-    if (me >= 16) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
     var kr_f = kbd_irq_save();
     input_spin_lock();
     var kr_rel = 0;
@@ -1701,14 +1725,17 @@ fn kbd_line_release(me) {
 # Death release (exit#0, fault_kill_current; S7's chain later): a dying owner gives the line back and its partial NB
 # line dies with it. A dying console_mode#110 HOLDER takes its mode with it (1.57.13 — the next reader echoes), whether
 # or not it owns the line: the mode is the console's, the holder only decides how long it lasts. Same wake rule.
-fn kbd_line_release_pid(pid) {
+fn kbd_line_release_pid(pid) { return kbd_line_release_slot(pid, 1); }
+# 1.58.0: the LINE belongs to the slot that reads it, console_mode#110 to the process: a thread's own end (thr_slot_release)
+# gives up the line alone (`mode` 0). The process's death gives up both.
+fn kbd_line_release_slot(pid, mode) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     var kp_f = kbd_irq_save();
     input_spin_lock();
     var kp_rel = 0;
     if (kbd_line_owner == pid + 1) { kbd_line_owner = 0; nbline_pos = 0; kp_rel = 1; }
-    if (kbd_mode_holder == pid + 1) { kbd_line_mode = 0; kbd_mode_holder = 0; kbd_mode_ep = 0; }
+    if (mode == 1) { if (kbd_mode_holder == pid + 1) { kbd_line_mode = 0; kbd_mode_holder = 0; kbd_mode_ep = 0; } }
     var kp_w = kbd_line_waiters;
     input_spin_unlock();
     if (kp_rel == 1) { if (kp_w != 0) { wq_wake(WK_KBD_OWNER); } }
@@ -2013,7 +2040,8 @@ fn console_mode_sys(set, clear) {
     if ((clear & (0 - 1 - CM_CLEAR_OK)) != 0) { return 0 - 1; }
     var cm_me = proc_current_get();
     if (cm_me < 0) { return 0 - 1; }
-    if (cm_me >= 16) { return 0 - 1; }
+    if (cm_me >= PROC_MAX) { return 0 - 1; }
+    var cm_pr = proc_tg(cm_me);                        # 1.58.0: the mode and the mirror bit are the PROCESS's; the line is taken per thread
     var cm_fl = 0;
     if ((set & CM_FLUSH) != 0) {
         var cm_a = 0 - 3;
@@ -2035,8 +2063,8 @@ fn console_mode_sys(set, clear) {
         kbd_mode_holder = 0;
         kbd_mode_ep = 0;
     } elif ((set & CM_NOECHO) != 0) {
-        kbd_mode_holder = cm_me + 1;
-        kbd_mode_ep = proc_epoch_get(cm_me);
+        kbd_mode_holder = cm_pr + 1;
+        kbd_mode_ep = proc_epoch_get(cm_pr);
     }
     if (cm_fl == 1) {
         kbd_ring_flush_locked();
@@ -2049,9 +2077,9 @@ fn console_mode_sys(set, clear) {
     # write it, so no lock). Applied last, after FLUSH could still refuse with nothing changed; `set` wins over `clear`
     # (new = (old & ~clear) | set). The previous flags carry the caller's bit beside the console's.
     var cm_ns = 0;
-    if (load64(&proc_con_noser + cm_me * 8) != 0) { cm_ns = CM_NOSERIAL; }
-    if ((clear & CM_NOSERIAL) != 0) { store64(&proc_con_noser + cm_me * 8, 0); }
-    if ((set & CM_NOSERIAL) != 0) { store64(&proc_con_noser + cm_me * 8, 1); }
+    if (load64(&proc_con_noser + cm_pr * 8) != 0) { cm_ns = CM_NOSERIAL; }
+    if ((clear & CM_NOSERIAL) != 0) { store64(&proc_con_noser + cm_pr * 8, 0); }
+    if ((set & CM_NOSERIAL) != 0) { store64(&proc_con_noser + cm_pr * 8, 1); }
     return cm_prev | cm_ns;
 }
 
@@ -2143,6 +2171,7 @@ fn fd_kind_sys(fd) {
     if (fk_t == VFS_MEMFILE) { return FDK_FILE; }
     if (fk_t == VFS_EXT2_FILE) { return FDK_FILE; }
     if (fk_t == VFS_SEC_WFILE) { return FDK_FILE; }
+    if (fk_t == VFS_SEC_RFILE) { return FDK_FILE; }
     if (fk_t == VFS_ZFS_FILE) { return FDK_FILE; }
     if (fk_t == VFS_EXT2_DIR) { return FDK_DIR; }
     if (fk_t == VFS_ZFS_DIR) { return FDK_DIR; }
@@ -2267,7 +2296,38 @@ fn sys_open_ext2_inner(arg1, arg2, arg3) {
         # not a regular file). Until 2026-12-10 the result was ignored, and the caller wrote over the old contents.
         if ((arg3 & 0x200) != 0) { if (ext2_truncate_file(ino7) != 0) { return 0 - 1; } }
     }
-    return ext2_open(arg1, arg2);
+    return ext2_open(arg1, arg2, arg3);
+}
+
+# open#7 on a FAT / exFAT mount: `path` / `plen` is the mount-relative name. Out of the arm at 1.58.0.
+fn sys_open_sec(be7, roff, rlen, arg3) {
+    # 1.57.20: opened for writing on the write-guarded boot ESP — refused HERE (Linux: EROFS), not at close#6.
+    if (be7 == FS_FAT && (arg3 & 0x3) != 0) { if (fat_write_refused() == 1) { return 0 - 1; } }
+    if (be7 == FS_EXFAT && (arg3 & 0x3) != 0) { if (exfat_on_esp == 1) { return 0 - 1; } }     # 1.58.0: the same guard
+    # AO_CREAT. ⛔⛔ THE DISCARDED RETURN IS DELIBERATE WITHOUT AO_EXCL, AND CONSUMING IT
+    # UNCONDITIONALLY WOULD BREAK `touch`. `fatfs_create` and `exfat_create` both return -1 for a
+    # name that ALREADY EXISTS, and `touch <existing-file>` on a FAT volume must still succeed and
+    # open it — so that -1 is thrown away on purpose here. ⭐ With `AO_EXCL` the very same -1 IS
+    # the answer the caller asked for, so the flag is what selects whether we look at it. That is
+    # why FAT/exFAT can honour AO_EXCL at all without a second lookup: the create path already
+    # distinguishes the case, it just had no way to report it. (1.56.56)
+    if ((arg3 & 0x100) != 0) {
+        var cr7 = vfs_create_on(be7, roff, rlen);
+        if ((arg3 & 0x2000) != 0) { if (cr7 < 0) { return 0 - 1; } }
+    }
+    # 1.41.7: write-access (AO_WRONLY/AO_RDWR, low 2 bits) → a write-back
+    # fd that buffers content + flushes the whole file via vfs_write_on at
+    # close, so agnsh can write a FAT/exFAT data partition. Else a read fd
+    # (vfs_sec_rfile_open). AO_TRUNC is implicit (whole-file replace) unless
+    # AO_APPEND is there too: then the file keeps its bytes (1.58.0).
+    if ((arg3 & 0x3) != 0) {
+        var ap7 = 0;
+        var tr7 = 0;
+        if ((arg3 & AO_APPEND) != 0) { ap7 = 1; }
+        if ((arg3 & 0x200) != 0) { tr7 = 1; }
+        return vfs_sec_wfile_open(be7, roff, rlen, ap7, tr7);
+    }
+    return vfs_open_on(be7, roff, rlen);
 }
 
 # ═══════════════ 1.57.18 — open#7's CREATE MODE (AO_MODE) and a per-file sync (fsync#115) ═══════════════
@@ -2345,11 +2405,12 @@ fn sys_fsync_fd(fd) {
     } elif (t == VFS_ZFS_FILE || t == VFS_ZFS_DIR) {
         r = zfs_wp_fsync(base);
     } elif (t == VFS_SEC_WFILE) {
-        r = vfs_sec_wfile_sync(base);
+        r = vfs_sec_wfile_sync(kpayload(base, 2));
         if (r != 0) { r = 0 - 1; }
-        if (kpayload(base, 1) == FS_FAT && fatfs_active != 0) { dev = fat_backend; }
-        if (kpayload(base, 1) == FS_EXFAT && exfat_active != 0) { dev = exfat_backend; }
-    } elif (t == VFS_MEMFILE) {
+        var sbe = load64(&sec_wfile_be + sec_wfile_slot(kpayload(base, 2)) * 8);
+        if (sbe == FS_FAT && fatfs_active != 0) { dev = fat_backend; }
+        if (sbe == FS_EXFAT && exfat_active != 0) { dev = exfat_backend; }
+    } elif (t == VFS_MEMFILE || t == VFS_SEC_RFILE) {
         r = 0;
     }
     fs_spin_unlock();
@@ -2408,9 +2469,76 @@ var shm_xown_warns = 0;             # cross-owner read/write count — COUNTED, 
 # Stamp ownership on a freshly-claimed slot. Both create paths (#71 pmm-backed, #86 GPU carveout) call
 # this so the two can never drift apart on who owns what.
 fn shm_claim(slot) {
-    store64(&shm_owner + slot * 8, proc_current_get());
+    store64(&shm_owner + slot * 8, proc_self());
     store64(&shm_epoch + slot * 8, shm_epoch_next);
     shm_epoch_next = shm_epoch_next + 1;
+    return 0;
+}
+
+# ⭐ 1.58.0 — A SLOT'S LIFE, UNDER slot_lock (smp.cyr). Creating searched for a free slot and claimed it about 2 MB of
+# memset later with no lock, so two processes creating at once were given ONE buffer (each reading and freeing the
+# other's) and one of the two pages was lost for good. Freeing gave the page back while another process was inside
+# shm_write#72 / shm_read#73 on it — a non-owner may be, by design — and the rest of that copy landed in whatever the page
+# had become: a new mapping, page tables, another buffer. Measured from ring 3 at -smp 4 (tests/evt): 79 bad buffers and
+# 78 MB lost in 450 creates; 172 fresh mmaps written by a process that never had them, in 3 s.
+#   shm_making  1 = a create has the slot and is still preparing it (shm_phys stays 0: no id is valid yet)
+#   shm_users   copies in flight. The copy itself runs with no lock held.
+#   shm_dying   freed under a copy: the page (or 1 for a carveout window, which has none to give back). The id is dead at
+#               once; the LAST copy's end releases the page, and only then can the slot be taken again.
+var shm_making[16];
+var shm_users[16];
+var shm_dying[16];
+fn shm_slot_take() {
+    slot_spin_lock();
+    var i = 0;
+    while (i < SHM_MAX) {
+        if (load64(&shm_phys + i * 8) == 0 && load64(&shm_making + i * 8) == 0 && load64(&shm_dying + i * 8) == 0) {
+            store64(&shm_making + i * 8, 1);
+            slot_spin_unlock();
+            return i;
+        }
+        i = i + 1;
+    }
+    slot_spin_unlock();
+    return 0 - 1;
+}
+fn shm_slot_untake(i) { store64(&shm_making + i * 8, 0); return 0 - 1; }
+# The prepared slot becomes an id. shm_phys is stored last: it is what shm_slot_valid reads.
+fn shm_slot_publish(i, phys, kva, size, mc) {
+    slot_spin_lock();
+    store64(&shm_kva + i * 8, kva);
+    store64(&shm_size + i * 8, size);
+    store64(&shm_mc + i * 8, mc);
+    shm_claim(i);                                   # 1.56.40 bite 1: owner + epoch
+    store64(&shm_phys + i * 8, phys);
+    store64(&shm_making + i * 8, 0);
+    slot_spin_unlock();
+    return i + 1;                                   # 1-based id (0 reserved for "inline")
+}
+# Hold buffer `id` for a copy of `size` bytes: its KVA, or 0 when the id is dead or the size does not fit.
+fn shm_hold(id, size) {
+    var h_k = 0;
+    slot_spin_lock();
+    if (shm_slot_valid(id) == 1) {
+        if (size <= load64(&shm_size + (id - 1) * 8)) {
+            h_k = load64(&shm_kva + (id - 1) * 8);
+            store64(&shm_users + (id - 1) * 8, load64(&shm_users + (id - 1) * 8) + 1);
+        }
+    }
+    slot_spin_unlock();
+    return h_k;
+}
+fn shm_unhold(id) {
+    var u_d = 0;
+    slot_spin_lock();
+    var u_n = load64(&shm_users + (id - 1) * 8) - 1;
+    store64(&shm_users + (id - 1) * 8, u_n);
+    if (u_n == 0) {
+        u_d = load64(&shm_dying + (id - 1) * 8);
+        store64(&shm_dying + (id - 1) * 8, 0);
+    }
+    slot_spin_unlock();
+    if (u_d > 1) { pmm_free_2mb(u_d); }
     return 0;
 }
 
@@ -2419,7 +2547,7 @@ fn shm_claim(slot) {
 # exists so the flip to enforcement — which can only land once every client holds a channel to hang a
 # grant on — is made against a measured number instead of a guess.
 fn shm_note_xown(id) {
-    if (load64(&shm_owner + (id - 1) * 8) != proc_current_get()) {
+    if (load64(&shm_owner + (id - 1) * 8) != proc_self()) {
         shm_xown_warns = shm_xown_warns + 1;
     }
     return 0;
@@ -2478,28 +2606,21 @@ fn shm_copy(dst, src, n) {
 fn shm_create(size) {
     if (size <= 0) { return 0 - 1; }
     if (size > SHM_MAX_SIZE) { return 0 - 1; }
-    var i = 0;
-    while (i < SHM_MAX) {
-        if (load64(&shm_phys + i * 8) == 0) {
-            var phys = pmm_alloc_2mb();
-            if (phys == 0) { return 0 - 1; }
-            var kva = pmm_kva_for_access(phys);
-            # ⛔ 1.56.51 SECURITY FIX. pmm_alloc_2mb only flips bitmap bits and pmm_free_2mb only
-            # clears them — neither scrubs, so a fresh region holds whatever the PREVIOUS owner left.
-            # shm_create returned it to ring 3 unscrubbed, which is a cross-process disclosure of a
-            # dead process's memory (keys, buffers, stack spill) to whoever allocates next.
-            # ⚠ EVERY OTHER CONSUMER OF pmm_alloc_2mb ALREADY COMPENSATES: sys_mmap memsets
-            # (proc.cyr), both ELF loaders memset each page (elf.cyr), and chan_region_reserve does it
-            # with the rationale spelled out — "a channel page must never hand a new owner the
-            # previous occupant's bytes". This was the one arm that did not. Same fix, same reason.
-            memset(kva, 0, 0x200000);
-            store64(&shm_phys + i * 8, phys);
-            store64(&shm_kva + i * 8, kva);
-            store64(&shm_size + i * 8, size);
-            shm_claim(i);                           # 1.56.40 bite 1: owner + epoch
-            return i + 1;                           # 1-based id (0 reserved for "inline")
-        }
-        i = i + 1;
+    var i = shm_slot_take();
+    if (i >= 0) {
+        var phys = pmm_alloc_2mb();
+        if (phys == 0) { return shm_slot_untake(i); }
+        var kva = pmm_kva_for_access(phys);
+        # ⛔ 1.56.51 SECURITY FIX. pmm_alloc_2mb only flips bitmap bits and pmm_free_2mb only
+        # clears them — neither scrubs, so a fresh region holds whatever the PREVIOUS owner left.
+        # shm_create returned it to ring 3 unscrubbed, which is a cross-process disclosure of a
+        # dead process's memory (keys, buffers, stack spill) to whoever allocates next.
+        # ⚠ EVERY OTHER CONSUMER OF pmm_alloc_2mb ALREADY COMPENSATES: sys_mmap memsets
+        # (proc.cyr), both ELF loaders memset each page (elf.cyr), and chan_region_reserve does it
+        # with the rationale spelled out — "a channel page must never hand a new owner the
+        # previous occupant's bytes". This was the one arm that did not. Same fix, same reason.
+        memset(kva, 0, 0x200000);
+        return shm_slot_publish(i, phys, kva, size, 0);
     }
     return 0 - 1;
 }
@@ -2525,46 +2646,38 @@ fn shm_create_gpu(size) {
     # Carveout bases, derived from the arena globals (arena = base + GPU_VM_ARENA_OFF on both sides).
     var cpu_carve = gpu_arena_phys - GPU_VM_ARENA_OFF;
     var mc_carve  = gpu_arena_mc   - GPU_VM_ARENA_OFF;
-    var i = 0;
-    while (i < SHM_MAX) {
-        if (load64(&shm_phys + i * 8) == 0) {
-            var off = GPU_SHM_REGION_OFF + i * GPU_SHM_SLOT_SIZE;
-            var cpu = cpu_carve + off;                  # CPU-side direct-DRAM window
-            var mc  = mc_carve  + off;                  # what the CP-DMA engine addresses
-            # ⛔⛔ EVERY 2 MB PAGE OF THE SLOT, NOT JUST THE FIRST. `vmm_remap_wc_2mb` remaps ONE 2 MB
-            # page; when a slot was 2 MB that was the whole slot and a single call was correct. At 16 MB
-            # a single call leaves 14 MB of the slot on whatever the direct map had — the WC guarantee
-            # `shm_write`'s big sequential store run depends on would hold for the first 2 MB and
-            # silently not for the rest. This loop is the whole difference between a working multi-page
-            # slot and one that is slow-and-subtly-wrong in a way no return code reports.
-            # ⛔ AND THE RETURN VALUE IS CHECKED. `vmm_remap_wc_2mb` answers 0 when its `pmm_alloc()`
-            # fails on the high path a carveout address always takes (`vmm.cyr:157-158, :188-189`).
-            # Discarding it stamps the slot and hands back a valid id over a partly-mapped window —
-            # verbatim the "slow-and-subtly-wrong in a way no return code reports" failure the comment
-            # above exists to prevent, reintroduced one line below it with the blast radius grown 8x.
-            var pg = 0;
-            while (pg < GPU_SHM_SLOT_SIZE) {
-                if (vmm_remap_wc_2mb(cpu + pg) != 1) { return 0 - 1; }
-                pg = pg + 0x200000;
-            }
-            # ⛔ 1.56.51 SECURITY FIX — the shm_create#71 disclosure, in the GPU carveout. A carveout
-            # slot lives at a FIXED offset per index, so slot i is literally the same physical memory
-            # every time it is handed out: client A frees it, client B creates and receives A's pixels.
-            # For a compositor that is a cross-CLIENT framebuffer disclosure — one window's contents
-            # readable by the next window to allocate.
-            # ⚠ COST IS REAL AND ACCEPTED: this scrubs the whole GPU_SHM_SLOT_SIZE window, not just the
-            # requested `size`, because the next owner may ask for more than this one did and would
-            # otherwise read the tail. Scrubbing on free instead would cost exactly the same; scrubbing
-            # only `size` would leave the hole open.
-            memset(cpu, 0, GPU_SHM_SLOT_SIZE);
-            store64(&shm_phys + i * 8, cpu);            # non-zero ⇒ slot in use (shm_slot_valid)
-            store64(&shm_kva  + i * 8, cpu);            # the direct window IS the access VA
-            store64(&shm_size + i * 8, size);
-            store64(&shm_mc   + i * 8, mc);             # the GPU-visibility marker
-            shm_claim(i);                               # 1.56.40 bite 1: owner + epoch
-            return i + 1;                               # 1-based id (0 = setu "inline pixels" sentinel)
+    var i = shm_slot_take();
+    if (i >= 0) {
+        var off = GPU_SHM_REGION_OFF + i * GPU_SHM_SLOT_SIZE;
+        var cpu = cpu_carve + off;                  # CPU-side direct-DRAM window
+        var mc  = mc_carve  + off;                  # what the CP-DMA engine addresses
+        # ⛔⛔ EVERY 2 MB PAGE OF THE SLOT, NOT JUST THE FIRST. `vmm_remap_wc_2mb` remaps ONE 2 MB
+        # page; when a slot was 2 MB that was the whole slot and a single call was correct. At 16 MB
+        # a single call leaves 14 MB of the slot on whatever the direct map had — the WC guarantee
+        # `shm_write`'s big sequential store run depends on would hold for the first 2 MB and
+        # silently not for the rest. This loop is the whole difference between a working multi-page
+        # slot and one that is slow-and-subtly-wrong in a way no return code reports.
+        # ⛔ AND THE RETURN VALUE IS CHECKED. `vmm_remap_wc_2mb` answers 0 when its `pmm_alloc()`
+        # fails on the high path a carveout address always takes (`vmm.cyr:157-158, :188-189`).
+        # Discarding it stamps the slot and hands back a valid id over a partly-mapped window —
+        # verbatim the "slow-and-subtly-wrong in a way no return code reports" failure the comment
+        # above exists to prevent, reintroduced one line below it with the blast radius grown 8x.
+        var pg = 0;
+        while (pg < GPU_SHM_SLOT_SIZE) {
+            if (vmm_remap_wc_2mb(cpu + pg) != 1) { return shm_slot_untake(i); }
+            pg = pg + 0x200000;
         }
-        i = i + 1;
+        # ⛔ 1.56.51 SECURITY FIX — the shm_create#71 disclosure, in the GPU carveout. A carveout
+        # slot lives at a FIXED offset per index, so slot i is literally the same physical memory
+        # every time it is handed out: client A frees it, client B creates and receives A's pixels.
+        # For a compositor that is a cross-CLIENT framebuffer disclosure — one window's contents
+        # readable by the next window to allocate.
+        # ⚠ COST IS REAL AND ACCEPTED: this scrubs the whole GPU_SHM_SLOT_SIZE window, not just the
+        # requested `size`, because the next owner may ask for more than this one did and would
+        # otherwise read the tail. Scrubbing on free instead would cost exactly the same; scrubbing
+        # only `size` would leave the hole open.
+        memset(cpu, 0, GPU_SHM_SLOT_SIZE);
+        return shm_slot_publish(i, cpu, cpu, size, mc);   # the direct window IS the access VA; mc is the GPU-visibility marker
     }
     return 0 - 1;
 }
@@ -6393,7 +6506,7 @@ fn gpo_execute_all(buf, n, fbw, fbh) {
 #   +12 bb_height (px)             +24 shm_max_size (bytes)   +28 #92 op-support mask (bit N = op code N)
 # No MC address is exposed — geometry and counts only. An info query, so the CP-DMA constraints don't apply.
 fn gpu_caps_sys(buf, len) {
-    if (is_user_range(buf, 32) == 0) { return 0 - 1; }
+    if (is_user_wr_range(buf, 32) == 0) { return 0 - 1; }
     if (len < 32) { return 0 - 1; }
     # ARM LAZILY FIRST. #89 is the syscall a compositor calls BEFORE anything else, but gpu_bb_pitch /
     # gpu_bb_fbsize are only populated by gpu_blit_arm — so probing first would report width=0/height=0, and
@@ -6495,7 +6608,7 @@ fn gpu_caps_sys(buf, len) {
     # here would hand back a buffer whose second half is the caller's own stale bytes — indistinguishable
     # from a profile that legitimately read zero.
     if (len >= 64) {
-        if (is_user_range(buf, 64) == 0) { return 0 - 1; }
+        if (is_user_wr_range(buf, 64) == 0) { return 0 - 1; }
         store32(buf + 32, gpu_prof_copyin_us);   # descriptor copy-in
         store32(buf + 36, gpu_prof_valid_us);    # gpo_validate over all records
         store32(buf + 40, gpu_prof_build_us);    # gpo_execute: per-op prep + ring emission
@@ -6520,7 +6633,7 @@ fn gpu_caps_sys(buf, len) {
     # that asks for 96 bytes it does not own rather than half-write and hand back stale bytes that are
     # indistinguishable from a legitimately-zero identity.
     if (len >= 96) {
-        if (is_user_range(buf, 96) == 0) { return 0 - 1; }
+        if (is_user_wr_range(buf, 96) == 0) { return 0 - 1; }
         store32(buf + 64, gpu_vendor_id);        # PCI config vendor (0x1002 = AMD)
         store32(buf + 68, gpu_device_id);        # PCI config device (0x1638 = Cezanne/Renoir iGPU)
         store32(buf + 72, gpu_vram_mb);          # NBIO CONFIG_MEMSIZE, megabytes
@@ -6738,7 +6851,7 @@ fn chan_auth_as(base, cur) {
     if (chan_pty_descendant(owner, cur) != 1) { return 0 - 1; }
     return e;
 }
-fn chan_auth(base) { return chan_auth_as(base, proc_current_get()); }
+fn chan_auth(base) { return chan_auth_as(base, proc_self()); }
 
 # ═══════════════ 1.57.17 — THE TERMINAL'S WINDOW SIZE: CH_WINSZ_SET / CH_WINSZ_GET (#97 ops 6 / 7) ═══════════════
 # Does process q HOLD endpoint e — an fd in its own table naming e that chan_auth_as authorizes for q (the owner, or a
@@ -6776,7 +6889,7 @@ fn chan_winch_post_locked(te) {
                 if (proc_watches_sig(cw_q, SIG_WINCH) == 1) {
                     if (chan_holds(cw_q, te) == 1) {
                         atomic_or64(&proc_signals + cw_q * 8, 1 << SIG_WINCH);
-                        if (ep_sig_locked(cw_q, SIG_WINCH) == 1) { cw_k = cw_k | (1 << cw_q); }
+                        cw_k = cw_k | ep_sig_locked(cw_q, SIG_WINCH);
                     }
                 }
             }
@@ -6888,6 +7001,42 @@ fn chan_wake_all(e) {
     ep_wake_chan(3 << (e & 0x1E));
     return 0;
 }
+# Close endpoint e: its rights and its window size (1.57.17) go, THEN chan_end_open, then the wakes. ⛔ 1.58.0: open is
+# the LAST store. CH_MINT takes a channel whose two ends read closed, and with open stored first a mint on another CPU
+# could own this endpoint before the rest of the zeroes landed on it — an open channel that belongs to nobody, for good.
+fn chan_end_close(e) {
+    store64(&chan_end_pty + e * 8, 0);
+    store64(&chan_winsz + e * 8, 0);
+    store64(&chan_end_oepoch + e * 8, 0);
+    store64(&chan_end_owner + e * 8, 0);
+    store64(&chan_end_open + e * 8, 0);
+    chan_wake_all(e);
+    return 0;
+}
+# ⭐ 1.58.0 — close#6 OF A CHANNEL FD (vfs_close_inner; the caller holds fs_lock, so two last closers take turns). The slot
+# is cleared; then the END closes, as CH_CLOSE closes it, when no live process has an fd left that may use it (chan_holds:
+# the owner's, or for a terminal a descendant's) — Linux's last fput of the file. Until now close#6 only cleared the slot:
+# a program that closed its end the way every program closes an fd left the peer waiting for an EOF that came at exit, and
+# after sixteen such channels CH_MINT had none to give. ⚠ An INERT copy (chan_auth refuses it: inherited, or endowed away)
+# closes nothing, and an end its owner has armed with CH_ENDOW stays open for the child it is promised to. pid 0 counts
+# always (its state word is no liveness signal — pipe_ends_open).
+fn chan_slot_close(base) {
+    var e = chan_auth(base);
+    ktag_clear(base, 32);
+    if (e < 0) { return 0; }
+    var q = 0;
+    while (q < proc_count) {
+        var live = 1;
+        if (q > 0) { if (lc_st(q) == 0 || lc_dying_done(q) == 1) { live = 0; } }
+        if (live == 1) {
+            if (chan_holds(q, e) == 1) { return 0; }
+            if (endow_arm_get(q) == e) { if (endow_epoch_get(q) == load64(&chan_epoch + (e >> 1) * 8)) { return 0; } }
+        }
+        q = q + 1;
+    }
+    chan_end_close(e);
+    return 0;
+}
 # Copy `n` (1..64) bytes from `ubuf` into slot `wv` of endpoint pe's inbox and record its length. CALLER HOLDS chan_lock
 # and stores chan_w itself (once per hold).
 fn chan_put_locked(pe, wv, ubuf, n) {
@@ -6950,7 +7099,7 @@ fn chan_queue_bp(se, cep, ubuf, n): i64 {
 
 fn chan_deliver(re, cep, ubuf, rcap): i64 {
     if (rcap <= 0) { return 0 - CH_E_ARG; }
-    if (is_user_range(ubuf, rcap) == 0) { return 0 - CH_E_ARG; }
+    if (is_user_wr_range(ubuf, rcap) == 0) { return 0 - CH_E_ARG; }
     chan_spin_lock();
     if (load64(&chan_epoch + (re >> 1) * 8) != cep) { chan_spin_unlock(); return 0 - CH_E_BADFD; }
     var rw = load64(&chan_w + re * 8);
@@ -7017,6 +7166,7 @@ fn chan_wr_key(fd) {
 # measured it). A write that began on a terminal finishes under the terminal's rule; chan_queue_bp decides peer-gone.
 fn chan_wr1_wait(fd, buf, n, done) {
     if (wq_can_block() == 0) { return done; }
+    var wi = fd_ident(fd);
     while (done < n) {
         var wk = chan_wr_key(fd);
         if (wk != 0) {
@@ -7029,6 +7179,7 @@ fn chan_wr1_wait(fd, buf, n, done) {
                 else { if (wq_sleep() == WR_SIGNAL) { if (wq_signal_point() == 1) { return 0 - 1; } } }
             }
         }
+        if (thr_groups != 0) { if (fd_ident(fd) != wi) { if (done > 0) { return done; } return 0 - 1; } }
         var we = chan_fd_endpoint(fd);
         if (we < 0) {
             if (done > 0) { return done; }
@@ -7093,14 +7244,9 @@ fn chan_release_pid(pid) {
             # check is decorative.
             if (load64(&chan_end_owner + e * 8) == pid) {
                 if (load64(&chan_end_oepoch + e * 8) == proc_epoch_get(pid)) {
-                    store64(&chan_end_open + e * 8, 0);
-                    store64(&chan_end_owner + e * 8, 0);
-                    store64(&chan_end_oepoch + e * 8, 0);
-                    store64(&chan_end_pty + e * 8, 0);
-                    store64(&chan_winsz + e * 8, 0);     # 1.57.17: the window size dies with the endpoint
                     # 1.57.8: the peer's blocked read sees PEER GONE (EOF). 1.57.18: the whole channel — the peer's
                     # blocked writers (-1 / partial), e's own other holders, and both ends' epoll_wait#21 watchers.
-                    chan_wake_all(e);
+                    chan_end_close(e);
                 }
             }
         }
@@ -7225,7 +7371,7 @@ fn chan_place_into_child(child_pid) {
     # ⚠ The owner's incarnation is deliberately NOT compared against proc_epoch_get(creator): in the boot
     # degenerate case (creator and child are both slot 0) proc_alloc_slot has just bumped pid 0's epoch,
     # and that check would refuse the two gates that endow from boot context (shsys, chan-ring3).
-    if (load64(&chan_end_owner + e * 8) != creator) {
+    if (load64(&chan_end_owner + e * 8) != proc_tg(creator)) {
         kprintln("chan: endow REFUSED -- the spawner no longer owns the endpoint", 62);
         return 0 - 1;
     }
@@ -7529,7 +7675,7 @@ fn gpu_recover_op_sys(arm) {
 }
 
 fn mdo_caps_write(out_uva) {
-    if (is_user_range(out_uva, 32) == 0) { return MDO_E_OUTBUF; }
+    if (is_user_wr_range(out_uva, 32) == 0) { return MDO_E_OUTBUF; }
     var flags = 0;
     if (ext2_active != 0) { if (ext2_write_ok != 0) { flags = flags | 1; } }
     if (gpu_display_ok == 1) { flags = flags | 2; }
@@ -9274,7 +9420,7 @@ fn mdo_validate(rec) {
     if (op == MDO_OP_CAPS) {
         var out_len = load64(rec + 16);
         if (out_len < 32) { return MDO_E_OUTBUF; }
-        if (is_user_range(load64(rec + 8), 32) == 0) { return MDO_E_OUTBUF; }
+        if (is_user_wr_range(load64(rec + 8), 32) == 0) { return MDO_E_OUTBUF; }
     }
     return 0;
 }
@@ -9515,41 +9661,46 @@ fn gpu_modeset_op_sys(desc_uva, len) {
 
 # shm_write(id, user_src, size) -> 0 / -1. Copies user src INTO the shm page.
 fn shm_write(id, src, size) {
-    if (shm_slot_valid(id) == 0) { return 0 - 1; }
-    var slot = id - 1;
     if (size <= 0) { return 0 - 1; }
-    if (size > load64(&shm_size + slot * 8)) { return 0 - 1; }
     if (is_user_range(src, size) == 0) { return 0 - 1; }
-    shm_copy(load64(&shm_kva + slot * 8), src, size);
+    var sw_k = shm_hold(id, size);
+    if (sw_k == 0) { return 0 - 1; }
+    shm_copy(sw_k, src, size);
+    shm_unhold(id);
     return 0;
 }
 
 # shm_read(id, user_dst, size) -> 0 / -1. Copies the shm page OUT into user dst.
 fn shm_read(id, dst, size) {
-    if (shm_slot_valid(id) == 0) { return 0 - 1; }
-    var slot = id - 1;
     if (size <= 0) { return 0 - 1; }
-    if (size > load64(&shm_size + slot * 8)) { return 0 - 1; }
-    if (is_user_range(dst, size) == 0) { return 0 - 1; }
-    shm_copy(dst, load64(&shm_kva + slot * 8), size);
+    if (is_user_wr_range(dst, size) == 0) { return 0 - 1; }
+    var sr_k = shm_hold(id, size);
+    if (sr_k == 0) { return 0 - 1; }
+    shm_copy(dst, sr_k, size);
+    shm_unhold(id);
     return 0;
 }
 
 # shm_free(id) -> 0 / -1. Release the 2 MB page + the slot.
 fn shm_free(id) {
-    if (shm_slot_valid(id) == 0) { return 0 - 1; }
+    slot_spin_lock();
+    if (shm_slot_valid(id) == 0) { slot_spin_unlock(); return 0 - 1; }
     var slot = id - 1;
     # ⚠ Release to the RIGHT allocator. A #86 (GPU-visible) slot is a FIXED window in the GPU carveout, never
     # a pmm page — handing its address to pmm_free_2mb would corrupt the page allocator's bitmap with an
     # address it never owned. Carveout slots are reclaimed by simply clearing the table entry; the window is
     # statically owned by GPU_SHM_REGION_OFF + slot*GPU_SHM_SLOT_SIZE and is reused on the next create.
-    if (load64(&shm_mc + slot * 8) == 0) { pmm_free_2mb(load64(&shm_phys + slot * 8)); }
+    var sf_p = 1;                                # what the release gives back: the page, or 1 = nothing (a carveout window)
+    if (load64(&shm_mc + slot * 8) == 0) { sf_p = load64(&shm_phys + slot * 8); }
     store64(&shm_phys + slot * 8, 0);
     store64(&shm_kva + slot * 8, 0);
     store64(&shm_size + slot * 8, 0);
     store64(&shm_mc + slot * 8, 0);
     store64(&shm_owner + slot * 8, 0);          # 1.56.40 bite 1 — a recycled slot must not inherit an owner
     store64(&shm_epoch + slot * 8, 0);
+    if (load64(&shm_users + slot * 8) != 0) { store64(&shm_dying + slot * 8, sf_p); sf_p = 1; }   # a copy is in it: shm_unhold
+    slot_spin_unlock();
+    if (sf_p != 1) { pmm_free_2mb(sf_p); }
     return 0;
 }
 
@@ -9614,7 +9765,7 @@ fn blk_rw_test_set(a, o) { blk_rw_armed = a; blk_rw_arm_pid = o; return 0; }
 # blk_enum(buf, cap) -> registered-device count / -1. Writes {tag, capacity_lbas,
 # lba_bytes} (3xu64 = 24 B) per registered backend into the user buf, bounded by cap.
 fn blk_enum_sys(buf, cap) {
-    if (is_user_range(buf, cap) == 0) { return 0 - 1; }
+    if (is_user_wr_range(buf, cap) == 0) { return 0 - 1; }
     var count = 0;
     var tag = 1;
     while (tag <= 5) {
@@ -9651,7 +9802,7 @@ fn blk_open_sys(tag, mode) {
     # constant any ring-3 process can send. THAT is the deliberate placeholder (see the banner and
     # BLK_RW_ARM_MAGIC); the honest hardening available without capabilities was bounding the
     # window, which blk_close_sys now does.
-    if (mode == BLK_RW_ARM_MAGIC) { blk_rw_armed = 1; blk_rw_arm_pid = proc_current_get() + 1; return 0; }   # deliberate RW arm (S7: + its owner)
+    if (mode == BLK_RW_ARM_MAGIC) { blk_rw_armed = 1; blk_rw_arm_pid = proc_self() + 1; return 0; }   # deliberate RW arm (S7: + its owner)
     if (tag < 1) { return 0 - 1; }
     if (tag > 5) { return 0 - 1; }
     if (blk_is_registered(tag) == 0) { return 0 - 1; }
@@ -9699,7 +9850,7 @@ fn blk_read_sys(h, lba, buf, nsec) {
     # backend) while the copy below now uses this HANDLE's size. If the handle were the larger of the
     # two — active 512 B, a registered 4096 B device — the validator would clear nsec*512 and the copy
     # would move nsec*4096, straight past the 1 GB user ceiling. The two must be the same value.
-    if (is_user_array(buf, nsec, blk_lba_bytes_for(h)) == 0) { return 0 - 1; }
+    if (is_user_wr_array(buf, nsec, blk_lba_bytes_for(h)) == 0) { return 0 - 1; }
     # ⛔⛔ 1.56.52 — THIS HANDLE'S LBA SIZE, NOT THE ACTIVE BACKEND'S. `blk_lba_bytes` is the global
     # for whichever backend won blk_active, but blk_read_on reads from handle `h`. On an NVMe-primary
     # box (4096 B/LBA) a read of a registered 512 B USB stick filled 512 bytes of the bounce and
@@ -9767,7 +9918,7 @@ fn blk_info_sys(h, out) {
     if (h < 1) { return 0 - 1; }
     if (h > 5) { return 0 - 1; }
     if (blk_is_registered(h) == 0) { return 0 - 1; }
-    if (is_user_range(out, 16) == 0) { return 0 - 1; }
+    if (is_user_wr_range(out, 16) == 0) { return 0 - 1; }
     var capv = 0;
     if (h == blk_active) { capv = blk_capacity; }
     store64(out + 0, capv);
@@ -9893,7 +10044,7 @@ fn spawn_load_child(sp_a1, sp_a2, sp_a3, sp_a4, strict) {
     # (vfs_file_size's vfs_sec_name_ok), now of the RESOLVED path: a longer one is refused here (-SPAWN_E_ARGS), never cut.
     var sp_path = spp + sp_ps;
     if (load8(sp_path) != 47) {
-        sp_plen = path_clean_join(proc_cwd_ptr(sp_me), proc_cwd_len_get(sp_me), sp_path, sp_plen, sc_path_buf(0));
+        sp_plen = path_clean_join(proc_cwd_ptr(proc_self()), proc_cwd_len_get(proc_self()), sp_path, sp_plen, sc_path_buf(0));
         if (sp_plen < 1 || sp_plen > 255) { preempt_enable(); stack_canary_check(canary); return 0 - SPAWN_E_ARGS; }
         sp_path = sc_path_buf(0);
     }
@@ -9978,7 +10129,7 @@ fn spawn_load_child(sp_a1, sp_a2, sp_a3, sp_a4, strict) {
 # Returns the child's exit code, or -1: before the scheduler runs (the boot selftests' out-of-band callers), a bad
 # length, a caller that cannot block (latched `fg: execwait cannot block here -- refused`), any launch failure (the
 # -SPAWN_E_* codes fold to -1: a child may itself exit(-2)), or an abnormal wait end. Every return clears the caller's
-# whole spawn-arm state (S2). Nesting is bounded only by the 16-slot table.
+# whole spawn-arm state (S2). Nesting is bounded only by the process table.
 # [S7] hooks, fixed here (path2-integration S7_assumptions §5; S7-draft §2.10): (a) the ONE status read below becomes
 # proc_wait_status(ew_c) (D2); (b) in the ew_r != 0 branch, ew_r == 1 (a kill pending on me) gets
 # proc_kill_fg_child(ew_me) BEFORE the clear + return -1 (C gets SIGKILL and, as an orphan, self-reaps at its death);
@@ -9989,10 +10140,12 @@ fn sys_execwait(uptr, ulen, eptr, elen) {
     if (ulen < 0) { spawn_arms_clear(ew_me); return 0 - 1; }
     if (ulen > SPAWN_LINE_MAX) { spawn_arms_clear(ew_me); return 0 - 1; }   # also keeps #43's flag bits out of #37
     if (wq_can_block() == 0) { spawn_arms_clear(ew_me); fg_latch(4, "fg: execwait cannot block here -- refused", 41); return 0 - 1; }
+    var ew_pr = proc_tg(ew_me);                                       # 1.58.0: the child is the PROCESS's, and so is the foreground cell
+    if (proc_fgwait_get(ew_pr) != 0) { spawn_arms_clear(ew_me); return 0 - 1; }   # another thread is already in #37
     var ew_c = spawn_load_child(uptr, ulen, eptr, elen, 1);           # strict; brackets its own staging (INV-FG-5)
     spawn_arms_clear(ew_me);                                          # S2: every #37 return clears the whole arm state
     if (ew_c < 0) { return 0 - 1; }                                   # all launch failures fold to -1 (S2 rule)
-    proc_fgwait_publish(ew_me, ew_c);                                 # INV-FG-2: before c can run (S7: under sched_lock; a kill pending on me marks c)
+    proc_fgwait_publish(ew_pr, ew_c);                                 # INV-FG-2: before c can run (S7: under sched_lock; a kill pending on me marks c)
     pd_audit(proc_get_cr3(ew_c), 4);                                  # tag 4 = execwait#37, just before READY
     execwait_note_first();                                            # 'execwait: first scheduled child' (latched once)
     proc_set_state(ew_c, 1);                                          # READY: unpinned, IF=1 (p+152 = 0x200), any CPU
@@ -10002,14 +10155,16 @@ fn sys_execwait(uptr, ulen, eptr, elen) {
         # 1.57.7 (S7): ew_r == 1 (a kill is pending on me): C gets SIGKILL, then this clear + return -1; B1 ends me at
         # syscall exit and C dies at its own boundary — as my zombie (reaped by my death chain) or, if it outlives me,
         # as an orphan that self-reaps (INV-FG-2 as amended in foreground-exec.md).
-        if (ew_r == 1) { proc_kill_fg_child(ew_me); }
-        proc_fgwait_set(ew_me, 0);
+        if (ew_r == 1) { proc_kill_fg_child(ew_pr); }
+        proc_fgwait_set(ew_pr, 0);
         return 0 - 1;
     }
     execwait_rsp0_check(ew_me);                                       # EXEC_SELFTEST witness; a no-op twin otherwise
+    if (proc_is_child_of(ew_c, ew_pr) == 0) { proc_fgwait_set(ew_pr, 0); return 0 - 1; }   # 1.58.0, a belt: waitpid_peek leaves c to us
     var ew_code = proc_wait_status(ew_c);                             # 1.57.7 (S7, D2): the wait status — the ONE site
     proc_reap_child(ew_c);                                            # under MY CR3 (direct-map walks)
-    proc_fgwait_set(ew_me, 0);                                        # after the reap (INV-FG-2)
+    proc_fgwait_set(ew_pr, 0);                                        # after the reap (INV-FG-2)
+    if (thr_groups != 0) { wq_wake(WK_CHILD | ew_pr); }               # 1.58.0: a sibling in waitpid(any) held off this child: it may have none left
     return ew_code;
 }
 
@@ -10093,7 +10248,12 @@ fn waitpid_poll(me, t) {
 # children; single -> t when it is a dead child of the caller, -2 = alive, -1 = not reapable by the caller (bad pid,
 # itself, or proc_may_reap refuses). It re-runs proc_may_reap on EVERY call, so a target reaped and recycled by
 # somebody else while we waited answers -1 ("not your child"), never a stranger's status.
+# ⛔ 1.58.0 — THE CHILD ANOTHER THREAD IS WAITING FOR IN execwait#37 IS THAT CALL'S TO REAP (proc_fgwait[me] names it), so here it
+# is a live child: -2. Reaped from under #37, its slot could go to a stranger's child before the sleeping thread looked
+# again, and #37 then waited for, reaped, or on its way out KILLED that process. A process with one thread is inside #37 while the cell
+# is set, so nothing changes for it.
 fn waitpid_peek(me, t) {
+    var wp_fg = proc_fgwait_get(me) - 1;
     if (t < 0) {
         var wp_any = 0;
         var wp_i = 0;
@@ -10101,7 +10261,7 @@ fn waitpid_peek(me, t) {
             if (wp_i != me) {
                 if (proc_is_child_of(wp_i, me) == 1) {        # 1.57.7 (S7): epoch-validated
                     wp_any = 1;
-                    if (proc_get_state(wp_i) == 0) { return wp_i; }
+                    if (proc_get_state(wp_i) == 0) { if (wp_i != wp_fg) { return wp_i; } }
                 }
             }
             wp_i = wp_i + 1;
@@ -10112,6 +10272,7 @@ fn waitpid_peek(me, t) {
     if (t >= proc_count) { return 0 - 1; }
     if (t == me) { return 0 - 1; }
     if (proc_may_reap(me, t) == 0) { return 0 - 1; }
+    if (t == wp_fg) { return 0 - 2; }
     if (proc_get_state(t) != 0) { return 0 - 2; }
     return t;
 }
@@ -10123,7 +10284,7 @@ fn waitpid_peek(me, t) {
 # iteration, so no per-CPU fact is kept across the wait (R4). No deadline: a child that never exits keeps its
 # parent waiting (the lifecycle step's SIGKILL is the answer to that, via the signal point).
 fn sys_waitpid_block(t) {
-    var wb_me = proc_current_get();
+    var wb_me = proc_self();                     # 1.58.0: any thread may wait for the process's children
     while (1) {
         var wb_can = wq_can_block();
         var wb_armed = 2;
@@ -10194,8 +10355,19 @@ fn rd5_key(fd) {
 # chan_release_pid (chan_end_open of the peer). A 100 ms backstop deadline re-checks anyway (a writer dropped by a path
 # with no wake costs latency, never a hang). ABORT (S7 boundary D: a SIGKILL's WR_SIGNAL, or a kill pending at the arm)
 # -> -1, which never reaches ring 3 (B1 ends the process); a STOP parks inside wq_signal_point and the loop re-arms.
+# ⭐ 1.58.0 — WHAT fd NAMES, as one word: its type and payloads (a pipe's buffer and end, a channel's endpoint and epoch). A
+# sibling thread can close fd while rd5_wait / wr1_wait sleep, and open something else in its slot; the wait re-reads the
+# slot on every pass, so it would then carry on with a file it was never asked about. Taken before the first sleep, compared
+# after each one: a different answer ends the call with -1 (close#6's row: closing a descriptor ends the waits on it).
+fn fd_ident(fd) {
+    if (fd < 0) { return 0; }
+    if (fd >= 32) { return 0; }
+    var fi_b = vfs_fd_table() + fd * 32;
+    return (ktag(fi_b) << 56) ^ (kpayload(fi_b, 1) << 48) ^ (kpayload(fi_b, 0) << 40) ^ kpayload(fi_b, 2);
+}
 fn rd5_wait(fd, buf, n) {
     if (wq_can_block() == 0) { return 0 - 2; }
+    var wi = fd_ident(fd);
     while (1 == 1) {
         var wk = rd5_key(fd);
         if (wk != 0) {
@@ -10208,6 +10380,7 @@ fn rd5_wait(fd, buf, n) {
                 else { if (wq_sleep() == WR_SIGNAL) { if (wq_signal_point() == 1) { return 0 - 1; } } }
             }
         }
+        if (thr_groups != 0) { if (fd_ident(fd) != wi) { return 0 - 1; } }
         var wr = rd5_once(fd, buf, n);
         if (wr != 0 - 2) { return wr; }
     }
@@ -10236,6 +10409,7 @@ fn wr1_key(fd, need) {
 fn wr1_wait(fd, buf, n, done) {
     if (pipe_wbuf(fd) == 0) { return done; }                            # a device / file / socket short write: as-is
     if (wq_can_block() == 0) { return done; }
+    var wi = fd_ident(fd);
     while (done < n) {
         var need = 1;
         if (n <= PIPE_BUF) { need = n - done; }
@@ -10250,6 +10424,7 @@ fn wr1_wait(fd, buf, n, done) {
                 else { if (wq_sleep() == WR_SIGNAL) { if (wq_signal_point() == 1) { return 0 - 1; } } }
             }
         }
+        if (thr_groups != 0) { if (fd_ident(fd) != wi) { if (done > 0) { return done; } return 0 - 1; } }
         var wp = pipe_wbuf(fd);
         if (wp == 0) { return done; }
         var wn = pipe_write_n(wp, buf + done, n - done, need);
@@ -10318,7 +10493,7 @@ fn snd_write_held(buf, frames, n0) {
 }
 # The waiting form: copy what fits, and BLOCK (WK_SND) until the DAC frees ring space. The cap is the held loop's
 # (frames / 480 + 300 ticks), in µs on sched_clock_us. Returns the frames written (< frames at the cap or on a signal).
-fn snd_write_waiting(buf, frames) {
+fn snd_write_waiting(slot, buf, frames) {
     var ww_n = 0;
     var ww_dl = wq_deadline_after_us((frames / 480 + 300) * 10000);             # the old tick cap, in µs
     while (1 == 1) {
@@ -10338,6 +10513,8 @@ fn snd_write_waiting(buf, frames) {
         if ((16384 - (snd_appl - snd_hw_frames) - 1) > 0) { wq_cancel(); continue; }   # the re-check AFTER the arm
         var ww_r = wq_sleep();
         if (ww_r == WR_SIGNAL) { if (wq_signal_point() == 1) { break; } }
+        # 1.58.0: another thread may have closed the slot, and another process opened it: the ring is not ours to fill then
+        if (load64(&snd_slot_used + slot * 8) == 0 || load64(&snd_slot_pid + slot * 8) != proc_self()) { break; }
     }
     return ww_n;
 }
@@ -10393,8 +10570,14 @@ fn uptime_ms_now() {
 # net_tcp.cyr's tcp_ep_events.
 # The instance (a VFS_EPOLL fd): payload[0] = the watch count, [1] = the capacity (8 at #19; ONE growth to
 # EP_WATCH_MAX at the 9th watch), [2] = the list — 16-byte entries {u64 word0 = target | events << 32; u64 data}:
-#   target  0..31 = a VFS fd of the caller (signalfd / timerfd / VFS_SOCK / 1.57.18 VFS_CHAN) · EP_TCP | id = a TCP conn or listener id
-#           0..7 (the ids #47 / #56 / #57 return — ring-3 sockets are not VFS fds, #57's row says why)
+#   target  0..31 = a VFS fd of the caller (signalfd / timerfd / VFS_SOCK / 1.57.18 VFS_CHAN / 1.58.0 either end of a
+#           VFS_PIPE) · EP_TCP | id = a TCP conn or listener id 0..7 (the ids #47 / #56 / #57 return — ring-3 sockets are
+#           not VFS fds, #57's row says why) · EP_KEYS = the raw key ring (1.58.0): EPOLLIN = kbscan#42 would return keys
+# ⛔ THE CONSOLE FD IS STILL REFUSED (op 3 -> -1). Its read is a LINE, and no line exists before a reader comes: the
+# reader takes the scancodes, edits and echoes them (kbd_read_line_waiting), so the kernel cannot say "a line is ready"
+# (Linux can: n_tty edits at interrupt time and n_tty_poll asks canon_head), and "a key came" would send a blocking read
+# to wait for Enter. agnos has no raw console read either. A program that wants LINES beside other events watches EP_KEYS
+# and answers each event with the non-blocking read#5 (a4 != 0): it echoes, edits, and returns the line when it is whole.
 #   events  0 = a LEGACY op-1 entry: EPOLLIN, reported as mask 1 — exactly the 1.41-1.57.16 poll · EP_EV_SET | the
 #           EPOLLIN / EPOLLOUT / EPOLLRDHUP interest of an op-3 entry (EPOLLERR / EPOLLHUP are always reported)
 #   data    the target as given (reported in the event record, as the legacy entry always did)
@@ -10403,6 +10586,7 @@ fn uptime_ms_now() {
 # process's table, and the growth below for the list it leaves).
 var EP_WATCH_MAX = 128;           # 128 x 16 B = 2048 B, exactly the heap's 2048 class (was 8 x 16 B = 128 B)
 var EP_TCP = 0x10000;             # op-3 target tag: EP_TCP | a TCP conn / listener id 0..7
+var EP_KEYS = 0x20000;            # op-3 target (1.58.0): the raw key ring kbscan#42 drains
 var EP_EV_SET = 0x40000000;       # the events-field marker of an op-3 entry (never a Linux bit we report)
 var EPW_TIMED = 0x100000000;      # epoll_wait `max` bit 32: a4 is the timeout in ms (-1 forever, 0 poll)
 var EP_TMO_MAX_MS = 0x7FFFFFFF;   # Linux's int timeout ceiling (~24.8 days); the µs product cannot overflow
@@ -10412,6 +10596,29 @@ fn ep_cap(cp_eb) {
     var cp_c = kpayload(cp_eb, 1);
     if (cp_c < 8) { return 8; }
     return cp_c;
+}
+# ⭐ 1.58.0 — epoll_wait#21's readiness of the pipe end in fd slot `base` (ep_scan, which re-reads the slot every pass:
+# the watch holds no reference, and the slot it reads is itself what keeps the buffer alive). Prior art: Linux pipe_poll
+# (EPOLLIN while the pipe is not empty, EPOLLHUP with no writer; EPOLLOUT while it is not full, EPOLLERR with no reader);
+# FreeBSD pipe_poll also reports POLLIN at EOF and wants PIPE_BUF bytes free before POLLOUT. Here:
+#   read end    EPOLLIN = bytes in the ring, or no writer left (read#5 answers 0) · EPOLLHUP = no writer left
+#   write end   EPOLLOUT = a PIPE_BUF write lands whole, or no reader left (write#1 answers -1) · EPOLLERR = no reader left
+# Loads only. The cursor the OTHER side moves is loaded last, so "empty" and "full" were true at the second load; the wake
+# that follows any later change is after its store (pipe_read / pipe_write_n / vfs_close_inner / proc_death_finish).
+fn pipe_ep_events(base) {
+    var ev_p = kpayload(base, 2);
+    if (ev_p == 0) { return 0; }
+    if (kpayload(base, 1) == 0) {
+        var ev_r = 0;
+        if (pipe_writers_open(ev_p) == 0) { ev_r = EPOLLIN | EPOLLHUP; }     # BEFORE the ring: a last write, then close
+        var ev_t = load64(ev_p + 8);
+        if (load64(ev_p) != ev_t) { ev_r = ev_r | EPOLLIN; }
+        return ev_r;
+    }
+    if (pipe_ends_open(ev_p, 0) == 0) { return EPOLLOUT | EPOLLERR; }
+    var ev_h = load64(ev_p);
+    if ((PIPE_RING - (ev_h - load64(ev_p + 8))) >= PIPE_BUF) { return EPOLLOUT; }
+    return 0;
 }
 # Grow the instance's list 8 -> EP_WATCH_MAX (one step). 0 = grown, -1 = already at the limit or no memory.
 fn ep_grow(gr_eb) {
@@ -10446,10 +10653,10 @@ fn ep_ctl_set(cs_eb, cs_tg, cs_ev) {
             # of the owner), so an inherited inert claim cannot watch someone else's channel. ep_scan re-derives it.
             if (cs_t == VFS_CHAN) {
                 if (chan_auth(cs_b) < 0) { return 0 - 1; }
-            } elif (cs_t != VFS_SIGNALFD && cs_t != VFS_TIMERFD && cs_t != VFS_SOCK) { return 0 - 1; }
+            } elif (cs_t != VFS_SIGNALFD && cs_t != VFS_TIMERFD && cs_t != VFS_SOCK && cs_t != VFS_PIPE) { return 0 - 1; }
         } elif (cs_tg >= EP_TCP && cs_tg < EP_TCP + 8) {         # an exact range: no high bit may reach word0
             if (tcp_auth(cs_tg - EP_TCP) < 0) { return 0 - 1; }
-        } else {
+        } elif (cs_tg != EP_KEYS) {
             return 0 - 1;
         }
     }
@@ -10484,22 +10691,25 @@ fn ep_ctl_set(cs_eb, cs_tg, cs_ev) {
     store64(cs_wl + cs_j * 16, cs_tg | ((EP_EV_SET | cs_in) << 32));
     store64(cs_wl + cs_j * 16 + 8, cs_tg);
     kpayload_set(cs_eb, 0, cs_j + 1);
+    ep_wake_group();                                    # 1.58.0: a sibling asleep in epoll_wait#21 re-scans the new list (Linux ep_insert's wake)
     return 0;
 }
 # ONE pass over `sc_wc` watches at `sc_wl`. `sc_mode` 1: write up to `sc_max` ready records ({u32 mask; u64 data},
 # 12 B — user memory the arm validated; AC is set in syscall context, and after a wq_sleep the switch restored the
 # slot's CR3 and RFLAGS.AC) and return how many were written. `sc_mode` 0: the side-effect-free PROBE — the re-check
 # after the arm: 1 at the first ready watch, else 0; it writes nothing. `sc_out` (16 B, or 0): +0 the TCP slots the
-# watches name (bits 0..7) and, 1.57.18, the channel endpoints (bits EP_CHAN_SHIFT + e) — the WK_EPOLL key bits, +8 the
-# earliest not-yet-due timerfd deadline on sched_clock_us (0 = none).
+# watches name (bits 0..7), 1.57.18 the channel endpoints (bits EP_CHAN_SHIFT + e) and 1.58.0 the key ring and the pipes
+# (EP_KEYS_BIT, ep_pipe_bit) — the WK_EPOLL key bits, +8 the earliest not-yet-due timerfd deadline on sched_clock_us
+# (0 = none).
 # Mode 1 also runs net_poll ONCE, at the first socket watch (the legacy scan's tcp_readable polled per socket watch);
-# the probe never does (nothing but loads and the readiness locks after an arm).
+# the probe never does (nothing but loads and the readiness locks after an arm). The key ring likewise: mode 1 asks
+# kb_has_key (it drains the xHCI ring, as kbscan#42 does), the probe only looks at the ring (kbd_ring_nonempty).
 fn ep_scan(sc_wl, sc_wc, sc_evp, sc_max, sc_out, sc_mode) {
     var sc_poll = sc_mode;
     var sc_n = 0;
     var sc_bits = 0;
     var sc_tdl = 0;
-    var sc_me = proc_current_get();
+    var sc_me = proc_self();
     var sc_tab = vfs_fd_table();
     var sc_i = 0;
     while (sc_i < sc_wc) {
@@ -10516,7 +10726,7 @@ fn ep_scan(sc_wl, sc_wc, sc_evp, sc_max, sc_out, sc_mode) {
                 var sc_nf = kpayload(sc_b, 1);
                 if (timer_ticks >= sc_nf) {
                     sc_r = EPOLLIN;
-                } else {
+                } elif (sc_nf != TFD_NEVER) {              # a one-shot already read has no deadline
                     var sc_d = sched_clock_us() + (sc_nf - timer_ticks) * 10000;
                     if (sc_tdl == 0 || sc_d < sc_tdl) { sc_tdl = sc_d; }
                 }
@@ -10534,6 +10744,9 @@ fn ep_scan(sc_wl, sc_wc, sc_evp, sc_max, sc_out, sc_mode) {
                     sc_bits = sc_bits | (1 << (EP_CHAN_SHIFT + sc_ce));
                     sc_r = chan_ep_events(sc_ce);
                 }
+            } elif (sc_t == VFS_PIPE) {                   # 1.58.0: whichever pipe the slot names NOW
+                sc_bits = sc_bits | ep_pipe_bit(kpayload(sc_b, 2));
+                sc_r = pipe_ep_events(sc_b);
             }
         } elif ((sc_tg & 0xFFFFFF00) == EP_TCP) {
             var sc_id = sc_tg & 0xFF;
@@ -10542,6 +10755,10 @@ fn ep_scan(sc_wl, sc_wc, sc_evp, sc_max, sc_out, sc_mode) {
                 if (sc_poll == 1) { net_poll(); sc_poll = 0; }
                 sc_r = tcp_ep_events(sc_id, tcp_caller_tag());
             }
+        } elif (sc_tg == EP_KEYS) {
+            sc_bits = sc_bits | EP_KEYS_BIT;
+            if (sc_mode == 1) { if (kb_has_key() == 1) { sc_r = EPOLLIN; } }
+            elif (kbd_ring_nonempty() == 1) { sc_r = EPOLLIN; }
         }
         var sc_rep = 0;
         if (sc_ev == 0) {
@@ -10567,7 +10784,7 @@ fn ep_scan(sc_wl, sc_wc, sc_evp, sc_max, sc_out, sc_mode) {
 }
 # 1 when a signal POSTED to `si_p` during its wait should end it with -4: not blocked by sigprocmask#17, not SIGCONT.
 fn ep_sig_intr(si_p) {
-    var si_m = load64(&ep_signew + si_p * 8) & (0 - 1 - load64(&proc_sigmask + si_p * 8)) & (0 - 1 - EP_NOINTR);
+    var si_m = load64(&ep_signew + si_p * 8) & (0 - 1 - load64(&proc_sigmask + proc_tg(si_p) * 8)) & (0 - 1 - EP_NOINTR);
     if (si_m != 0) { return 1; }
     return 0;
 }
@@ -10598,6 +10815,7 @@ fn ep_wait(wt_eb, wt_evp, wt_max, wt_tmo) {
     }
     var wt_r = 0;
     while (1) {
+        if (ktag(wt_eb) != VFS_EPOLL) { wt_r = 0 - 1; break; }   # 1.58.0: a sibling closed the instance while we slept (its slot may be another file)
         var wt_n = ep_scan(kpayload(wt_eb, 2), kpayload(wt_eb, 0), wt_evp, wt_max, &wt_out, 1);
         if (wt_n != 0) { wt_r = wt_n; break; }
         if (wt_blk == 0) { wt_r = 0; break; }
@@ -10609,8 +10827,9 @@ fn ep_wait(wt_eb, wt_evp, wt_max, wt_tmo) {
             if (wt_sdl == 0 || wt_tdl < wt_sdl) { wt_sdl = wt_tdl; }
         }
         var wt_f = kbd_irq_save();
-        # bits 0..7 the TCP slots watched, 8..39 the channel endpoints (1.57.18, EP_CHAN_SHIFT) — wq_wake_anybit's match
-        var wt_a = wq_arm(WK_EPOLL | (load64(&wt_out) & 0xFFFFFFFFFF), wt_sdl);
+        # bits 0..7 the TCP slots watched, 8..39 the channel endpoints (1.57.18, EP_CHAN_SHIFT), 40 the key ring, 41..55
+        # the pipes (1.58.0) — wq_wake_anybit's match
+        var wt_a = wq_arm(WK_EPOLL | (load64(&wt_out) & 0x00FFFFFFFFFFFFFF), wt_sdl);
         if (wt_a == 2) { kbd_irq_restore(wt_f); wt_r = 0; break; }
         if (wt_a == 1) {
             kbd_irq_restore(wt_f);
@@ -10650,7 +10869,7 @@ fn chan_op_sys(arg1, arg2, arg3) {
     # nothing about that. §9.9 makes it a kill criterion.
     if (arg1 == CH_CAPS) {
         if (arg3 < 16) { stack_canary_check(canary); return 0 - CH_E_OUTBUF; }
-        if (is_user_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - CH_E_OUTBUF; }
+        if (is_user_wr_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - CH_E_OUTBUF; }
         if (chan_region_kva == 0) { stack_canary_check(canary); return 0 - CH_E_NOREGION; }
         store32(arg2 + 0, CH_OP_SUPPORTED);
         store32(arg2 + 4, CHAN_REGION_PAGES);
@@ -10664,19 +10883,7 @@ fn chan_op_sys(arg1, arg2, arg3) {
     # keystroke on it" cannot be reproduced here.
     if (arg1 == CH_MINT) {
         if (chan_region_kva == 0) { stack_canary_check(canary); return 0 - CH_E_NOREGION; }
-        if (is_user_range(arg2, 16) == 0) { stack_canary_check(canary); return 0 - CH_E_ARG; }
-        var c = 0;
-        var found = 0 - 1;
-        while (c < 16) {
-            if (load64(&chan_end_open + (c * 2) * 8) == 0) {
-                if (load64(&chan_end_open + (c * 2 + 1) * 8) == 0) { found = c; c = 16; }
-                else { c = c + 1; }
-            }
-            else { c = c + 1; }
-        }
-        if (found < 0) { stack_canary_check(canary); return 0 - CH_E_FULL; }
-        var ea = found * 2;
-        var eb = ea + 1;
+        if (is_user_wr_range(arg2, 16) == 0) { stack_canary_check(canary); return 0 - CH_E_ARG; }
         # ⛔ TAG THE FIRST FD BEFORE ALLOCATING THE SECOND. `vfs_alloc` FINDS a free slot; it does
         # not CLAIM one — the slot only stops being free once `ktag_set` writes a non-FREE tag. Two
         # back-to-back allocs therefore return the SAME fd, and a channel minted onto one fd is a
@@ -10690,14 +10897,37 @@ fn chan_op_sys(arg1, arg2, arg3) {
         if (fb < 0) { vfs_close(fa); stack_canary_check(canary); return 0 - CH_E_FULL; }
         var bb = vfs_fd_table() + fb * 32;
         ktag_set(bb, VFS_CHAN);
-        var me = proc_current_get();
+        var me = proc_self();
         var mye = proc_epoch_get(me);
         # ⭐ 1.57.18: the epoch bump and the cursor / page reset run under chan_lock, so a writer or reader whose
         # claim named the previous incarnation either finished its copy before the reset or sees the new epoch
         # under the same lock and refuses (chan_queue / chan_queue_bp / chan_deliver re-check `cep`).
         chan_spin_lock();
+        # ⛔ 1.58.0 — THE FREE CHANNEL IS FOUND AND TAKEN IN ONE HOLD. The search ran before the lock, so two processes
+        # minting at once took the same channel; and each fd's claim was stamped from the GLOBAL counter after the unlock,
+        # so any concurrent mint left the other's two fds naming an epoch their channel never had: CH_MINT answered 0 and
+        # every op on them -CH_E_BADFD. The stamp is this mint's own number now (`cme`).
+        var c = 0;
+        var found = 0 - 1;
+        while (c < 16) {
+            if (load64(&chan_end_open + (c * 2) * 8) == 0) {
+                if (load64(&chan_end_open + (c * 2 + 1) * 8) == 0) { found = c; c = 16; }
+                else { c = c + 1; }
+            }
+            else { c = c + 1; }
+        }
+        if (found < 0) {
+            chan_spin_unlock();
+            ktag_clear(ba, 32);
+            ktag_clear(bb, 32);
+            stack_canary_check(canary);
+            return 0 - CH_E_FULL;
+        }
+        var ea = found * 2;
+        var eb = ea + 1;
         chan_epoch_next = chan_epoch_next + 1;
-        store64(&chan_epoch + found * 8, chan_epoch_next);
+        var cme = chan_epoch_next;
+        store64(&chan_epoch + found * 8, cme);
         var z = 0;
         while (z < 2) {
             var ee = ea + z;
@@ -10714,10 +10944,10 @@ fn chan_op_sys(arg1, arg2, arg3) {
         chan_spin_unlock();
         ep_wake_chan(3 << ea);               # 1.57.18: a watch on an fd that now names this channel re-scans
         kpayload_set(ba, 0, ea);
-        kpayload_set(ba, 1, chan_epoch_next);
+        kpayload_set(ba, 1, cme);
         kpayload_set(ba, 2, 0);
         kpayload_set(bb, 0, eb);
-        kpayload_set(bb, 1, chan_epoch_next);
+        kpayload_set(bb, 1, cme);
         kpayload_set(bb, 2, 0);
         store64(arg2 + 0, fa);
         store64(arg2 + 8, fb);
@@ -10777,7 +11007,7 @@ fn chan_op_sys(arg1, arg2, arg3) {
         # already names ("you can only endow what you currently own"); the PTY arm would have
         # quietly widened it from a use-right into a transfer-right.
         var nme = proc_current_get();
-        if (load64(&chan_end_owner + ne * 8) != nme) {
+        if (load64(&chan_end_owner + ne * 8) != proc_tg(nme)) {
             stack_canary_check(canary); return 0 - CH_E_BADFD;
         }
         var tfd = chan_endow_pick_fd(nme);
@@ -10803,18 +11033,21 @@ fn chan_op_sys(arg1, arg2, arg3) {
         var cb = vfs_fd_table() + arg2 * 32;
         var ce = chan_auth(cb);
         if (ce < 0) { stack_canary_check(canary); return 0 - CH_E_BADFD; }
+        # ⛔ 1.58.0 — ONLY THE OWNER CLOSES THE ENDPOINT. chan_auth also answers yes to a PTY descendant of the owner (the
+        # use-right CH_ENDOW and CH_WINSZ_SET already refuse to treat as ownership), so any program run inside a terminal
+        # could CH_CLOSE fd 0 and take the terminal from the shell that owns it. A descendant gives up its own fd: close#6.
+        if (load64(&chan_end_owner + ce * 8) != proc_self()) {
+            vfs_close(arg2);
+            stack_canary_check(canary);
+            return 0;
+        }
         # ⭐ 1.57.6: closing the endpoint the CALLER has armed for endowment disarms that arm — a
         # closed endpoint can be re-minted to somebody else, and the arm must not follow the number.
         # (Placement also re-checks owner + epoch; this makes the common case refuse nothing at all.)
         if (endow_arm_get(proc_current_get()) == ce) { endow_disarm(proc_current_get()); }
-        store64(&chan_end_open + ce * 8, 0);
-        store64(&chan_end_pty + ce * 8, 0);
-        store64(&chan_winsz + ce * 8, 0);            # 1.57.17: the window size dies with the endpoint
-        store64(&chan_end_owner + ce * 8, 0);
-        store64(&chan_end_oepoch + ce * 8, 0);
         # 1.57.8: the peer's blocked read sees PEER GONE (EOF). 1.57.18: the whole channel — the peer's blocked
         # writers too (-1 / partial), this end's other holders, and both ends' epoll_wait#21 watchers (EPOLLHUP).
-        chan_wake_all(ce);
+        chan_end_close(ce);
         vfs_close(arg2);
         stack_canary_check(canary);
         return 0;
@@ -10834,7 +11067,7 @@ fn chan_op_sys(arg1, arg2, arg3) {
         if (arg2 >= 32) { stack_canary_check(canary); return 0 - CH_E_BADFD; }
         var zse = chan_auth(vfs_fd_table() + arg2 * 32);
         if (zse < 0) { stack_canary_check(canary); return 0 - CH_E_BADFD; }
-        var zme = proc_current_get();
+        var zme = proc_self();
         if (load64(&chan_end_owner + zse * 8) != zme) { stack_canary_check(canary); return 0 - CH_E_BADFD; }
         if (load64(&chan_end_pty + zse * 8) != 0) { stack_canary_check(canary); return 0 - CH_E_BADFD; }
         var zpe = zse ^ 1;
@@ -11020,7 +11253,7 @@ fn blit_sys(arg1, arg2, arg3) {
     # present#84 ONCE when the whole frame is composited. Without this, N windows = N flips = the compositor
     # sees partial composites. The back buffer is NOT swapped until the present, so deferred blits accumulate.
     if ((bl_dstxy & 0x10000000000) == 0) {
-        gpu_blit_present(proc_current_get());
+        gpu_blit_present(proc_self());
     }
     stack_canary_check(canary);
     return 0;
@@ -11075,7 +11308,7 @@ fn proclist_sys(arg1, arg2, arg3) {
     # PROCESS COUNT, not by arg2, so the spill is up to the whole process table written past the
     # user ceiling — and unlike #81 the contents are kernel-side records, which makes the same
     # bug a disclosure primitive as well as a write. See is_user_array above.
-    if (is_user_array(arg1, arg2, 64) == 0) { stack_canary_check(canary); return 0 - 1; }
+    if (is_user_wr_array(arg1, arg2, 64) == 0) { stack_canary_check(canary); return 0 - 1; }
 
     if (proclist_called == 0) {
         proclist_called = 1;
@@ -11094,10 +11327,12 @@ fn proclist_sys(arg1, arg2, arg3) {
     preempt_disable();
     var pl_n = 0;
     var pl_i = 0;
-    while (pl_i < 16) {
-        if (pl_n >= arg2) { pl_i = 16; }
+    while (pl_i < PROC_MAX) {
+        if (pl_n >= arg2) { pl_i = PROC_MAX; }
         else {
             var pl_st = load64(&proc_table + pl_i * 176 + 8);
+            if (tg_is_multi(pl_i) == 1) { if (load64(&thr_gone + pl_i * 8) != 0) { if (lc_done(pl_i) == 0) { pl_st = 1; } } }   # 1.58.0: its first thread ended, others run
+            if (proc_is_thread(pl_i) == 1) { pl_st = 0; }     # 1.58.0: a record is a PROCESS
             # ⭐ 1.57.7 (S7): an exited, UNREAPED child is listed as state 7 (report-only; the table cell stays 0),
             # with its name, ppid and final ticks; RSS 0 (it no longer runs).
             if (pl_st == 0) { if (proc_is_zombie(pl_i) == 1) { pl_st = PROC_ZOMBIE_REPORT; } }
@@ -11178,7 +11413,7 @@ fn sysinfo_sys(arg1, arg2, arg3) {
     if (arg2 >= 104) { si_len = 104; }
     if (arg2 >= 200) { si_len = 200; }
     if (arg2 >= 208) { si_len = 208; }
-    if (is_user_range(arg1, si_len) == 0) { stack_canary_check(canary); return 0 - 1; }
+    if (is_user_wr_range(arg1, si_len) == 0) { stack_canary_check(canary); return 0 - 1; }
     store64(arg1 +  0, timer_ticks / 100);            # uptime seconds (100 Hz)
     store64(arg1 +  8, pmm_total * 4096);             # total RAM bytes (4 KB pages)
     store64(arg1 + 16, pmm_free_count() * 4096);      # free RAM bytes
@@ -11340,7 +11575,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (w1 >= 0) { if (w1 < arg3) { if (ksyscall_a4_get() == 0) { w1 = wr1_wait(arg1, arg2, arg3, w1); } } }
         return w1;
     }
-    if (num == 2) { return proc_current_get(); }   # getpid() -> pid
+    if (num == 2) { return proc_self(); }   # getpid() -> pid
     if (num == 3) {
         # spawn(elf_addr, elf_size) — load an in-memory ELF + create a user process.
         # Returns new pid or -1. 1.41.5: the ELF image is a USER buffer — validate
@@ -11370,10 +11605,10 @@ fn ksyscall(num, arg1, arg2, arg3) {
         cr3_load(0x1000);
         var new_pid = elf_load(sp_dst, arg2);
         cr3_load(sp_caller_cr3);
-        if (new_pid >= 0) {
-            # Mark as ready; will be scheduled on next timer tick
-            proc_set_state(new_pid, 1);
-        }
+        # ⛔ 1.58.0 — elf_load PUBLISHED IT READY; nothing here may store its state again. This arm did (`proc_set_state(
+        # new_pid, 1)`, from before 1.46.x moved the publish into the loader), so with another CPU awake a child that was
+        # already RUNNING was marked READY under itself, and one that had already exited came back from the dead: state 0 -> 1,
+        # its parent's waitpid never answering.
         # A failed load may have stopped before proc_create_user placed the endowment; a successful one
         # already consumed it. Either way it is spent (1.57.6).
         endow_disarm(proc_current_get());
@@ -11397,7 +11632,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
                 return sys_waitpid_block(wb_t);
             }
         }
-        return waitpid_poll(proc_current_get(), arg1);
+        return waitpid_poll(proc_self(), arg1);
     }
     if (num == 5) {
         # read(fd=arg1, buf=arg2, len=arg3)
@@ -11406,7 +11641,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # buffer can no longer drive a fixed-size store past the validated range).
         if (arg3 < 0) { return 0 - 1; }
         if (arg3 > 0) {
-            if (is_user_range(arg2, arg3) == 0) { return 0 - 1; }
+            if (is_user_wr_range(arg2, arg3) == 0) { return 0 - 1; }
         }
         # 1.41.1: fd 0 = line-disciplined keyboard stdin. Other fds keep the vfs_read path.
         # 1.44.x: a4=r10 (ksyscall_a4) != 0 selects the NON-BLOCKING cooked-line read — returns
@@ -11476,27 +11711,8 @@ fn ksyscall(num, arg1, arg2, arg3) {
             return ofd7;
         }
         if (be7 == FS_FAT || be7 == FS_EXFAT) {
-            var roff = op_path + vfs_mnt_reloff;
-            var rlen = op_len - vfs_mnt_reloff;
-            # 1.57.20: opened for writing on the write-guarded boot ESP — refused HERE (Linux: EROFS), not at close#6.
-            if (be7 == FS_FAT && (arg3 & 0x3) != 0) { if (fat_write_refused() == 1) { return 0 - 1; } }
-            # AO_CREAT. ⛔⛔ THE DISCARDED RETURN IS DELIBERATE WITHOUT AO_EXCL, AND CONSUMING IT
-            # UNCONDITIONALLY WOULD BREAK `touch`. `fatfs_create` and `exfat_create` both return -1 for a
-            # name that ALREADY EXISTS, and `touch <existing-file>` on a FAT volume must still succeed and
-            # open it — so that -1 is thrown away on purpose here. ⭐ With `AO_EXCL` the very same -1 IS
-            # the answer the caller asked for, so the flag is what selects whether we look at it. That is
-            # why FAT/exFAT can honour AO_EXCL at all without a second lookup: the create path already
-            # distinguishes the case, it just had no way to report it. (1.56.56)
-            if ((arg3 & 0x100) != 0) {
-                var cr7 = vfs_create_on(be7, roff, rlen);
-                if ((arg3 & 0x2000) != 0) { if (cr7 < 0) { return 0 - 1; } }
-            }
-            # 1.41.7: write-access (AO_WRONLY/AO_RDWR, low 2 bits) → a write-back
-            # fd that buffers content + flushes the whole file via vfs_write_on at
-            # close, so agnsh can write a FAT/exFAT data partition. Else a read
-            # memfile. AO_TRUNC is implicit (whole-file replace); AO_APPEND TODO.
-            if ((arg3 & 0x3) != 0) { return vfs_sec_wfile_open(be7, roff, rlen); }
-            return vfs_open_on(be7, roff, rlen);
+            var roff = vfs_sec_reloff(be7, op_path, op_len);
+            return sys_open_sec(be7, op_path + roff, op_len - roff, arg3);
         }
         if (be7 == FS_ZFS) {
             # 1.57.11 — ZFS (core/zfs.cyr): a VFS_ZFS_FILE fd (streams any size, lseek#58 works) or, with
@@ -11538,7 +11754,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
             fs_spin_unlock();
             return zm9;
         }
-        if (be9 == FS_FAT || be9 == FS_EXFAT) { return vfs_mkdir_on(be9, arg1 + vfs_mnt_reloff, arg2 - vfs_mnt_reloff); }
+        if (be9 == FS_FAT || be9 == FS_EXFAT) { var so9 = vfs_sec_reloff(be9, arg1, arg2); return vfs_mkdir_on(be9, arg1 + so9, arg2 - so9); }
         if (be9 == FS_EXT2) {
             # SMP sub-bite 5 (fs_lock): ext2 mkdir touches dir/bitmap/bgdt scratch +
             # jbd2 tx. vfs_ext2_parent + ext2_mkdir are leaves → one acquire, no nest.
@@ -11570,7 +11786,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
             fs_spin_unlock();
             return zd10;
         }
-        if (be10 == FS_FAT || be10 == FS_EXFAT) { return vfs_rmdir_on(be10, arg1 + vfs_mnt_reloff, arg2 - vfs_mnt_reloff); }
+        if (be10 == FS_FAT || be10 == FS_EXFAT) { var so10 = vfs_sec_reloff(be10, arg1, arg2); return vfs_rmdir_on(be10, arg1 + so10, arg2 - so10); }
         if (be10 == FS_EXT2) {
             # SMP sub-bite 5 (fs_lock): ext2_rmdir (calls ext2_truncate_zero internally,
             # which is NOT independently locked → no nest). One acquire around the arm.
@@ -11666,7 +11882,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (kl_flags != 0) { if (kl_flags != KILL_TREE) { return 0 - 1; } }
         var kl_sig = arg2 & 0xFF;
         if (kl_sig >= 64) { return 0 - 1; }
-        var kl_me = proc_current_get();                      # ONE LAPIC read
+        var kl_me = proc_self();                              # ONE LAPIC read
         if (proc_may_signal(kl_me, arg1) == 0) { return 0 - 1; }
         if (kl_sig == 0) { return 0; }                       # D3: a probe — authorization only, NO bit
         return proc_signal_deliver(kl_me, arg1, kl_sig, kl_flags);
@@ -11677,14 +11893,14 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # (load64(arg2) / store64(arg3) below). 1.41.5: range not bare ptr.
         if (is_user_range(arg2, 8) == 0) { return 0 - 1; }
         if (arg3 != 0) {
-            if (is_user_range(arg3, 8) == 0) { return 0 - 1; }
+            if (is_user_wr_range(arg3, 8) == 0) { return 0 - 1; }
         }
-        var old_mask = load64(&proc_sigmask + proc_current_get() * 8);
+        var old_mask = load64(&proc_sigmask + proc_self() * 8);
         if (arg3 != 0) { store64(arg3, old_mask); }
         var new_bits = load64(arg2);
         if (arg1 == 0) { new_bits = old_mask | new_bits; }
         if (arg1 == 1) { new_bits = old_mask & (0 - 1 - new_bits); }
-        store64(&proc_sigmask + proc_current_get() * 8, new_bits);
+        store64(&proc_sigmask + proc_self() * 8, new_bits);
         return 0;
     }
     if (num == 18) {
@@ -11745,6 +11961,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
             store64(wl + wc * 16, arg3);
             store64(wl + wc * 16 + 8, arg3);
             kpayload_set(ebase, 0, wc + 1);
+            ep_wake_group();                                # 1.58.0: a sibling asleep in #21 scans the new list, as after op 3
         }
         if (arg2 == 2) {
             # EPOLL_CTL_DEL — current impl clears ALL watches (not just arg3). (1.57.17: op 3 with a4 = 0 deletes one.)
@@ -11777,7 +11994,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (arg3 > EP_WATCH_MAX) { arg3 = EP_WATCH_MAX; }   # 1.57.17: was 16
         # 1.41.5: validate the events buffer for the bytes actually written (each
         # event record is 12 bytes, up to arg3 of them) — not a single ptr.
-        if (is_user_range(arg2, arg3 * 12) == 0) { return 0 - 1; }
+        if (is_user_wr_range(arg2, arg3 * 12) == 0) { return 0 - 1; }
         var ebase = vfs_fd_table() + arg1 * 32;
         # 1.41.5: epfd must be a real epoll instance, else wl/wc below are a
         # foreign fd's payload — wl used as a base address gives arbitrary
@@ -11811,14 +12028,24 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (ktag(tbase) != VFS_TIMERFD) { return 0 - 1; }
         var int_sec = load64(arg3);
         var init_sec = load64(arg3 + 16);
+        # ⛔ 1.58.0 — A TIME THE CLOCK CANNOT COUNT. `sec * 100` ticks, and epoll_wait#21's deadline `ticks * 10000` µs, were
+        # multiplied as given: 10^13 s ahead wrapped the deadline NEGATIVE, so a wait on that timerfd armed, found its
+        # deadline passed, cancelled and went round again without ever sleeping — in a syscall, IF=0: the CPU was gone, and
+        # at -smp 1 the box. Negative is refused (Linux EINVAL); anything past 10^10 s (317 years) means 10^10 s (Linux
+        # saturates at KTIME_MAX), whose products are exact.
+        if (int_sec < 0) { return 0 - 1; }
+        if (init_sec < 0) { return 0 - 1; }
+        if (int_sec > 10000000000) { int_sec = 10000000000; }
+        if (init_sec > 10000000000) { init_sec = 10000000000; }
         kpayload_set(tbase, 0, int_sec * 100);            # interval
         kpayload_set(tbase, 1, timer_ticks + init_sec * 100);   # next_fire
+        ep_wake_group();                                  # 1.58.0: a sibling asleep in #21 took its deadline from the old time
         return 0;
     }
     if (num == 25) {
         # pipe(fds_ptr=arg1)
         # Security: validate userspace pointer for 2x u64
-        if (is_user_range(arg1, 16) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, 16) == 0) { stack_canary_check(canary); return 0 - 1; }
         stack_canary_check(canary);
         return vfs_create_pipe(arg1);
     }
@@ -11828,8 +12055,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # own progress in the same CMOS slot the kernel uses for kernel-side
         # checkpoints (0x01..0x1F kernel, 0x20+ ring-3 transitions, 0x30+
         # userspace). Read back via scripts/read-boot-log.sh after a stall.
-        outb(0x70, 0x50);
-        outb(0x71, arg1 & 0xFF);
+        cmos_write(0x50, arg1);              # 1.58.0: under the RTC lock (net_rtc.cyr)
         stack_canary_check(canary);
         return 0;
     }
@@ -11853,7 +12079,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (arg1 < 0) { stack_canary_check(canary); return 0 - 1; }
         if (arg1 >= 32) { stack_canary_check(canary); return 0 - 1; }
         if (arg3 < 1) { stack_canary_check(canary); return 0 - 1; }
-        if (is_user_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
         var gbase = vfs_fd_table() + arg1 * 32;
         if (ktag(gbase) == VFS_ZFS_DIR) {
             # 1.57.11 — a ZFS directory fd: "." and ".." first, then the ZAP, then any graft mountpoint the parent
@@ -11900,7 +12126,11 @@ fn ksyscall(num, arg1, arg2, arg3) {
             stack_canary_check(canary);
             return zu30;
         }
-        if (be30 == FS_FAT || be30 == FS_EXFAT) { stack_canary_check(canary); return vfs_delete_on(be30, arg1 + vfs_mnt_reloff, arg2 - vfs_mnt_reloff); }
+        if (be30 == FS_FAT || be30 == FS_EXFAT) {
+            var so30 = vfs_sec_reloff(be30, arg1, arg2);
+            stack_canary_check(canary);
+            return vfs_delete_on(be30, arg1 + so30, arg2 - so30);
+        }
         if (be30 == FS_EXT2) {
             # SMP sub-bite 5 (fs_lock): ext2_unlink (calls ext2_truncate_zero internally,
             # NOT independently locked → no nest). One acquire around the arm.
@@ -11938,15 +12168,14 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (a4r < 0) { stack_canary_check(canary); return 0 - 1; }
         arg3 = sc_path_buf(1);
         var beo = vfs_resolve_mount(arg1, arg2);
-        var ro = vfs_mnt_reloff;
+        var ro = vfs_sec_reloff(beo, arg1, arg2);
         var ben = vfs_resolve_mount(arg3, a4r);
-        var rn = vfs_mnt_reloff;
+        var rn = vfs_sec_reloff(ben, arg3, a4r);
         if (beo != ben) { stack_canary_check(canary); return 0 - 1; }   # cross-FS
         if (beo == FS_ZFS) {
             # 1.57.12 B7 — ZFS (core/zfs_write.cyr zfs_wrename): within ONE dataset (EXDEV otherwise), over an existing name
             # of the same kind (a directory only when empty), a directory moving its PARENT with it (never under itself),
-            # in its own txg; -1 named (zfs_wr_say). The ZFS-relative offsets come from the paths (zfs_reloff), not from
-            # vfs_mnt_reloff. Never falls through.
+            # in its own txg; -1 named (zfs_wr_say). Never falls through.
             var zro = zfs_reloff(arg1, arg2);
             var zrn = zfs_reloff(arg3, a4r);
             fs_spin_lock();
@@ -12027,7 +12256,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         arg2 = sc_path_take(arg1, arg2, 0);                  # 1.57.18: the ingress — a kernel copy, relative from the cwd
         if (arg2 < 0) { stack_canary_check(canary); return 0 - 1; }
         arg1 = sc_path_buf(0);
-        if (is_user_range(arg3, 48) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg3, 48) == 0) { stack_canary_check(canary); return 0 - 1; }
         # 1.57.2 — /fonts prefix intercept (core/kfont.cyr), before the mount table; same shape as open#7.
         if (kfont_path_index(arg1, arg2) >= 0) { var kr33 = kfont_stat(arg1, arg2, arg3); stack_canary_check(canary); return kr33; }
         var be33 = vfs_resolve_mount(arg1, arg2);
@@ -12117,7 +12346,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         arg2 = sc_path_take(arg1, arg2, 0);                  # 1.57.18: the ingress — a kernel copy, relative from the cwd
         if (arg2 < 0) { stack_canary_check(canary); return 0 - 1; }
         arg1 = sc_path_buf(0);
-        if (is_user_range(arg3, a4rl) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg3, a4rl) == 0) { stack_canary_check(canary); return 0 - 1; }
         var be70 = vfs_resolve_mount(arg1, arg2);
         if (be70 == FS_ZFS) {                                       # 1.57.11 — a ZFS symlink's text (SA, spill or data)
             var zr70 = zfs_reloff(arg1, arg2);
@@ -12173,7 +12402,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
     # compositor's live surface out from under it. Unauthenticated until now. A non-owner gets -1.
     if (num == 74) {                                                                    # shm_free(id)
         if (shm_slot_valid(arg1) == 1) {
-            if (load64(&shm_owner + (arg1 - 1) * 8) != proc_current_get()) {
+            if (load64(&shm_owner + (arg1 - 1) * 8) != proc_self()) {
                 stack_canary_check(canary);
                 return 0 - 1;
             }
@@ -12246,7 +12475,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         arg2 = sc_path_take(arg1, arg2, 0);                  # 1.57.18: the ingress — a kernel copy, relative from the cwd
         if (arg2 < 0) { stack_canary_check(canary); return 0 - 1; }
         arg1 = sc_path_buf(0);
-        if (is_user_range(arg3, 48) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg3, 48) == 0) { stack_canary_check(canary); return 0 - 1; }
         # 1.57.2 — /fonts prefix intercept (core/kfont.cyr). The face is a regular file, never a
         # symlink, so lstat and stat answer identically for it; before the mount table, as in #33.
         if (kfont_path_index(arg1, arg2) >= 0) { var kr102 = kfont_stat(arg1, arg2, arg3); stack_canary_check(canary); return kr102; }
@@ -12297,7 +12526,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         arg2 = sc_path_take(arg1, arg2, 0);                  # 1.57.18: the ingress — a kernel copy, relative from the cwd
         if (arg2 < 0) { stack_canary_check(canary); return 0 - 1; }
         arg1 = sc_path_buf(0);
-        if (is_user_range(arg3, 32) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg3, 32) == 0) { stack_canary_check(canary); return 0 - 1; }
         var be103 = vfs_resolve_mount(arg1, arg2);
         # ⚠ THE PATH MUST RESOLVE, ON EVERY BACKEND. Without it a statfs of a nonexistent path would
         # happily report the volume`s numbers — and an implementation that ignored its path argument
@@ -12315,13 +12544,13 @@ fn ksyscall(num, arg1, arg2, arg3) {
             if (ext2_path_lookup(arg1, arg2) > 0) { fsr = ext2_fill_statfs(arg3); }
         }
         if (be103 == FS_FAT) {
-            var froff = arg1 + vfs_mnt_reloff;
-            var frlen = arg2 - vfs_mnt_reloff;
+            var froff = arg1 + vfs_sec_reloff(FS_FAT, arg1, arg2);
+            var frlen = arg2 - vfs_sec_reloff(FS_FAT, arg1, arg2);
             if (fat_statfs_path_ok(froff, frlen) == 1) { fsr = fat_fill_statfs(arg3); }
         }
         if (be103 == FS_EXFAT) {
-            var xroff = arg1 + vfs_mnt_reloff;
-            var xrlen = arg2 - vfs_mnt_reloff;
+            var xroff = arg1 + vfs_sec_reloff(FS_EXFAT, arg1, arg2);
+            var xrlen = arg2 - vfs_sec_reloff(FS_EXFAT, arg1, arg2);
             if (exfat_statfs_path_ok(xroff, xrlen) == 1) { fsr = exfat_fill_statfs(arg3); }
         }
         if (be103 == FS_ZFS) {                                      # 1.57.11 — the path must resolve, as on every backend
@@ -12364,7 +12593,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # ⛔ is_user_array, NOT is_user_range(arg1, arg2 * 80) — arg2 is a ring-3 chosen record count,
         # and the product wraps. That exact bug shipped in #99 and was fixed at 1.56.51; the validator
         # exists so it is not re-derived per syscall.
-        if (is_user_array(arg1, arg2, 80) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_array(arg1, arg2, 80) == 0) { stack_canary_check(canary); return 0 - 1; }
         var ml_n = 0;
         var ml_i = 0;
         while (ml_i < vfs_mnt_count) {
@@ -12472,7 +12701,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # release / machine. Static boot-time identity. ⚠ Read through the FUNCTION
         # accessors (agnos_version_str / kernel_hostname_str), NEVER the gvars.
         # a3 unused. Read by fixed offset, NOT NUL-terminated-variable. (sysinfo ABI)
-        if (is_user_range(arg1, 64) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, 64) == 0) { stack_canary_check(canary); return 0 - 1; }
         if (arg2 < 64) { stack_canary_check(canary); return 0 - 1; }
         sysinfo_put_str(arg1 +  0, "AGNOS", 16);          # sysname (kernel name)
         # ⛔ ACCESSORS, NOT GVARS — see the kernel_hostname_str banner. The gvar forms
@@ -12499,7 +12728,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # klug_head; the (idx & 0xFFFF) mask unwraps both cases uniformly. Reads
         # ONLY klug_buf (never other kernel memory) so it can't leak past the log.
         # 64 KB ring (klug.cyr); the userland klug tool's buffer must match.
-        if (is_user_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
         var kl_avail = klug_count;
         var kl_want = arg2;
         if (kl_want > kl_avail) { kl_want = kl_avail; }
@@ -12570,7 +12799,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # fb_phys is DELIBERATELY not exposed — the FB stays unmappable from ring 3;
         # pixels reach it only through blit(#39) under the kernel. a3 unused. Mirrors
         # the uname#34 / sysinfo#35 struct-write pattern (validate, len-check, store).
-        if (is_user_range(arg1, 24) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, 24) == 0) { stack_canary_check(canary); return 0 - 1; }
         if (arg2 < 24) { stack_canary_check(canary); return 0 - 1; }
         var fbi_present = 0;
         if (fb_fb_phys() != 0) { fbi_present = 1; }
@@ -12594,7 +12823,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # explicit half of the blit/present split: a compositor blits its windows with #39's DEFER_PRESENT bit
         # set (no flip), then calls this ONCE to show the finished frame. Returns 1 = presented, 0 = nothing to
         # present (double-buffer not armed / direct-FB path — the compositor's blits already hit the live FB).
-        var pr = gpu_blit_present(proc_current_get());
+        var pr = gpu_blit_present(proc_self());
         stack_canary_check(canary);
         return pr;
     }
@@ -12831,7 +13060,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # on the next frame instead of this one — one frame at 35 Hz. `kb_has_key()` in the copy loop
         # below calls `hid_poll` again, which catches most of that.
         if (arg2 <= 0) { stack_canary_check(canary); return 0; }
-        if (is_user_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
         preempt_disable();               # suspend preemption (timer still ticks+EOIs)
         kbd_irq_enable();                # sti — allow a pending xHCI MSI-X to be taken
         hid_poll();                      # drain the xHCI USB-HID ring (loops to 64 events internally)
@@ -12884,7 +13113,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # already loops to 64 events internally. One call drains everything queued, and 256 would be
         # ~256 posted MMIO writes to IMAN per frame for nothing.
         if (arg2 < 16) { stack_canary_check(canary); return 0 - 1; }
-        if (is_user_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
         preempt_disable();
         kbd_irq_enable();                # sti — let a pending xHCI MSI-X land
         hid_poll();                      # fold whatever the controller has queued
@@ -12982,7 +13211,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # hand back a zeroed buffer — bounded, so the handler can't hang. Runs
         # IF=0 like every syscall; the user range is validated before any store.
         if (arg2 <= 0) { stack_canary_check(canary); return 0; }
-        if (is_user_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg1, arg2) == 0) { stack_canary_check(canary); return 0 - 1; }
         var gr_w = 0;
         while (gr_w < arg2) {
             var gr_v = rdrand_u64();
@@ -13107,7 +13336,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # 1.57.7; kept as the belt). tcp_recv_own decides data / would-block / EOF / not-yours in ONE hold, so the
         # WOULD_BLOCK-vs-EOF contract holds without a second lookup.
         if (arg1 >= tcp_conn_count) { stack_canary_check(canary); return 0 - 1; }
-        if (is_user_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
         var sr_n = tcp_recv_own(arg1, arg2, arg3, tcp_caller_tag());
         if (sr_n > 0) { stack_canary_check(canary); return sr_n; }
         if (sr_n < 0) { stack_canary_check(canary); return 0 - 1; }     # EOF (dead, or CLOSE_WAIT drained) or not yours
@@ -13187,11 +13416,11 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (arg1 >= udp_listener_count) { stack_canary_check(canary); return 0 - 1; }
         # 1.57.7 (S5): -1 for a listener that is not the caller's (before the range checks and the poll).
         if (udp_auth(arg1) < 0) { stack_canary_check(canary); return 0 - 1; }
-        if (is_user_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
+        if (is_user_wr_range(arg2, arg3) == 0) { stack_canary_check(canary); return 0 - 1; }
         var ur_own = tcp_caller_tag();
         var ur_addr = ksyscall_a4_get();
         if (ur_addr != 0) {
-            if (is_user_range(ur_addr, 16) == 0) { stack_canary_check(canary); return 0 - 1; }
+            if (is_user_wr_range(ur_addr, 16) == 0) { stack_canary_check(canary); return 0 - 1; }
             var ur_n = udp_recv_from_own(arg1, arg2, arg3, ur_addr, ur_addr + 8, ur_own);
             if (ur_n < 0) { ur_n = 0 - 1; }
             stack_canary_check(canary);
@@ -13363,7 +13592,15 @@ fn ksyscall(num, arg1, arg2, arg3) {
                 fs_spin_unlock();
                 if (lk_zs < 0) { stack_canary_check(canary); return 0 - 1; }
                 lk_new = lk_zs + arg2;
-            } else { lk_new = kpayload(lk_base, 1) + arg2; }
+            } else {
+                # 1.58.0: ext2's too, from the inode: the size the fd cached at its open missed every other fd's writes,
+                # and a seek to that "end" before a write is how two writers of one log overwrote each other.
+                fs_spin_lock();
+                var lk_xs = ext2_fd_size(lk_base);
+                fs_spin_unlock();
+                if (lk_xs < 0) { stack_canary_check(canary); return 0 - 1; }
+                lk_new = lk_xs + arg2;
+            }
         }
         if (lk_new < 0) { stack_canary_check(canary); return 0 - 1; }
         kpayload_set(lk_base, 0, lk_new);
@@ -13396,7 +13633,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (fl_t != VFS_EXT2_FILE && fl_t != VFS_EXT2_DIR) { stack_canary_check(canary); return 0 - 1; }
         var fl_ino = kpayload(fl_base, 2);
         if (fl_ino == 0) { stack_canary_check(canary); return 0 - 1; }
-        var fl_me = proc_current_get();
+        var fl_me = proc_self();
         var fl_blk = 0;
         if ((arg2 & 4) == 0) { if (wq_can_block() == 1) { fl_blk = 1; } }
         var fl_rc = flock_wait(fl_ino, fl_me, arg2, fl_blk);                # the canonical wait loop (above ksyscall)
@@ -13518,9 +13755,18 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # Runs IF=0 (SYSCALL SFMASK) → atomic vs the timer ISR, so the servicer-off
         # handoff + counter init can't tear; no sti window (net_config#61 shape).
         if (load64(&hda_present + hda_active_ctl * 8) == 0 || load64(&hda_out_dac + hda_active_ctl * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (snd_active_slot != (0 - 1)) { stack_canary_check(canary); return 0 - 1; }   # one live stream
-        var so_s = 0; var so_got = 0 - 1;
-        while (so_s < 4) { if (load64(&snd_slot_used + so_s * 8) == 0) { so_got = so_s; break; } so_s = so_s + 1; }
+        # ⛔ 1.58.0: the check and the claim are one hold (slot_lock). IF=0 kept the timer ISR out, not another CPU: two
+        # opens at once both found no stream — 64 KB of zeroing before snd_active_slot said otherwise — and either shared a
+        # slot (one opener's writes then -1) or fed the one ring from two processes. A slot in use IS the stream.
+        var so_s = 0; var so_got = 0;
+        slot_spin_lock();
+        if (snd_active_slot != (0 - 1)) { so_got = 0 - 1; }                             # one live stream
+        while (so_s < 4) { if (load64(&snd_slot_used + so_s * 8) != 0) { so_got = 0 - 1; } so_s = so_s + 1; }
+        if (so_got == 0) {
+            store64(&snd_slot_pid, proc_self());
+            store64(&snd_slot_used, 1);
+        }
+        slot_spin_unlock();
         if (so_got == (0 - 1)) { stack_canary_check(canary); return 0 - 1; }
         store64(&hda_stream_on + hda_active_ctl * 8, 0);   # disable HDA_TONE tone-gen: snd_write is sole writer
         var so_zi = 0;
@@ -13530,8 +13776,6 @@ fn ksyscall(num, arg1, arg2, arg3) {
         snd_last_raw = so_raw; snd_wrap_epochs = 0;
         snd_hw_frames = so_raw / 4;
         snd_appl = snd_hw_frames + 2048;               # start ~43 ms AHEAD of the play head (into zeroed silence)
-        store64(&snd_slot_used + so_got * 8, 1);
-        store64(&snd_slot_pid + so_got * 8, proc_current_get());
         snd_active_slot = so_got;                      # ISR tracks snd_hw_frames from the next tick
         stack_canary_check(canary);
         return so_got;
@@ -13541,7 +13785,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # is hard-armed 48k/16/2, so only that tuple passes. fmt = (bits<<8)|ch = 0x1002.
         if (arg1 < 0 || arg1 >= 4) { stack_canary_check(canary); return 0 - 1; }
         if (load64(&snd_slot_used + arg1 * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (load64(&snd_slot_pid + arg1 * 8) != proc_current_get()) { stack_canary_check(canary); return 0 - 1; }
+        if (load64(&snd_slot_pid + arg1 * 8) != proc_self()) { stack_canary_check(canary); return 0 - 1; }
         if (arg2 != 48000) { stack_canary_check(canary); return 0 - 1; }
         if (((arg3 >> 8) & 0xFF) != 16) { stack_canary_check(canary); return 0 - 1; }
         if ((arg3 & 0xFF) != 2) { stack_canary_check(canary); return 0 - 1; }
@@ -13553,7 +13797,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         if (arg3 <= 0) { stack_canary_check(canary); return 0; }
         if (arg1 < 0 || arg1 >= 4) { stack_canary_check(canary); return 0 - 1; }
         if (load64(&snd_slot_used + arg1 * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (load64(&snd_slot_pid + arg1 * 8) != proc_current_get()) { stack_canary_check(canary); return 0 - 1; }
+        if (load64(&snd_slot_pid + arg1 * 8) != proc_self()) { stack_canary_check(canary); return 0 - 1; }
         if (arg3 > 1048576) { stack_canary_check(canary); return 0 - 1; }              # sane cap; no frames*4 overflow
         if (is_user_range(arg2, arg3 * 4) == 0) { stack_canary_check(canary); return 0 - 1; }   # bpf=4, validated FIRST
         var sw_nb = ksyscall_a4_get() & 1;
@@ -13571,7 +13815,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # 1.57.7 (Path 2, S3.7): the blocking form BLOCKS ONLY THE CALLER (snd_write_waiting, woken by the DAC); a context
         # that may not block keeps the held loop (snd_write_held — the pre-1.57.7 body verbatim).
         var sw_r = 0;
-        if (wq_can_block() == 1) { sw_r = snd_write_waiting(arg2, arg3); }
+        if (wq_can_block() == 1) { sw_r = snd_write_waiting(arg1, arg2, arg3); }
         else { sw_r = snd_write_held(arg2, arg3, 0); }
         stack_canary_check(canary);
         return sw_r;
@@ -13583,7 +13827,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # the final tone/sound FOREVER after the producer exited — audible bug.)
         if (arg1 < 0 || arg1 >= 4) { stack_canary_check(canary); return 0 - 1; }
         if (load64(&snd_slot_used + arg1 * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (load64(&snd_slot_pid + arg1 * 8) != proc_current_get()) { stack_canary_check(canary); return 0 - 1; }
+        if (load64(&snd_slot_pid + arg1 * 8) != proc_self()) { stack_canary_check(canary); return 0 - 1; }
         store64(&snd_slot_used + arg1 * 8, 0);
         store64(&snd_slot_pid + arg1 * 8, 0);
         if (arg1 == snd_active_slot) {
@@ -13601,7 +13845,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # resync here — it would corrupt the completion test.
         if (arg1 < 0 || arg1 >= 4) { stack_canary_check(canary); return 0 - 1; }
         if (load64(&snd_slot_used + arg1 * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (load64(&snd_slot_pid + arg1 * 8) != proc_current_get()) { stack_canary_check(canary); return 0 - 1; }
+        if (load64(&snd_slot_pid + arg1 * 8) != proc_self()) { stack_canary_check(canary); return 0 - 1; }
         # 1.57.7 (Path 2, S3.7): blocks only the caller until play-out (snd_drain_waiting); the held loop otherwise.
         var sd_target = snd_appl;
         if (wq_can_block() == 1) { snd_drain_waiting(sd_target); }
@@ -13613,7 +13857,7 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # snd_avail(slot=a1) -> free frames (>=0) / -1. Non-blocking, IF=0-safe.
         if (arg1 < 0 || arg1 >= 4) { stack_canary_check(canary); return 0 - 1; }
         if (load64(&snd_slot_used + arg1 * 8) == 0) { stack_canary_check(canary); return 0 - 1; }
-        if (load64(&snd_slot_pid + arg1 * 8) != proc_current_get()) { stack_canary_check(canary); return 0 - 1; }
+        if (load64(&snd_slot_pid + arg1 * 8) != proc_self()) { stack_canary_check(canary); return 0 - 1; }
         if (snd_hw_frames > snd_appl) { snd_appl = snd_hw_frames; }
         var sa_free = 16384 - (snd_appl - snd_hw_frames) - 1;
         if (sa_free < 0) { sa_free = 0; }

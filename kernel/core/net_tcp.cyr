@@ -10,9 +10,11 @@
 #         5=LISTEN, 6=SYN_RCVD  (added 1.32.0 bite A — server-side TCP)
 # ⭐ 1.57.7 (S6) — STATE 3 IS A KERNEL-HELD FIN SLOT: "our FIN is out" (FIN_WAIT_1/2, or LAST_ACK when meta bit 13
 # TCP_META_PEER_FIN is set). tcp_close_locked enters it from ESTABLISHED/CLOSE_WAIT: the owner is unstamped at once
-# (the caller's id is dead), the rx ring unbound (window 0), the FIN|ACK ARMED and retransmitted by the timer scan.
+# (the caller's id is dead), the rx ring unbound, the FIN|ACK ARMED and retransmitted by the timer scan.
 # It is released on (FIN ACKed AND the peer's FIN seen), on RST, on FIN retransmit exhaustion, TCP_FINWAIT2_US after
 # the FIN is ACKed, or when a claim needs the slot (orphan reclaim, tcp_alloc_conn_slot). No TIME_WAIT is modelled.
+# 1.58.0: new data from the peer releases it too, answered with a RST (nobody will read it), and a close over bytes
+# the program never read sends that RST in place of the FIN and never enters state 3 (tcp_close_locked).
 # Connection table: 8 entries, each TCP_CONN_STRIDE = 176 bytes (the ONLY stride site is tcp_conn_base; grown
 # 80 → 128 at 1.35.1 B0 for TCP hardening, to 152 by the B2/B3 fields, to 176 by the 1.57.7 S5 owner and
 # local-address fields at 152/160/168). Offsets 0-72 keep
@@ -203,7 +205,7 @@ fn tcp_conn_base(conn_id) {
 fn tcp_conn_gen_get(id) { return load64(&tcp_conn_gen + id * 8); }
 
 # ═══ 1.57.7 (S5, D13) — socket ownership. docs/architecture/socket-ownership-and-loopback.md ═══
-fn tcp_caller_tag() { return proc_current_get() + 1; }        # ring-3 identity of the running proc
+fn tcp_caller_tag() { return proc_self() + 1; }        # ring-3 identity of the running proc
 
 # 1 when conn `oi_id` is owned by `own` (0 = kernel) AND, for own != 0, by that tag's CURRENT incarnation.
 # Lock-free use is a prefilter only; every decision that is followed by a cb read/store is re-made under tcp_lock.
@@ -213,7 +215,7 @@ fn tcp_owner_is(oi_id, own) {
     var oi_cb = tcp_conn_base(oi_id);
     if (load64(oi_cb + 152) != own) { return 0; }
     if (own == 0) { return 1; }
-    if (own > 16) { return 0; }                                   # proc_epoch has 16 slots
+    if (own > PROC_MAX) { return 0; }                                   # proc_epoch has PROC_MAX slots
     if (load64(oi_cb + 160) != proc_epoch_get(own - 1)) { return 0; }
     return 1;
 }
@@ -263,7 +265,7 @@ fn tcp_slot_reusable(sr_cb) {
     var sr_t = load64(sr_cb + 152);
     if (sr_t == 0) { return 1; }                                   # kernel-owned or released
     if ((load64(sr_cb + 72) & 0x600) == 0x200) { return 1; }       # passive child never accepted: no process holds its id
-    if (sr_t > 16) { return 1; }
+    if (sr_t > PROC_MAX) { return 1; }
     if (load64(sr_cb + 160) != proc_epoch_get(sr_t - 1)) { return 1; }  # holder's incarnation is gone (backstop)
     return 0;                                                      # an owned dead conn is HELD until its owner closes it or dies
 }
@@ -271,8 +273,13 @@ fn tcp_slot_reusable(sr_cb) {
 # Receive-ring free space (B1) — TCP_RX_RING minus current occupancy. This is
 # the value advertised as the TCP window, so the peer never sends more than we
 # can hold (replaces the 1.32.0 hardcoded 8192-with-a-248-byte-buffer lie).
+# ⭐ 1.58.0: a segment sent with NO ring is a held FIN slot's (state 3), and it advertises the whole ring. A close with
+# bytes unread is a RST, so the ring was empty when it was unbound: this is the window the peer already had, not a
+# larger one. It was 0 until 1.58.0, and a peer told 0 stops sending: a Linux or BSD one then only probes, so nothing
+# arrived for the RST that tells it we are gone, until the slot's 8 s ran out. Nothing is stored: tcp_rx_append tests
+# the ring itself.
 fn tcp_rx_free(cb) {
-    if (load64(cb + 48) == 0) { return 0; }        # 1.57.7 (S6): an unbound ring (a held FIN slot) advertises 0
+    if (load64(cb + 48) == 0) { return TCP_RX_RING; }
     var occ = load64(cb + 64) - load64(cb + 80);   # rx_write - rx_read
     var free = TCP_RX_RING - occ;
     if (free < 0) { free = 0; }
@@ -335,12 +342,13 @@ fn tcp_parse_mss(tcp, hdr_len) {
 }
 
 # Effective send MSS for a peer MSS value (0 = peer omitted the option): clamp
-# to ours, fall back to the RFC 9293 default when absent.
+# to ours, fall back to the RFC 9293 default when absent. 1.58.0: never under 48 (Linux tcp_min_snd_mss, for the same
+# reason — CVE-2019-11479): a peer that said 1 had every #48 to it go out one byte a segment, a round trip each.
 fn tcp_eff_mss(peer_mss) {
     var m = peer_mss;
     if (m == 0) { m = TCP_MSS_DEFAULT; }
     if (m > TCP_OUR_MSS) { m = TCP_OUR_MSS; }
-    if (m < 1) { m = TCP_MSS_DEFAULT; }
+    if (m < 48) { m = 48; }
     return m;
 }
 
@@ -698,7 +706,7 @@ fn tcp_slot_claim_locked(cl_state, cl_lport, cl_rport, cl_rip, cl_snd, cl_rcv, c
                 cl_ep = load64(cl_pb + 160);
             }
         } else {
-            if (cl_own < 0 || cl_own > 16) {
+            if (cl_own < 0 || cl_own > PROC_MAX) {
                 cl_ok = 0;
             } elif (cl_own != 0) {
                 cl_tag = cl_own;
@@ -1000,7 +1008,8 @@ fn tcp_send_cap_clamp(cc_dl, cc_cap) {
 # ⭐ sock_send#48's body (1.57.7 S6). STREAM-CORRECT: ONE segment in flight at EVERY entry — a call that finds an
 # earlier call's segment still unACKed waits for it first (M-S2), and the next chunk is never sent over an unACKed
 # one; each chunk is armed, sent FROM THE HELD KERNEL COPY and SND.NXT advanced in ONE tcp_tab_lock hold (S4: the
-# only read of `data`, a range that passed is_user_range in this syscall). CLOSE_WAIT is a sending state (D12(ii)).
+# only read of `data`, a range that passed is_user_range in this syscall, and again since 1.58.0 in that same hold).
+# CLOSE_WAIT is a sending state (D12(ii)).
 # BLOCKS only the caller (tcp_block on WK_TCP|id) and returns: `len` when every byte is ACKed; the COMMITTED count
 # (the in-flight chunk included, possibly 0) after `prog_us` with no ACK progress (D6); the committed count when
 # the conn dies or stops being the snapshot incarnation after something was committed, else -1; the committed
@@ -1064,6 +1073,14 @@ fn tcp_send_ex(se_id, se_data, se_len, se_own, se_prog, se_cap) {
         # B3 MSS + B4 peer-window cap (zero window → 1-byte persist probe).
         var se_chunk = tcp_send_chunk(se_len - se_sent, se_mss, load64(se_cb + 88));
         if (se_chunk > TCP_RETX_BUF) { se_chunk = TCP_RETX_BUF; }
+        # 1.58.0: the caller's range was checked at the syscall's entry, and this call may have slept since: a sibling
+        # thread can have unmapped it, and the copy below would be a CPL0 #PF inside a net lock. Checked again here, per
+        # chunk, right before its copy (own 0 = an in-kernel caller's kernel buffer).
+        if (se_own != 0 && is_user_range(se_data + se_sent, se_chunk) == 0) {
+            tcp_unlock(se_g);
+            if (se_sent > 0) { return se_sent; }
+            return 0 - 1;
+        }
         var se_seq = load64(se_cb + 32);
         tcp_arm_retx(se_cb, se_seq, 0x18, se_data + se_sent, se_chunk);           # copies into the pool hold buffer
         tcp_send_pkt_seq(se_id, se_seq, 0x18, load64(se_cb + 136), se_chunk);     # PSH+ACK, sent FROM the held copy
@@ -1236,14 +1253,29 @@ fn tcp_ep_events(ee_id, ee_own) {
 # CLOSE_WAIT get a RST|ACK so the peer does not hang (Q4, as Linux does), SYN_RCVD ones are dropped, then ONE
 # release, CLOSED last (critic C2).
 # ⭐ 1.57.7 (S6) — GRACEFUL CLOSE: from ESTABLISHED or CLOSE_WAIT the slot becomes a KERNEL-HELD FIN SLOT (state 3):
-# the owner is unstamped FIRST (the caller's id is dead at once; a second #50 is -1), the rx ring unbound (window
-# 0; cb+136 stays bound, C4), the FIN|ACK ARMED and sent from under this hold, SND.NXT advanced. The timer scan
-# retransmits it; the state-3 demux arm and the scan release it (see the header). From CLOSE_WAIT it is LAST_ACK
-# (TCP_META_PEER_FIN already set by the 2 -> 4 FIN; set here too). Every other state (0, 1, 6, 3) releases at once.
+# the owner is unstamped FIRST (the caller's id is dead at once; a second #50 is -1), the rx ring unbound (cb+136 stays
+# bound, C4; the window the FIN advertises is tcp_rx_free's), the FIN|ACK ARMED and sent from under this hold, SND.NXT
+# advanced. The timer scan retransmits it; the state-3 demux arm and the scan release it (see the header). From
+# CLOSE_WAIT it is LAST_ACK (TCP_META_PEER_FIN already set by the 2 -> 4 FIN; set here too). Every other state (0, 1, 6,
+# 3) releases at once.
 # Idempotent on a CLOSED slot.
+# ⭐ 1.58.0 — A CLOSE OVER BYTES THE PROGRAM NEVER READ IS A RST, not a FIN, and the slot goes at once (RFC 9293
+# § 3.6.1 SHLD-3: "send a RST to show that data was lost"; Linux __tcp_close's data_was_unread arm). Whatever of ours is
+# still unACKed goes with it, as there. SEQ = SND.NXT, or SND.UNA when the peer's window is shut over a held segment
+# (a sequence past its window would be ignored: Linux tcp_acceptable_seq). A RST is sent once and never resent, so one
+# that could not be sent at all (the loopback queue or the TX ring was full) would leave a peer that only reads waiting
+# for ever: then the close goes on as a FIN, which is held and resent.
 fn tcp_close_locked(id) {
     var cl_cb = tcp_conn_base(id);
     var cl_st = load64(cl_cb);
+    if ((cl_st == 2 || cl_st == 4) && load64(cl_cb + 64) != load64(cl_cb + 80)) {
+        var cl_rs = load64(cl_cb + 32);
+        if (load64(cl_cb + 128) != 0 && load64(cl_cb + 88) == 0) { cl_rs = load64(cl_cb + 56); }
+        if (tcp_send_pkt_seq(id, cl_rs, 0x14, 0, 0) >= 0) {   # RST|ACK
+            tcp_slot_release_locked(id);
+            return 0;
+        }
+    }
     if (cl_st == 2 || cl_st == 4) {
         store64(cl_cb + 152, 0);                           # unstamp FIRST: the slot is kernel-held from here
         store64(cl_cb + 160, 0);
@@ -1309,7 +1341,7 @@ fn tcp_close(c_id) { return tcp_close_own(c_id, 0); }   # in-kernel callers; a N
 # Q1 an owned state-0 slot is HELD and must be released here). Idempotent.
 fn tcp_release_pid(rp_pid) {
     if (rp_pid < 0) { return 0; }
-    if (rp_pid >= 16) { return 0; }
+    if (rp_pid >= PROC_MAX) { return 0; }
     var rp_own = rp_pid + 1;
     var rp_pass = 0;
     while (rp_pass < 2) {
@@ -1543,6 +1575,60 @@ fn tcp_rst_noconn(rn_src_ip, rn_dst_ip, rn_sport, rn_dport, rn_seq, rn_ack, rn_f
     return rn_r;
 }
 
+# ⭐ 1.58.0 — tcp_seg_refused: IS THIS SEGMENT THE PEER'S? (RFC 9293 § 3.10.7.3 / .4 with RFC 5961 § 3-5; Linux
+# tcp_validate_incoming + tcp_ack.) Until 1.58.0 a RST with ANY sequence number closed the connection, and an ACK for
+# bytes we never sent (any of the 2^30 values above the held segment) counted as its ACK and dropped it: whoever knew
+# the two addresses and ports could end a connection, or make #48 report bytes as delivered that the peer never got,
+# with one forged packet. 1 = answered or dropped here, 0 = the state arms take it.
+#   SYN_SENT  the segment must ACK our SYN (SEG.ACK == SND.NXT, one value in 2^32). A RST that does not is dropped;
+#             anything else draws <SEQ=SEG.ACK><CTL=RST>, which is how a peer still holding the previous connection on
+#             this 4-tuple lets go of it (§ 3.5.1's half-open case; our SYN's retransmit then opens the new one).
+#   RST       exactly at RCV.NXT: the reset. Elsewhere in the window: a challenge ACK, and a real peer, which no longer
+#             has the connection, answers that ACK with a RST that is exact. Outside it: dropped. One below RCV.NXT is
+#             the peer's FIN's own number, and some stacks reset with it (Linux tcp_reset_check).
+#   SYN       on an established, closing or held connection: a challenge ACK. It is a SYN-ACK whose ACK from us was
+#             lost (a server that speaks first waited for ever), or a peer that restarted and reuses its port.
+#   ACK       past SND.NXT: dropped whole, unanswered (two hosts out of step would answer each other for ever).
+#   OLD       no data and a sequence below RCV.NXT: an ACK, and the arms still see it. That is a keepalive or a
+#             zero-window probe (Linux tcp_xmit_probe_skb: SND.UNA - 1, no data), and it got no answer: a Linux peer
+#             with SO_KEEPALIVE gave up a healthy idle connection, and one waiting on a window update that was lost
+#             waited on. In CLOSE_WAIT old data is answered too (both ACKs lost: the peer resends the data, not the
+#             FIN, and would do so until it gave up). Only OLD: two ends whose probes sit past each other's shut
+#             windows would answer one another for ever.
+# One reply at most, 54 B, never larger than its cause. CALLER HOLDS tcp_tab_lock.
+fn tcp_seg_refused(sg_id, sg_src, sg_dst, sg_sp, sg_dp, sg_seq, sg_ack, sg_fl, sg_dl) {
+    var sg_cb = tcp_conn_base(sg_id);
+    var sg_st = load64(sg_cb);
+    var sg_nxt = load64(sg_cb + 32);
+    if (sg_st == 5) { return 0; }                          # a LISTEN slot (0.0.0.0:0 matches it): the arms ignore it
+    if (sg_st == 1) {
+        if ((sg_fl & 0x10) != 0 && sg_ack == sg_nxt) { return 0; }
+        if ((sg_fl & 0x04) != 0) { return 1; }
+        if ((sg_fl & 0x10) == 0) { return 0; }
+        tcp_rst_noconn(sg_src, sg_dst, sg_sp, sg_dp, sg_seq, sg_ack, sg_fl, sg_dl);
+        return 1;
+    }
+    if ((sg_fl & 0x04) != 0) {
+        var sg_off = (sg_seq - load64(sg_cb + 40)) & 0xFFFFFFFF;
+        if (sg_off == 0) { return 0; }
+        if (sg_off == 0xFFFFFFFF && (load64(sg_cb + 72) & TCP_META_PEER_FIN) != 0) { return 0; }
+        if (sg_off < tcp_rx_free(sg_cb)) { tcp_send_pkt(sg_id, 0x10, 0, 0); }
+        return 1;
+    }
+    if (sg_st != 6 && (sg_fl & 0x02) != 0) {
+        tcp_send_pkt(sg_id, 0x10, 0, 0);
+        return 1;
+    }
+    if ((sg_fl & 0x10) != 0) {
+        var sg_past = (sg_ack - sg_nxt) & 0xFFFFFFFF;
+        if (sg_past != 0 && sg_past < 0x80000000) { return 1; }
+    }
+    if (sg_st != 6 && (sg_fl & 0x01) == 0 && (sg_dl == 0 || sg_st == 4)) {
+        if (((sg_seq - load64(sg_cb + 40)) & 0xFFFFFFFF) >= 0x80000000) { tcp_send_pkt(sg_id, 0x10, 0, 0); }
+    }
+    return 0;
+}
+
 # net_handle_tcp — the demux entry (1.57.7 S4): a SINGLE-EXIT wrapper that runs the whole segment under
 # tcp_tab_lock (IRQ-saved; reachable from the timer ISR drain, the NIC MSI handler and every CPU's net_poll).
 # tcp_demux_touched names the conn the segment acted on (S6's wake hook snapshots it before the unlock).
@@ -1675,6 +1761,7 @@ fn net_handle_tcp_locked(pkt, ip_off, ip_payload_len, src_ip, dst_ip) {
     var state = load64(cb);
     var data_len = ip_payload_len - tcp_hdr_len;
     tcp_demux_touched = conn_id;
+    if (tcp_seg_refused(conn_id, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, data_len) == 1) { return 1; }   # 1.58.0
     # B4: the peer's advertised window. 1.57.7 (S6) STALE-WINDOW GUARD (D21, M-WSTALE): stored only from a segment
     # that carries ACK and whose ack is not older than SND.UNA — a reordered old ACK, or a segment without ACK, no
     # longer overwrites a newer window (a SYN-ACK / the handshake ACK acks ISN+1 >= SND.UNA = ISN, so they store).
@@ -1865,10 +1952,18 @@ fn net_handle_tcp_locked(pkt, ip_off, ip_payload_len, src_ip, dst_ip) {
         return 1;
     }
     # ⭐ 1.57.7 (S6) — THE HELD FIN SLOT (state 3: FIN_WAIT_1/2, or LAST_ACK with PEER_FIN). Kernel-owned (tag 0):
-    # nobody reads it, so in-order data is consumed and DISCARDED (RCV.NXT advances, ACKed); the peer's in-order FIN
-    # sets PEER_FIN and is ACKed (a re-sent one is re-ACKed). Released on RST, and once our FIN is ACKed (the
-    # ACK-covers block above disarmed it) AND the peer's FIN has been seen. Releasing on any ACK (the 1.57.6 shape)
-    # would leave a both-sides close's second FIN un-ACKed forever (M-FW2). No wake: nobody waits on a held slot.
+    # nobody reads it; the peer's in-order FIN sets PEER_FIN and is ACKed (a re-sent one is re-ACKed). Released on RST,
+    # and once our FIN is ACKed (the ACK-covers block above disarmed it) AND the peer's FIN has been seen. Releasing on
+    # any ACK (the 1.57.6 shape) would leave a both-sides close's second FIN un-ACKed forever (M-FW2). No wake: nobody
+    # waits on a held slot.
+    # ⭐ 1.58.0 — NEW DATA DRAWS A RST AND RELEASES THE SLOT (RFC 9293 § 3.6.1 SHLD-3; Linux tcp_rcv_state_process's
+    # TCPABORTONDATA in FIN-WAIT, FreeBSD tcp_input's rcvafterclose; issue
+    # 2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s). It was consumed, thrown away and ACKed for up
+    # to 8 s, so a peer still sending had no way to learn that nobody would read it. NEW = the segment starts inside the
+    # window and ends past RCV.NXT, a FIN on it not counted (data + FIN is a reset too: the data was lost). Bytes ACKed
+    # before the close still get their ACK, and so does anything outside the window. The reset is <SEQ=SEG.ACK>, the
+    # peer's own RCV.NXT, so it is exact whatever of ours is in flight. After the peer's FIN there is no new data: what
+    # claims to be is ACKed and ignored.
     if (state == 3) {
         if ((flags & 0x04) != 0) {
             tcp_slot_release_locked(conn_id);
@@ -1877,7 +1972,12 @@ fn net_handle_tcp_locked(pkt, ip_off, ip_payload_len, src_ip, dst_ip) {
         var f3_ack = 0;
         var f3_rcv = load64(cb + 40);
         if (data_len > 0) {
-            if (seq == f3_rcv) { f3_rcv = (f3_rcv + data_len) & 0xFFFFFFFF; store64(cb + 40, f3_rcv); }
+            var f3_end = (seq + data_len - f3_rcv) & 0xFFFFFFFF;
+            if (f3_end != 0 && f3_end < data_len + TCP_RX_RING && (load64(cb + 72) & TCP_META_PEER_FIN) == 0) {
+                tcp_rst_noconn(src_ip, dst_ip, src_port, dst_port, seq, ack, flags, data_len);
+                tcp_slot_release_locked(conn_id);
+                return 1;
+            }
             f3_ack = 1;
         }
         if ((flags & 0x01) != 0) {

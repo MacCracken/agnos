@@ -119,6 +119,27 @@ print("malformed: XDEV at %d, PkgLength 0x3f, end %d > table %d" % (i, i + 2 + 0
 PY
 python3 -I "$WORK/malform.py" "$WORK/asl/malformed.aml" > "$LOGS/malform.log" 2>&1 \
     || { echo "  ERROR: could not build the malformed SSDT (see $LOGS/malform.log)"; exit 1; }
+# ⭐ 1.58.0 — the OVERLAP table: 48,000 bytes of Devices that each end one byte after the one before, so none fits the
+# one around it, over a body of _CID packages whose strings never end. Every bound check passes; the scan's WORK was
+# unbounded (~5e9 loads for this one: the boot stood still here). It must answer "cannot say" and the boot must go on.
+cat > "$WORK/overlap.py" <<'PY'
+import struct, sys
+T = 48000
+pkg = lambda v: bytes([0x80 | (v & 15), (v >> 4) & 255, (v >> 12) & 255])
+ndev, ncid = T // 3 // 9, T // 3 // 11
+m = bytearray(b"A" * T)
+first_end = T - ndev - 1
+for i in range(ndev):
+    m[9 * i:9 * i + 9] = b"\x5b\x82" + pkg(first_end + i - (9 * i + 2)) + b"AAAA"
+for j in range(ncid):
+    p = 9 * ndev + 11 * j
+    m[p:p + 11] = b"\x08_CID\x12" + pkg(first_end - 1 - (p + 6)) + b"\x01\x0d"
+h = bytearray(b"SSDT" + struct.pack("<IBB", 36 + T, 2, 0) + b"AGNOS " + b"PSRCOVER" + struct.pack("<I4sI", 1, b"AGNS", 1))
+b = h + m
+b[9] = (-sum(b)) & 0xFF
+open(sys.argv[1], "wb").write(bytes(b))
+PY
+python3 -I "$WORK/overlap.py" "$WORK/asl/overlap.aml" || { echo "  ERROR: could not build the overlap SSDT"; exit 1; }
 # ⚠ A bad header CHECKSUM cannot be delivered this way: measured 2026-11-08 (QEMU 11.1.3 + OVMF), sta0's table with
 # its checksum byte off by one reached the guest re-summed and answered mains (0x1301). psrc_table_ok's length and
 # checksum refusals are therefore code-reviewed, not booted; the AML PkgLength overrun above is the booted malformed case.
@@ -180,6 +201,7 @@ scenario store     q35          1 store     "cannot say \\(a battery may be pres
 scenario mhid      q35          1 mhid      "cannot say \\(a battery may be present; dsdt 1 ssdt [1-9][0-9]* battery 0 absent 0 ids 1 ac 0"     700
 scenario ac        q35          1 ac        "mains \\(no battery declared; dsdt 1 ssdt [1-9][0-9]* battery 0 absent 0 ids 0 ac 1"                1901
 scenario malformed q35          1 malformed "cannot say \\(a table failed a bound check; dsdt 1 ssdt [1-9][0-9]* $N0"                 2100
+scenario overlap   q35          1 overlap   "cannot say \\(a table failed a bound check; dsdt 1 ssdt [1-9][0-9]* $N0"                 2100
 scenario q35-smp4  q35          4 -         "mains \\(no battery declared; dsdt 1 ssdt [0-9]+ $N0"                                    1101
 
 echo ""

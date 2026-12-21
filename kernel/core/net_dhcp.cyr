@@ -142,6 +142,16 @@ fn dhcpopt_selftest() {
         fail = 1;
     }
 
+    # --- ARM 6 (1.58.0): the addresses an offer may not carry, and two it may ---------------
+    if (dhcp_ip_ok(0) != 0 || dhcp_ip_ok(0x7F000001) != 0 || dhcp_ip_ok(0xE0000001) != 0 || dhcp_ip_ok(0xFFFFFFFF) != 0) {
+        kprintln("dhcpopt: an address no host can have was accepted", 49);
+        fail = 1;
+    }
+    if (dhcp_ip_ok(0x0A00020F) != 1 || dhcp_ip_ok(0xC0A80101) != 1) {
+        kprintln("dhcpopt: an ordinary address was refused", 40);
+        fail = 1;
+    }
+
     if (fail == 0) {
         kprintln("dhcpopt: option lengths are checked against the reader OK", 57);
         return 1;
@@ -153,6 +163,14 @@ fn dhcpopt_selftest() {
 
 fn dhcp_load_u32_be(p) {
     return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3);
+}
+
+# 1.58.0 — can a host have this address? Not 0/8, 127/8, or anything from 224 up. An offer of 0.0.0.0 left the box
+# "leased" with net_ip 0, and one of 127.0.0.1 made every wire frame to it a martian: refused, and the wait goes on.
+fn dhcp_ip_ok(ip) {
+    var o0 = (ip >> 24) & 0xFF;
+    if (o0 == 0 || o0 == 127 || o0 >= 224) { return 0; }
+    return 1;
 }
 
 fn dhcp_store_u32_be(p, v) {
@@ -295,7 +313,7 @@ fn dhcp_init() {
                 if (chaddr_match == 1) {
                     var oo = 240;
                     var mt_off = dhcp_find_option(&rx + oo, n - oo, 53, 1);
-                    if (mt_off >= 0 && load8(&rx + oo + mt_off) == 2) {
+                    if (mt_off >= 0 && load8(&rx + oo + mt_off) == 2 && dhcp_ip_ok(dhcp_load_u32_be(&rx + 16)) == 1) {
                         offered_ip = dhcp_load_u32_be(&rx + 16);
                         var sid_off = dhcp_find_option(&rx + oo, n - oo, 54, 4);
                         if (sid_off >= 0) { server_id = dhcp_load_u32_be(&rx + oo + sid_off); }

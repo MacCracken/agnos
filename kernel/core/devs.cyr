@@ -83,8 +83,8 @@ fn serial_dev_write(buf, count) {
     # the WRITER's own cell (proc.cyr proc_con_noser — scrubbed when its slot is reused, so it dies with it); the
     # kernel's own lines go through kprint / kprintln and never look at it.
     var mirror = 1;
-    var sw_me = proc_current_get();
-    if (sw_me >= 0 && sw_me < 16) { if (load64(&proc_con_noser + sw_me * 8) != 0) { mirror = 0; } }
+    var sw_me = proc_self();
+    if (sw_me >= 0 && sw_me < PROC_MAX) { if (load64(&proc_con_noser + sw_me * 8) != 0) { mirror = 0; } }
     var off = 0;
     while (off < count) {
         var chunk = count - off;

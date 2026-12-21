@@ -49,7 +49,15 @@ var exfat_name_buf[32];                # reconstructed file name (ASCII), up to 
 
 # Partition-relative block read — every exfat read goes through this so
 # the FS works on whichever backend/partition the probe matched.
+# ⛔ 1.58.0 — no sector outside the volume, whatever cluster number the disk gave (fatfs.cyr fat_vol_ok has the why).
+var exfat_vol_sectors = 0;             # the volume's sectors: VolumeLength, no more than its partition
+fn exfat_vol_ok(sector, count) {
+    if (sector < 0) { return 0; }
+    if (sector + count > exfat_vol_sectors) { return 0; }
+    return 1;
+}
 fn exfat_blk_read(sector, buf) {
+    if (exfat_vol_ok(sector, 1) == 0) { return 0 - 1; }
     return blk_read_on(exfat_backend, exfat_partition_first_lba + sector, buf);
 }
 
@@ -57,6 +65,7 @@ fn exfat_blk_read(sector, buf) {
 # `count` partition-relative sectors from `sector` into buf in ONE backend call: on NVMe a <=4 KB run
 # is a single multi-LBA command (block_read_amp), a larger run bounces per-sector (no regression).
 fn exfat_blk_read_sectors(sector, count, buf) {
+    if (exfat_vol_ok(sector, count) == 0) { return 0 - 1; }
     return blk_read_sectors_on(exfat_backend, exfat_partition_first_lba + sector, count, buf);
 }
 
@@ -64,12 +73,23 @@ fn exfat_blk_read_sectors(sector, count, buf) {
 # partition-relative sectors from buf to `sector` in ONE backend call (blk_write_sectors_on): on NVMe
 # a <=4 KB run is a single multi-LBA command, a larger run bounces per-sector (no regression).
 fn exfat_blk_write_sectors(sector, count, buf) {
+    if (exfat_on_esp == 1) { return 0 - 1; }           # 1.58.0: exfat_blk_write's guard covered single sectors only
+    if (exfat_vol_ok(sector, count) == 0) { return 0 - 1; }
     return blk_write_sectors_on(exfat_backend, exfat_partition_first_lba + sector, count, buf);
 }
 
 # Little-endian 32-bit field read from a buffer.
 fn exfat_rd32(p, off) {
     return load8(p + off) | (load8(p + off + 1) << 8) | (load8(p + off + 2) << 16) | (load8(p + off + 3) << 24);
+}
+
+# A 64-bit length (ValidDataLength, DataLength, VolumeLength). Until 1.58.0 only its low half was read and written, so a
+# file of 4 GiB or more read as its length modulo 4 GiB, and a rename wrote that length down.
+fn exfat_rd64(p, off) { return exfat_rd32(p, off) | (exfat_rd32(p, off + 4) << 32); }
+fn exfat_wr64(p, off, v) {
+    var i = 0;
+    while (i < 8) { store8(p + off + i, (v >> (i * 8)) & 0xFF); i = i + 1; }
+    return 0;
 }
 
 # Parse the boot region already loaded in exfat_boot_buf (§ 1). Returns 0
@@ -105,7 +125,7 @@ fn exfat_parse_boot() {
     exfat_cluster_count       = exfat_rd32(&exfat_boot_buf, 92);
     exfat_root_cluster        = exfat_rd32(&exfat_boot_buf, 96);
     exfat_num_fats            = load8(&exfat_boot_buf + 110);
-    exfat_volume_length       = exfat_rd32(&exfat_boot_buf, 72);
+    exfat_volume_length       = exfat_rd64(&exfat_boot_buf, 72);
 
     if (exfat_fat_offset == 0) { return 0 - 1; }
     if (exfat_cluster_heap_offset == 0) { return 0 - 1; }
@@ -113,6 +133,16 @@ fn exfat_parse_boot() {
     if (exfat_root_cluster < 2) { return 0 - 1; }
     if (exfat_sectors_per_cluster == 0) { return 0 - 1; }
     if (exfat_num_fats == 0) { return 0 - 1; }
+    # 1.58.0 — cut to what is there, as fatfs_parse_bpb: the volume ends with its partition (exfat_vol_sectors was the
+    # partition's length on entry), a cluster exists only when its data is inside the volume and its entry inside the
+    # FAT (Linux exfat_read_boot_sector refuses a "bogus fat length" shorter than the cluster count).
+    if (exfat_volume_length < 1) { return 0 - 1; }
+    if (exfat_vol_sectors > exfat_volume_length) { exfat_vol_sectors = exfat_volume_length; }
+    var in_vol = (exfat_vol_sectors - exfat_cluster_heap_offset) / exfat_sectors_per_cluster;
+    if (exfat_cluster_count > in_vol) { exfat_cluster_count = in_vol; }
+    var in_fat = exfat_fat_length * 128 - 2;
+    if (exfat_cluster_count > in_fat) { exfat_cluster_count = in_fat; }
+    if (exfat_cluster_count < 1) { return 0 - 1; }
     return 0;
 }
 
@@ -282,15 +312,18 @@ fn exfat_chain_overrun(steps) {
 
 # Try to mount an exFAT volume on (backend, partition base LBA). Sets the
 # mount target, reads + parses the boot region. Returns 1 on a valid
-# candidate, 0 otherwise.
-fn exfat_probe_backend(tag, part_lba) {
+# candidate, 0 otherwise. `part_sectors` is the partition's length, 0 for a whole disk.
+fn exfat_probe_backend(tag, part_lba, part_sectors) {
     if (blk_is_registered(tag) == 0) { return 0; }
+    if (part_lba > 0 && part_sectors < 1) { return 0; }
     # ⛔ 1.57.12 — 512 B-LBA backends only, checked before the first read: exfat_blk_read moves one device LBA into a
     # 512 B buffer (exfat_boot_buf / _dir_buf / _fat_buf are `var X[64]`), so on a 4096 B-LBA backend this probe wrote
     # 3,584 bytes past exfat_boot_buf at every boot (fatfs_probe_backend has the same note).
     if (blk_lba_bytes_for(tag) != 512) { return 0; }
     exfat_backend = tag;
     exfat_partition_first_lba = part_lba;
+    exfat_vol_sectors = part_sectors;                # exfat_parse_boot cuts it to the volume
+    if (part_sectors == 0) { exfat_vol_sectors = 0x0FFFFFFFFFFFFFFF; }
     exfat_fat_buf_sec = 0 - 1;                       # invalidate FAT cache
     if (exfat_blk_read(0, &exfat_boot_buf) != 0) { return 0; }
     if (exfat_parse_boot() != 0) { return 0; }
@@ -360,7 +393,7 @@ fn exfat_init() {
         if (blk_is_registered(tag) == 0) { continue; }
 
         # Whole-disk exFAT (no partition table).
-        if (exfat_probe_backend(tag, 0) == 1) { exfat_on_esp = 0; matched = 1; break; }
+        if (exfat_probe_backend(tag, 0, 0) == 1) { exfat_on_esp = 0; matched = 1; break; }
 
         # Partition-aware: GPT is parsed only against blk_active. exFAT
         # lives in ESP or Microsoft-Basic-Data partitions. Record whether the
@@ -378,7 +411,7 @@ fn exfat_init() {
                         if (gpt_q_type_hi == GPT_TYPE_MSFT_BASIC_HI) { is_cand = 1; }
                     }
                     if (is_cand == 0) { continue; }
-                    if (exfat_probe_backend(tag, gpt_q_first_lba) == 1) { exfat_on_esp = is_esp; matched = 1; break; }
+                    if (exfat_probe_backend(tag, gpt_q_first_lba, gpt_q_sectors) == 1) { exfat_on_esp = is_esp; matched = 1; break; }
                 }
             }
         }
@@ -635,15 +668,48 @@ fn exfat_find(name, namelen, result_ptr) {
     return exfat_find_in_dir(0, name, namelen, result_ptr);
 }
 
+# ⛔ 1.58.0 — A DIRECTORY'S CLUSTERS ARE NOT ALWAYS IN THE FAT. Its stream entry can say NoFatChain, as a file's can: the
+# clusters are the DataLength's worth that follow the first, and their FAT entries mean nothing. Linux and Windows make
+# every directory that way and keep it so while it grows in place; the walks here followed the FAT, so a directory of
+# more than one such cluster ended after its first — a name further on was "not found", and a create put its entry in a
+# new cluster that nothing else ever reads. A directory is named by a HANDLE since: its first cluster (0 = the root),
+# and in bits 32 and up the number of its clusters when they are contiguous, else 0 (the FAT has the chain).
+fn exfat_dir_first(h) {
+    var c = h & 0xFFFFFFFF;
+    if (c < 2) { return exfat_root_cluster; }
+    return c;
+}
+fn exfat_dir_next(h, clus) {                  # the cluster after `clus` in directory h, 0 at its end
+    var n = h >> 32;
+    if (n == 0) { return exfat_next_cluster(clus); }
+    if (clus + 1 >= (h & 0xFFFFFFFF) + n) { return 0; }
+    return clus + 1;                          # every walk tests it against the cluster count
+}
+fn exfat_dir_handle(first, len, nfc) {
+    if (nfc != 1) { return first; }
+    var n = (len + exfat_bytes_per_cluster - 1) / exfat_bytes_per_cluster;
+    if (len < 1 || n > exfat_cluster_count) { n = 1; }
+    return first | (n << 32);
+}
+# Where the directory last resolved (exfat_resolve_parent) has its own entry set, for its length to grow with it: the
+# sectors the set lies in, the slot in the first, the count of entries. count 0 = the root, which has none.
+var exfat_pdir_secs[3];
+var exfat_pdir_slot = 0;
+var exfat_pdir_count = 0;
+var exfat_conv_from = 0;                      # a contiguous handle whose directory was moved into the FAT, and what
+var exfat_conv_to = 0;                        # it is now (exfat_dir_grow)
+
 # Search one directory (root or subdir cluster chain) for a name.
 fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
     if (exfat_active == 0) { return 0 - 1; }
     var eps = 512 / 32;
-    var clus = start_clus;
-    if (clus < 2) { clus = exfat_root_cluster; }
+    var clus = exfat_dir_first(start_clus);
     var max_c = exfat_cluster_count + 2;
     var guard = 0;
 
+    var secs[24];                # the sectors the set being collected lies in (19 entries reach over 3)
+    var set_vdl = 0;
+    var wide = 0;                # 1 = the name has a character past U+00FF, which no name typed here can be
     var collecting = 0;          # 1 while inside a 0x85 set
     var remaining = 0;           # secondary entries still to consume
     var name_chars = 0;          # NameLength from the 0xC0 entry
@@ -670,7 +736,9 @@ fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
                         set_cnt_l = 1 + remaining;               # total entries in the set
                         set_sec_l = base + s;                    # where the 0x85 lives
                         set_slot_l = e;
-                        collecting = 1;
+                        store64(&secs, base + s);
+                        wide = 0;
+                        if (remaining > 0) { collecting = 1; }   # 1.58.0: a set of 0 more swallowed the directory's rest
                         name_chars = 0;
                         name_got = 0;
                         set_first = 0;
@@ -679,12 +747,15 @@ fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
                     }
                     # 0x81/0x82/0x83 + not-in-use entries: skip (single).
                 } else {
+                    var sx = (set_slot_l + set_cnt_l - remaining) / eps;
+                    if (sx < 3) { store64(&secs + sx * 8, base + s); }
                     if (t == 0xC0) {                             # Stream Extension
                         var flags = load8(ep + 1);
                         set_nfc = (flags >> 1) & 1;              # GeneralSecondaryFlags bit1
                         name_chars = load8(ep + 3);              # NameLength (chars)
+                        set_vdl = exfat_rd64(ep, 8);             # ValidDataLength
                         set_first = exfat_rd32(ep, 20);          # FirstCluster
-                        set_len = exfat_rd32(ep, 24);            # DataLength (low 32 bits)
+                        set_len = exfat_rd64(ep, 24);            # DataLength
                     } else {
                         if (t == 0xC1) {                         # File Name (15 UTF-16 chars)
                             var j = 0;
@@ -693,6 +764,9 @@ fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
                                     if (name_got < 255) {
                                         store8(&exfat_name_buf + name_got, load8(ep + 2 + j * 2));
                                     }
+                                    # 1.58.0: only the low byte was compared, so "A" found (and deleted) a file
+                                    # named U+0141
+                                    if (load8(ep + 3 + j * 2) != 0) { wide = 1; }
                                     name_got = name_got + 1;
                                 }
                                 j = j + 1;
@@ -702,30 +776,28 @@ fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
                     remaining = remaining - 1;
                     if (remaining == 0) {                        # set complete
                         collecting = 0;
-                        if (exfat_name_eq(name, namelen, name_chars) == 1) {
+                        if (wide == 0 && exfat_name_eq(name, namelen, name_chars) == 1) {
                             store64(result_ptr, set_first);
                             store64(result_ptr + 8, set_len);
                             store64(result_ptr + 16, set_nfc);
                             exfat_set_sec = set_sec_l;
                             exfat_set_slot = set_slot_l;
                             exfat_set_count = set_cnt_l;
+                            exfat_set_vdl = set_vdl;
+                            memcpy(&exfat_set_secs, &secs, 24);
                             return 1;
                         }
                     }
                 }
             }
         }
-        clus = exfat_next_cluster(clus);
+        clus = exfat_dir_next(start_clus, clus);
         guard = guard + 1;
         if (exfat_chain_overrun(guard) == 1) { return 0 - 1; }
     }
     return 0;
 }
 
-# Open a file by name into a VFS memfile (mirrors fatfs_open). Caps the
-# read at one page (4 KB) like fatfs; a streaming / bigger memfile is a
-# follow-on. Returns the fd, or -1. Shell `cat` wiring is deferred to the
-# 1.39.x VFS lift (same as fatfs).
 # Walk a path's leading components, returning the parent directory's cluster
 # (0 = root) and setting exfat_leaf_off/len for the final component. Returns
 # -1 if any intermediate component is missing or is not a directory, or the
@@ -733,6 +805,8 @@ fn exfat_find_in_dir(start_clus, name, namelen, result_ptr) {
 var exfat_leaf_off = 0;
 var exfat_leaf_len = 0;
 fn exfat_resolve_parent(path, pathlen) {
+    exfat_pdir_count = 0;
+    exfat_conv_from = 0;
     var last_slash = 0 - 1;
     var i = 0;
     while (i < pathlen) { if (load8(path + i) == 47) { last_slash = i; } i = i + 1; }
@@ -756,7 +830,11 @@ fn exfat_resolve_parent(path, pathlen) {
                 # confirm directory via the 0x85 FileAttributes (offset +4, bit 0x10)
                 if (exfat_blk_read(exfat_set_sec, &exfat_dir_buf) != 0) { return 0 - 1; }
                 if ((load8(&exfat_dir_buf + exfat_set_slot * 32 + 4) & 0x10) == 0) { return 0 - 1; }
-                dir_clus = load64(&rr);
+                if (load64(&rr) < 2) { return 0 - 1; }       # 1.58.0: a directory with no cluster is not the root
+                dir_clus = exfat_dir_handle(load64(&rr), load64(&rr + 8), load64(&rr + 16));
+                memcpy(&exfat_pdir_secs, &exfat_set_secs, 24);
+                exfat_pdir_slot = exfat_set_slot;
+                exfat_pdir_count = exfat_set_count;
             }
             cs = p + 1;
         }
@@ -765,21 +843,121 @@ fn exfat_resolve_parent(path, pathlen) {
     return dir_clus;
 }
 
-fn exfat_open(name, namelen) {
+# (1.58.0) vfs_sec_lookup's exFAT half: 1 = a regular file, result = [first cluster (0 = empty), length, NoFatChain];
+# 0 = no such name; -1 = an error; -2 = a directory. Leaves the primary entry's sector in exfat_dir_buf.
+fn exfat_lookup_file(name, namelen, result) {
     if (exfat_active == 0) { return 0 - 1; }
-    var res[24];
     var dir_clus = exfat_resolve_parent(name, namelen);
     if (dir_clus < 0) { return 0 - 1; }
-    if (exfat_find_in_dir(dir_clus, name + exfat_leaf_off, exfat_leaf_len, &res) != 1) { return 0 - 1; }
-    var first = load64(&res);
-    var len = load64(&res + 8);
-    var nfc = load64(&res + 16);
-    if (first < 2) { return 0 - 1; }
-    var cap = len;
-    if (cap > 4096) { cap = 4096; }
-    var got = exfat_read(first, nfc, &exfat_file_buf, cap);
-    if (got < 0) { return 0 - 1; }
-    return vfs_create_memfile(&exfat_file_buf, got);
+    var f = exfat_find_in_dir(dir_clus, name + exfat_leaf_off, exfat_leaf_len, result);
+    if (f != 1) { return f; }
+    if (exfat_blk_read(exfat_set_sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+    if ((load8(&exfat_dir_buf + exfat_set_slot * 32 + 4) & 0x10) != 0) { return 0 - 2; }
+    if (exfat_file_ok(load64(result), load64(result + 8)) == 0) { return 0 - 1; }
+    return 1;
+}
+# The whole file just looked up, `len` bytes of it, for vfs.cyr vfs_sec_wfile_append. Bytes read / -1.
+fn exfat_read_whole(first, nfc, dst, len) {
+    var got = 0;
+    var valid = exfat_set_vdl;
+    while (got < len) {
+        var n = exfat_read_at(first, nfc, got, dst + got, len - got, valid);
+        if (n < 1) { return 0 - 1; }
+        got = got + n;
+    }
+    return got;
+}
+# Can a file start at cluster `first` and hold `len` bytes here? 1 / 0.
+fn exfat_file_ok(first, len) {
+    if (len < 0) { return 0; }
+    if (first < 2) { if (first == 0 && len == 0) { return 1; } return 0; }
+    if (first > exfat_cluster_count + 1) { return 0; }
+    if (len / exfat_bytes_per_cluster > exfat_cluster_count) { return 0; }
+    return 1;
+}
+# (1.58.0) A read fd (vfs.cyr vfs_sec_rfile_open has why it streams). Its identity: the first cluster and the stream
+# entry's NameHash.
+fn exfat_open(name, namelen) {
+    var res[24];
+    if (exfat_lookup_file(name, namelen, &res) != 1) { return 0 - 1; }
+    var sec = exfat_set_sec;
+    var slot = exfat_set_slot;
+    if (exfat_set_load(&exfat_set_secs, slot, 2) != 0) { return 0 - 1; }
+    var ident = load64(&res) | ((load8(&exfat_set_buf + 36) | (load8(&exfat_set_buf + 37) << 8)) << 32);
+    return vfs_sec_rfile_open((sec << 9) | (slot << 1) | 1, ident);
+}
+# The entry a read fd names, found again: 1 and [first cluster, length, NoFatChain], or -1 when it is gone or another
+# file's now. The stream entry follows the primary one, in the next sector when that one is its sector's last (a directory
+# is a run of sectors inside a cluster; one that ends a cluster has its stream entry elsewhere: exfat_rd_next).
+fn exfat_rd_entry(sec, slot, ident, result) {
+    if (exfat_active == 0) { return 0 - 1; }
+    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+    var ep = &exfat_dir_buf + slot * 32;
+    if (load8(ep) != 0x85) { return 0 - 1; }
+    if ((load8(ep + 4) & 0x10) != 0) { return 0 - 1; }
+    var sp = ep + 32;
+    if (slot == 15) {
+        if (exfat_blk_read(exfat_rd_next(sec), &exfat_dir_buf) != 0) { return 0 - 1; }
+        sp = &exfat_dir_buf;
+    }
+    if (load8(sp) != 0xC0) { return 0 - 1; }
+    var first = exfat_rd32(sp, 20);
+    if ((load8(sp + 4) | (load8(sp + 5) << 8)) != ident >> 32) { if (first == 0 || first != (ident & 0xFFFFFFFF)) { return 0 - 1; } }
+    var len = exfat_rd64(sp, 24);
+    if (exfat_file_ok(first, len) == 0) { return 0 - 1; }
+    exfat_set_vdl = exfat_rd64(sp, 8);
+    store64(result, first);
+    store64(result + 8, len);
+    store64(result + 16, (load8(sp + 1) >> 1) & 1);
+    return 1;
+}
+# The directory sector after `sec`: the next one of its cluster, or the first of the next cluster — by the FAT when it has
+# one, else the cluster that follows (a contiguous directory). exfat_rd_entry checks what it finds there.
+fn exfat_rd_next(sec) {
+    var rel = sec + 1 - exfat_cluster_heap_offset;
+    if (rel % exfat_sectors_per_cluster != 0) { return sec + 1; }
+    var nc = exfat_next_cluster(rel / exfat_sectors_per_cluster + 1);
+    if (nc < 2) { return sec + 1; }
+    return exfat_cluster_sector(nc);
+}
+# Read `count` bytes at byte `off` (the caller has bounded off + count by the length), through exfat_file_buf: `buf` is a
+# user pointer. Bytes read, or -1 when none could be. ⛔ Past `valid` (ValidDataLength) the clusters hold whatever was on
+# the disk before: they read as zeros.
+fn exfat_read_at(first, nfc, off, buf, count, valid) {
+    if (off >= valid) { memset(buf, 0, count); return count; }
+    if (count > valid - off) { count = valid - off; }
+    var bpc = exfat_bytes_per_cluster;
+    var skip = off / bpc;
+    if (first < 2 || skip > exfat_cluster_count) { return 0 - 1; }
+    var c = first;
+    if (nfc == 1) { c = c + skip; skip = 0; }
+    while (skip > 0) {
+        c = exfat_next_cluster(c);
+        if (c < 2) { return 0 - 1; }
+        skip = skip - 1;
+    }
+    var within = off % bpc;
+    var done = 0;
+    while (done < count) {
+        if (c < 2 || c > exfat_cluster_count + 1) { break; }
+        var so = within % 512;
+        var n = 8;                                                   # sectors: a buffer's worth, to the cluster's end
+        if (n > (bpc - within + so) / 512) { n = (bpc - within + so) / 512; }
+        var need = (so + count - done + 511) / 512;
+        if (n > need) { n = need; }
+        if (exfat_blk_read_sectors(exfat_cluster_sector(c) + within / 512, n, &exfat_file_buf) != 0) { break; }
+        var take = n * 512 - so;
+        if (take > count - done) { take = count - done; }
+        memcpy(buf + done, &exfat_file_buf + so, take);
+        done = done + take;
+        within = within + take;
+        if (within >= bpc) {
+            within = 0;
+            if (nfc == 1) { c = c + 1; } else { c = exfat_next_cluster(c); }
+        }
+    }
+    if (done == 0) { return 0 - 1; }
+    return done;
 }
 
 # Count the in-use File entries (0x85) in the root — a lightweight `ls`
@@ -941,6 +1119,63 @@ var exfat_w_slot = 0;
 var exfat_set_sec = 0;
 var exfat_set_slot = 0;
 var exfat_set_count = 0;
+var exfat_set_secs[3];                 # 1.58.0: every sector the set lies in, in order
+var exfat_set_vdl = 0;                 # and its ValidDataLength
+
+# ⭐ 1.58.0 — A SET MAY CROSS A SECTOR. exfat_dir_append_set_in lays sets end to end, so about one in five starts in one
+# sector and ends in the next, and every op on an existing set refused those ("follow-on"): such a file could be created
+# and read, and never rewritten, renamed or deleted — nor, now, appended to. The set is taken through exfat_set_buf.
+fn exfat_set_load(secs, slot, count) {
+    if (count < 2 || count > 19) { return 0 - 1; }
+    var i = 0;
+    var cur = 0 - 1;
+    while (i < count) {
+        var a = slot + i;
+        if (a / 16 != cur) {
+            cur = a / 16;
+            if (exfat_blk_read(load64(secs + cur * 8), &exfat_dir_buf) != 0) { return 0 - 1; }
+        }
+        memcpy(&exfat_set_buf + i * 32, &exfat_dir_buf + (a % 16) * 32, 32);
+        i = i + 1;
+    }
+    return 0;
+}
+# Put exfat_set_buf's `count` entries back, the last sector first: until the one with the primary entry is written, its
+# SetChecksum is the old set's, and a cut leaves a set that fails its checksum rather than one that names two things.
+fn exfat_set_store(secs, slot, count) {
+    var s = (slot + count - 1) / 16;
+    while (s >= 0) {
+        if (exfat_blk_read(load64(secs + s * 8), &exfat_dir_buf) != 0) { return 0 - 1; }
+        var i = 0;
+        while (i < count) {
+            var a = slot + i;
+            if (a / 16 == s) { memcpy(&exfat_dir_buf + (a % 16) * 32, &exfat_set_buf + i * 32, 32); }
+            i = i + 1;
+        }
+        if (exfat_blk_write(load64(secs + s * 8), &exfat_dir_buf) != 0) { return 0 - 1; }
+        s = s - 1;
+    }
+    return 0;
+}
+# SetChecksum of the `count` entries in exfat_set_buf, stamped into the primary one.
+fn exfat_set_stamp(count) {
+    var chk = 0;
+    var i = 0;
+    while (i < count * 32) {
+        if (i != 2) { if (i != 3) { chk = exfat_csum16(chk, load8(&exfat_set_buf + i)); } }
+        i = i + 1;
+    }
+    store8(&exfat_set_buf + 2, chk & 0xFF);
+    store8(&exfat_set_buf + 3, (chk >> 8) & 0xFF);
+    return 0;
+}
+# Take the set out of use: InUse (0x80) cleared on every entry.
+fn exfat_set_unuse(secs, slot, count) {
+    if (exfat_set_load(secs, slot, count) != 0) { return 0 - 1; }
+    var i = 0;
+    while (i < count) { store8(&exfat_set_buf + i * 32, load8(&exfat_set_buf + i * 32) & 0x7F); i = i + 1; }
+    return exfat_set_store(secs, slot, count);
+}
 
 # Write a 32-bit exFAT FAT entry (1.34.4 — the root directory is FAT-chained,
 # unlike NoFatChain data files, so extending it needs FAT writes). Invalidates
@@ -965,6 +1200,46 @@ fn exfat_dir_entries_per_cluster() {
     return (512 / 32) * exfat_sectors_per_cluster;
 }
 
+# One more cluster for directory h, whose last one is `last`: its number, or 0 with the directory as it was.
+# ⭐ 1.58.0 — THE DIRECTORY'S OWN ENTRY SAYS HOW LONG IT IS (the root has none), and it was never told: a subdirectory of
+# more than one cluster had entries past its DataLength, which Linux and Windows do not read, so the files agnos put there
+# were on no other machine. The new cluster goes in the FAT chain; a contiguous directory (exfat_dir_handle) is written
+# into the FAT first, and its set then says so (Linux exfat_find_empty_entry: exfat_chain_cont_cluster).
+var exfat_grow_sav[80];                       # the set an append is laying down, over the growth it needs
+fn exfat_dir_grow(h, last) {
+    memcpy(&exfat_grow_sav, &exfat_set_buf, 640);
+    var r = exfat_dir_grow_inner(h, last);
+    memcpy(&exfat_set_buf, &exfat_grow_sav, 640);
+    return r;
+}
+fn exfat_dir_grow_inner(h, last) {
+    var sub = 0;
+    if (h != 0) { sub = 1; }
+    if (sub == 1) { if (exfat_pdir_count == 0 || exfat_set_load(&exfat_pdir_secs, exfat_pdir_slot, exfat_pdir_count) != 0) { return 0; } }
+    var c = exfat_alloc_contiguous(1);
+    if (c == 0) { return 0; }
+    var bad = 0;
+    if (exfat_zero_cluster(c) != 0) { bad = 1; }
+    if (bad == 0) { if (exfat_fat_set(c, 0xFFFFFFFF) != 0) { bad = 1; } }                 # EOC
+    var n = h >> 32;
+    var k = h & 0xFFFFFFFF;
+    if (n > 0) {
+        while (k < last && bad == 0) { if (exfat_fat_set(k, k + 1) != 0) { bad = 1; } k = k + 1; }
+    }
+    if (bad == 0) { if (exfat_fat_set(last, c) != 0) { bad = 1; } }
+    if (bad == 1) { exfat_bitmap_set(c, 0); return 0; }
+    if (sub == 0) { return c; }
+    if (exfat_set_load(&exfat_pdir_secs, exfat_pdir_slot, exfat_pdir_count) != 0) { return 0; }
+    var len = exfat_rd64(&exfat_set_buf, 32 + 24) + exfat_bytes_per_cluster;
+    exfat_wr64(&exfat_set_buf, 32 + 8, len);
+    exfat_wr64(&exfat_set_buf, 32 + 24, len);
+    store8(&exfat_set_buf + 32 + 1, 0x01);                                                # allocated, in the FAT
+    exfat_set_stamp(exfat_pdir_count);
+    if (exfat_set_store(&exfat_pdir_secs, exfat_pdir_slot, exfat_pdir_count) != 0) { return 0; }
+    if (n > 0) { exfat_conv_from = h; exfat_conv_to = h & 0xFFFFFFFF; }
+    return c;
+}
+
 # Map root-dir linear entry index `lin` → the cluster holding it, EXTENDING
 # the FAT-chained root by fresh zeroed clusters as needed (1.34.4). exFAT
 # directories are byte streams terminated by a 0x00 end-of-dir entry, so a
@@ -977,26 +1252,16 @@ fn exfat_root_cluster_for_index(lin) {
 fn exfat_dir_cluster_for_index_in(start_clus, lin) {
     var epc = exfat_dir_entries_per_cluster();
     var cidx = lin / epc;
-    var clus = start_clus;
-    if (clus < 2) { clus = exfat_root_cluster; }
+    if (exfat_conv_from != 0 && start_clus == exfat_conv_from) { start_clus = exfat_conv_to; }
+    var clus = exfat_dir_first(start_clus);
     var i = 0;
     var guard = 0;
     while (i < cidx) {
-        var nxt = exfat_next_cluster(clus);
-        if (nxt < 2) {                                  # chain end → extend
-            var c = exfat_alloc_contiguous(1);
-            if (c == 0) { return 0; }                   # ENOSPC
-            if (exfat_fat_set(clus, c) != 0) { return 0; }
-            if (exfat_fat_set(c, 0xFFFFFFFF) != 0) { return 0; }   # EOC
-            var base = exfat_cluster_sector(c);
-            var s = 0;
-            while (s < exfat_sectors_per_cluster) {
-                var z = 0;
-                while (z < 512) { store8(&exfat_data_buf + z, 0); z = z + 1; }
-                if (exfat_blk_write(base + s, &exfat_data_buf) != 0) { return 0; }
-                s = s + 1;
-            }
-            nxt = c;
+        var nxt = exfat_dir_next(start_clus, clus);
+        if (nxt < 2) {                                  # its end → extend
+            nxt = exfat_dir_grow(start_clus, clus);
+            if (nxt == 0) { return 0; }                 # ENOSPC / error
+            if (exfat_conv_from != 0 && start_clus == exfat_conv_from) { start_clus = exfat_conv_to; }
         }
         clus = nxt;
         i = i + 1;
@@ -1014,8 +1279,7 @@ fn exfat_dir_end_index() {
 }
 fn exfat_dir_end_index_in(start_clus) {
     var eps = 512 / 32;
-    var clus = start_clus;
-    if (clus < 2) { clus = exfat_root_cluster; }
+    var clus = exfat_dir_first(start_clus);
     var max_c = exfat_cluster_count + 2;
     var lin = 0;
     var guard = 0;
@@ -1029,7 +1293,7 @@ fn exfat_dir_end_index_in(start_clus) {
                 lin = lin + 1;
             }
         }
-        clus = exfat_next_cluster(clus);
+        clus = exfat_dir_next(start_clus, clus);
         guard = guard + 1;
         if (exfat_chain_overrun(guard) == 1) { return lin; }
     }
@@ -1050,6 +1314,11 @@ fn exfat_dir_append_set_in(dir_clus, setbase, total) {
     var eps = 512 / 32;
     var epc = exfat_dir_entries_per_cluster();
     var lin = exfat_dir_end_index_in(dir_clus);
+    # ensure the entry after the set exists + is 0x00 (end-of-dir); a freshly
+    # extended cluster is already zeroed, so this only extends if needed.
+    # 1.58.0: BEFORE the set is written, not after: with no cluster to extend by,
+    # the call answered -1 over a set that was there, whole or half.
+    if (exfat_dir_cluster_for_index_in(dir_clus, lin + total) == 0) { return 0 - 1; }
     var j = 0;
     while (j < total) {
         var li = lin + j;
@@ -1065,9 +1334,6 @@ fn exfat_dir_append_set_in(dir_clus, setbase, total) {
         if (exfat_blk_write(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
         j = j + 1;
     }
-    # ensure the entry after the set exists + is 0x00 (end-of-dir); a freshly
-    # extended cluster is already zeroed, so this only extends if needed.
-    if (exfat_dir_cluster_for_index_in(dir_clus, lin + total) == 0) { return 0 - 1; }
     return 0;
 }
 
@@ -1084,6 +1350,7 @@ var exfat_set_buf[80];
 # append point — spanning sector/cluster boundaries + extending the root as
 # needed (exfat_dir_append_set). ASCII names. Caller already refused an
 # existing name + wrote any data. Returns 0/-1.
+var exfat_emit_vdl = 0 - 1;                   # a ValidDataLength other than `len` (exfat_rename), -1 = none
 fn exfat_emit_set(name, namelen, first, len, flags, fattr) {
     return exfat_emit_set_in(0, name, namelen, first, len, flags, fattr);
 }
@@ -1111,19 +1378,14 @@ fn exfat_emit_set_in(dir_clus, name, namelen, first, len, flags, fattr) {
     var nh = exfat_name_hash(name, namelen);
     store8(setbase + so + 4, nh & 0xFF);             # NameHash
     store8(setbase + so + 5, (nh >> 8) & 0xFF);
-    # ValidDataLength @8 (8 bytes) + DataLength @24 (8 bytes) = len (low 32).
-    store8(setbase + so + 8, len & 0xFF);
-    store8(setbase + so + 9, (len >> 8) & 0xFF);
-    store8(setbase + so + 10, (len >> 16) & 0xFF);
-    store8(setbase + so + 11, (len >> 24) & 0xFF);
+    # ValidDataLength @8 (8 bytes) + DataLength @24 (8 bytes) = len.
+    exfat_wr64(setbase, so + 8, len);
+    if (exfat_emit_vdl >= 0) { exfat_wr64(setbase, so + 8, exfat_emit_vdl); }
     store8(setbase + so + 20, first & 0xFF);         # FirstCluster
     store8(setbase + so + 21, (first >> 8) & 0xFF);
     store8(setbase + so + 22, (first >> 16) & 0xFF);
     store8(setbase + so + 23, (first >> 24) & 0xFF);
-    store8(setbase + so + 24, len & 0xFF);           # DataLength
-    store8(setbase + so + 25, (len >> 8) & 0xFF);
-    store8(setbase + so + 26, (len >> 16) & 0xFF);
-    store8(setbase + so + 27, (len >> 24) & 0xFF);
+    exfat_wr64(setbase, so + 24, len);               # DataLength
     # 0xC1 File-Name entries
     var k = 0;
     while (k < ncname) {
@@ -1196,6 +1458,7 @@ fn exfat_bitmap_load_byte(byte_off) {
 # On IO error returns 1 (never hand out a cluster we couldn't verify free).
 fn exfat_bitmap_get(cluster) {
     var idx = cluster - 2;
+    if (idx < 0 || idx >= exfat_cluster_count) { return 1; }
     var o = exfat_bitmap_load_byte(idx / 8);
     if (o < 0) { return 1; }
     return (load8(&exfat_bmp_buf + o) >> (idx % 8)) & 1;
@@ -1205,6 +1468,9 @@ fn exfat_bitmap_get(cluster) {
 # byte's sector. Returns 0/-1.
 fn exfat_bitmap_set(cluster, val) {
     var idx = cluster - 2;
+    # 1.58.0: a cluster the volume does not have. A contiguous file's clusters are counted from its DataLength, so a
+    # length of 2^60 set and cleared "bits" of whatever followed the bitmap, one at a time, under fs_lock.
+    if (idx < 0 || idx >= exfat_cluster_count) { return 0 - 1; }
     var bit = idx % 8;
     var o = exfat_bitmap_load_byte(idx / 8);
     if (o < 0) { return 0 - 1; }
@@ -1271,24 +1537,26 @@ fn exfat_write_file(name, namelen, src, len) {
     var old_first = 0;
     var old_len = 0;
     var old_nfc = 0;
-    var ov_sec = 0;
+    var ov_secs[24];
     var ov_slot = 0;
     var ov_count = 0;
     var tmp[24];
-    if (exfat_find_in_dir(dir_clus, lo, ll, &tmp) == 1) {
+    var fnd = exfat_find_in_dir(dir_clus, lo, ll, &tmp);
+    if (fnd < 0) { return 0 - 1; }                   # 1.58.0: unreadable is not "no such name"
+    if (fnd == 1) {
         existed = 1;
         old_first = load64(&tmp);
         old_len = load64(&tmp + 8);
         old_nfc = load64(&tmp + 16);
-        ov_sec = exfat_set_sec;
+        memcpy(&ov_secs, &exfat_set_secs, 24);
         ov_slot = exfat_set_slot;
         ov_count = exfat_set_count;
-        if (ov_slot + ov_count > 16) { return 0 - 1; }   # spanning set (follow-on)
+        if (ov_count > 19) { return 0 - 1; }
         # 1.41.10: refuse to overwrite a DIRECTORY (FileAttributes bit 0x10) —
         # would clear its dir-set + free its cluster chain → on-disk FS
         # corruption. Re-read the set primary's block (find may have scanned past
         # it; mirrors exfat_rmdir's dir-confirm). Only fires on write-to-a-dir.
-        if (exfat_blk_read(ov_sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+        if (exfat_blk_read(load64(&ov_secs), &exfat_dir_buf) != 0) { return 0 - 1; }
         if ((load8(&exfat_dir_buf + ov_slot * 32 + 4) & 0x10) != 0) { return 0 - 1; }
     }
 
@@ -1312,19 +1580,19 @@ fn exfat_write_file(name, namelen, src, len) {
         var epart = len - efull * 512;
         var ews = 0;
         if (efull > 0) {
-            if (exfat_blk_write_sectors(base0, efull, src) != 0) { return 0 - 1; }
+            if (exfat_blk_write_sectors(base0, efull, src) != 0) { exfat_free_clusters(first, len, 1); return 0 - 1; }
             ews = efull;
         }
         if (epart > 0) {
             memcpy(&exfat_data_buf, src + efull * 512, epart);
             memset(&exfat_data_buf + epart, 0, 512 - epart);
-            if (exfat_blk_write(base0 + ews, &exfat_data_buf) != 0) { return 0 - 1; }
+            if (exfat_blk_write(base0 + ews, &exfat_data_buf) != 0) { exfat_free_clusters(first, len, 1); return 0 - 1; }
             ews = ews + 1;
         }
         if (ews < total_sectors) {
             memset(&exfat_data_buf, 0, 512);
             while (ews < total_sectors) {
-                if (exfat_blk_write(base0 + ews, &exfat_data_buf) != 0) { return 0 - 1; }
+                if (exfat_blk_write(base0 + ews, &exfat_data_buf) != 0) { exfat_free_clusters(first, len, 1); return 0 - 1; }
                 ews = ews + 1;
             }
         }
@@ -1332,13 +1600,14 @@ fn exfat_write_file(name, namelen, src, len) {
     }
 
     if (existed == 1) {
-        if (exfat_set_update_alloc(ov_sec, ov_slot, ov_count, first, len, flags) != 0) { return 0 - 1; }
+        if (exfat_set_update_alloc(&ov_secs, ov_slot, ov_count, first, len, flags) != 0) { return 0 - 1; }
         if (old_first >= 2) { if (exfat_free_clusters(old_first, old_len, old_nfc) != 0) { return 0 - 1; } }
         exfat_update_percent_in_use();
         return 0;
     }
     var rc = exfat_emit_set_in(dir_clus, lo, ll, first, len, flags, 0x20);
     if (rc == 0) { exfat_update_percent_in_use(); }
+    elif (first >= 2) { exfat_free_clusters(first, len, 1); }     # 1.58.0: no entry was written, so nothing names them
     return rc;
 }
 
@@ -1376,10 +1645,10 @@ fn exfat_free_clusters(first, len, nfc) {
 # Delete a file: clear the InUse bit (0x80) on every entry of its dir-set
 # (0x85→0x05, 0xC0→0x40, 0xC1→0x41) FIRST (file no longer referenced), THEN
 # free its clusters — so a crash leaves at worst a bitmap leak (fsck-
-# fixable), never a live dirent → freed/cross-linked cluster. Requires the
-# set to fit one sector (the writer only makes such sets; a spanning set is
-# a follow-on). Returns 0/-1.
-fn exfat_delete(name, namelen) {
+# fixable), never a live dirent → freed/cross-linked cluster. Returns 0/-1.
+# ⛔ 1.58.0 — a DIRECTORY is refused (unlink#30; rmdir#10 removes an empty one): it went like a file, contents and all.
+fn exfat_delete(name, namelen) { return exfat_remove(name, namelen, 0); }
+fn exfat_remove(name, namelen, want_dir) {
     if (exfat_active == 0) { return 0 - 1; }
     var dir_clus = exfat_resolve_parent(name, namelen);
     if (dir_clus < 0) { return 0 - 1; }
@@ -1388,19 +1657,12 @@ fn exfat_delete(name, namelen) {
     var first = load64(&res);
     var len = load64(&res + 8);
     var nfc = load64(&res + 16);
-    var sec = exfat_set_sec;
-    var slot = exfat_set_slot;
-    var count = exfat_set_count;
-    if (slot + count > 16) { return 0 - 1; }         # set spans a sector (follow-on)
-    # 1. clear InUse on every entry of the set.
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var e = 0;
-    while (e < count) {
-        var ep = &exfat_dir_buf + (slot + e) * 32;
-        store8(ep, load8(ep) & 0x7F);
-        e = e + 1;
+    if (want_dir == 0) {
+        if (exfat_blk_read(exfat_set_sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+        if ((load8(&exfat_dir_buf + exfat_set_slot * 32 + 4) & 0x10) != 0) { return 0 - 1; }
     }
-    if (exfat_blk_write(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+    # 1. clear InUse on every entry of the set.
+    if (exfat_set_unuse(&exfat_set_secs, exfat_set_slot, exfat_set_count) != 0) { return 0 - 1; }
     # 2. free the clusters.
     if (exfat_free_clusters(first, len, nfc) != 0) { return 0 - 1; }
     exfat_update_percent_in_use();
@@ -1424,19 +1686,28 @@ fn exfat_zero_cluster(c) {
 
 # Is the exFAT directory at `first` empty? An empty dir's cluster has no
 # 0x85 (File) set-primary entries — the first such entry means non-empty.
-# Returns 1 = empty, 0 = not (or err). Single-cluster scan (a freshly made
-# dir is one cluster; 0x00 = end-of-dir terminates the scan early).
-fn exfat_dir_is_empty(first) {
-    if (first < 2) { return 1; }
+# Returns 1 = empty, 0 = not (or err). 0x00 = end-of-dir terminates the scan early.
+fn exfat_dir_is_empty(h) {
+    if ((h & 0xFFFFFFFF) < 2) { return 1; }
     var eps = 512 / 32;
-    var base = exfat_cluster_sector(first);
-    for (var s = 0; s < exfat_sectors_per_cluster; s = s + 1) {
-        if (exfat_blk_read(base + s, &exfat_dir_buf) != 0) { return 0; }
-        for (var e = 0; e < eps; e = e + 1) {
-            var t = load8(&exfat_dir_buf + e * 32);
-            if (t == 0x00) { return 1; }                 # end of directory → empty
-            if (t == 0x85) { return 0; }                 # a file/subdir → not empty
+    # 1.58.0: every cluster of it. Only the first was looked at, so a directory whose files had moved past it (their
+    # older neighbours deleted) was "empty": rmdir#10 took it and them.
+    var clus = h & 0xFFFFFFFF;
+    var guard = 0;
+    while (clus >= 2) {
+        if (clus > exfat_cluster_count + 1) { return 0; }
+        var base = exfat_cluster_sector(clus);
+        for (var s = 0; s < exfat_sectors_per_cluster; s = s + 1) {
+            if (exfat_blk_read(base + s, &exfat_dir_buf) != 0) { return 0; }
+            for (var e = 0; e < eps; e = e + 1) {
+                var t = load8(&exfat_dir_buf + e * 32);
+                if (t == 0x00) { return 1; }                 # end of directory → empty
+                if (t == 0x85) { return 0; }                 # a file/subdir → not empty
+            }
         }
+        clus = exfat_dir_next(h, clus);
+        guard = guard + 1;
+        if (exfat_chain_overrun(guard) == 1) { return 0; }
     }
     return 1;
 }
@@ -1483,8 +1754,8 @@ fn exfat_rmdir(name, namelen) {
     if (exfat_blk_read(exfat_set_sec, &exfat_dir_buf) != 0) { return 0 - 1; }
     var fattr = load8(&exfat_dir_buf + exfat_set_slot * 32 + 4);
     if ((fattr & 0x10) == 0) { return 0 - 1; }                    # not a directory
-    if (exfat_dir_is_empty(first) != 1) { return 0 - 1; }         # non-empty → refuse
-    return exfat_delete(name, namelen);                           # clear InUse + free
+    if (exfat_dir_is_empty(exfat_dir_handle(first, load64(&res + 8), load64(&res + 16))) != 1) { return 0 - 1; }   # non-empty → refuse
+    return exfat_remove(name, namelen, 1);                        # clear InUse + free
 }
 
 # Rename a file or directory within the root. exFAT has no in-place rename
@@ -1516,27 +1787,22 @@ fn exfat_rename(oldname, oldlen, newname, newlen) {
     if (exfat_find_in_dir(old_dir, oldname + old_off, old_len, &res) != 1) { return 0 - 1; }     # src missing
     var first = load64(&res);
     var len = load64(&res + 8);
-    var sec = exfat_set_sec;
+    var secs[24];
+    memcpy(&secs, &exfat_set_secs, 24);
     var slot = exfat_set_slot;
     var count = exfat_set_count;
-    if (slot + count > 16) { return 0 - 1; }                          # spanning set (follow-on)
     # Capture flags (0xC0 GeneralSecondaryFlags) + attr (0x85 FileAttributes).
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var fattr = load8(&exfat_dir_buf + slot * 32 + 4);
-    var flags = load8(&exfat_dir_buf + (slot + 1) * 32 + 1);
+    if (exfat_set_load(&secs, slot, count) != 0) { return 0 - 1; }
+    var fattr = load8(&exfat_set_buf + 4);
+    var flags = load8(&exfat_set_buf + 32 + 1);
     # Publish the new name over the same clusters (in the shared parent dir).
-    if (exfat_emit_set_in(new_dir, newname + new_off, new_len, first, len, flags, fattr) != 0) { return 0 - 1; }
+    exfat_emit_vdl = exfat_set_vdl;
+    var er = exfat_emit_set_in(new_dir, newname + new_off, new_len, first, len, flags, fattr);
+    exfat_emit_vdl = 0 - 1;
+    if (er != 0) { return 0 - 1; }
     # Soft-delete the old set: clear InUse on each entry (NO cluster free —
-    # the new set owns them now). Re-read since emit may have touched the buf.
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var e = 0;
-    while (e < count) {
-        var ep = &exfat_dir_buf + (slot + e) * 32;
-        store8(ep, load8(ep) & 0x7F);
-        e = e + 1;
-    }
-    if (exfat_blk_write(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    return 0;
+    # the new set owns them now).
+    return exfat_set_unuse(&secs, slot, count);
 }
 
 # Truncate a file to zero: zero the 0xC0 Stream-Extension's allocation
@@ -1552,31 +1818,7 @@ fn exfat_truncate_zero(name, namelen) {
     var first = load64(&res);
     var len = load64(&res + 8);
     var nfc = load64(&res + 16);
-    var sec = exfat_set_sec;
-    var slot = exfat_set_slot;
-    var count = exfat_set_count;
-    if (slot + count > 16) { return 0 - 1; }
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var setbase = &exfat_dir_buf + slot * 32;
-    var so = 32;                                     # the 0xC0 is entry 1 of the set
-    store8(setbase + so + 1, 0x00);                  # flags: AllocationPossible = 0
-    var z = 0;
-    while (z < 8) { store8(setbase + so + 8 + z, 0); z = z + 1; }   # ValidDataLength = 0
-    store8(setbase + so + 20, 0); store8(setbase + so + 21, 0);     # FirstCluster = 0
-    store8(setbase + so + 22, 0); store8(setbase + so + 23, 0);
-    var z2 = 0;
-    while (z2 < 8) { store8(setbase + so + 24 + z2, 0); z2 = z2 + 1; }   # DataLength = 0
-    # recompute SetChecksum over the set, skipping the 0x85's bytes 2,3.
-    store8(setbase + 2, 0); store8(setbase + 3, 0);
-    var chk = 0;
-    var i = 0;
-    while (i < count * 32) {
-        if (i != 2) { if (i != 3) { chk = exfat_csum16(chk, load8(setbase + i)); } }
-        i = i + 1;
-    }
-    store8(setbase + 2, chk & 0xFF);
-    store8(setbase + 3, (chk >> 8) & 0xFF);
-    if (exfat_blk_write(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+    if (exfat_set_update_alloc(&exfat_set_secs, exfat_set_slot, exfat_set_count, 0, 0, 0x00) != 0) { return 0 - 1; }
     # free the old clusters.
     if (exfat_free_clusters(first, len, nfc) != 0) { return 0 - 1; }
     exfat_update_percent_in_use();
@@ -1589,36 +1831,16 @@ fn exfat_truncate_zero(name, namelen) {
 # Stream-Extension's flags + ValidDataLength + FirstCluster + DataLength
 # and recompute the SetChecksum, leaving the 0x85 + 0xC1 name entries
 # untouched (same name → same set). Used by overwrite + arbitrary truncate.
-# One-sector set only. Returns 0/-1.
-fn exfat_set_update_alloc(sec, slot, count, first, len, flags) {
-    if (slot + count > 16) { return 0 - 1; }
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var setbase = &exfat_dir_buf + slot * 32;
-    var so = 32;
-    store8(setbase + so + 1, flags);
-    store8(setbase + so + 8, len & 0xFF);            # ValidDataLength
-    store8(setbase + so + 9, (len >> 8) & 0xFF);
-    store8(setbase + so + 10, (len >> 16) & 0xFF);
-    store8(setbase + so + 11, (len >> 24) & 0xFF);
-    store8(setbase + so + 20, first & 0xFF);         # FirstCluster
-    store8(setbase + so + 21, (first >> 8) & 0xFF);
-    store8(setbase + so + 22, (first >> 16) & 0xFF);
-    store8(setbase + so + 23, (first >> 24) & 0xFF);
-    store8(setbase + so + 24, len & 0xFF);           # DataLength
-    store8(setbase + so + 25, (len >> 8) & 0xFF);
-    store8(setbase + so + 26, (len >> 16) & 0xFF);
-    store8(setbase + so + 27, (len >> 24) & 0xFF);
-    store8(setbase + 2, 0); store8(setbase + 3, 0);  # zero SetChecksum before recompute
-    var chk = 0;
-    var i = 0;
-    while (i < count * 32) {
-        if (i != 2) { if (i != 3) { chk = exfat_csum16(chk, load8(setbase + i)); } }
-        i = i + 1;
-    }
-    store8(setbase + 2, chk & 0xFF);
-    store8(setbase + 3, (chk >> 8) & 0xFF);
-    if (exfat_blk_write(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    return 0;
+# Returns 0/-1.
+fn exfat_set_update_alloc(secs, slot, count, first, len, flags) {
+    if (exfat_set_load(secs, slot, count) != 0) { return 0 - 1; }
+    var so = 32;                                     # the 0xC0 is entry 1 of the set
+    store8(&exfat_set_buf + so + 1, flags);
+    exfat_wr64(&exfat_set_buf, so + 8, len);         # ValidDataLength
+    store32(&exfat_set_buf + so + 20, first);        # FirstCluster
+    exfat_wr64(&exfat_set_buf, so + 24, len);        # DataLength
+    exfat_set_stamp(count);
+    return exfat_set_store(secs, slot, count);
 }
 
 # Truncate a file to `newlen` bytes (shrink only; grow is refused — a
@@ -1635,9 +1857,6 @@ fn exfat_truncate(name, namelen, newlen) {
     var first = load64(&res);
     var oldlen = load64(&res + 8);
     var nfc = load64(&res + 16);
-    var sec = exfat_set_sec;
-    var slot = exfat_set_slot;
-    var count = exfat_set_count;
     if (newlen > oldlen) { return 0 - 1; }            # grow not supported
     if (newlen == oldlen) { return 0; }               # no-op
     if (newlen == 0) { return exfat_truncate_zero(name, namelen); }
@@ -1647,11 +1866,8 @@ fn exfat_truncate(name, namelen, newlen) {
     var keep = (newlen + bpc - 1) / bpc;
     var oldclus = (oldlen + bpc - 1) / bpc;
 
-    # preserve the current flags (still allocated + NoFatChain).
-    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
-    var flags = load8(&exfat_dir_buf + slot * 32 + 32 + 1);
-    # 1. shrink the dir-set (FirstCluster unchanged).
-    if (exfat_set_update_alloc(sec, slot, count, first, newlen, flags) != 0) { return 0 - 1; }
+    # 1. shrink the dir-set (FirstCluster unchanged; still allocated + NoFatChain).
+    if (exfat_set_update_alloc(&exfat_set_secs, exfat_set_slot, exfat_set_count, first, newlen, 0x03) != 0) { return 0 - 1; }
     # 2. free the now-orphaned tail clusters (contiguous).
     var t = keep;
     while (t < oldclus) {

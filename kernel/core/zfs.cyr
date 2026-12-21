@@ -340,6 +340,7 @@ fn zfs_vtree(p, end, depth) {
         return 0;
     }
     if (zfs_is(ts, tl, "mirror") == 0 && zfs_is(ts, tl, "replacing") == 0 && zfs_is(ts, tl, "spare") == 0) {
+        if (tl > 32 || ts + tl > end) { tl = 0; }                # 1.58.0: a length from the label, printed as given
         kprint("zfs: vdev type ", 15);
         kprint(ts, tl);
         kprintln(" unsupported (single-device or mirror pools only)", 49);
@@ -513,6 +514,9 @@ fn zfs_emb_read(bp, pr, dst, cap) {
     var psz = ((pr >> 25) & 0x7F) + 1;
     var lsz = (pr & 0x1FFFFFF) + 1;
     if (lsz > cap || psz > 112) { zfs_why = ZW_BIG; return 0 - 1; }
+    # 1.58.0: stored uncompressed, it is as long as what is stored (OpenZFS decode_embedded_bp asserts it): a longer lsize
+    # copied the kernel stack after `pl` into the file
+    if (((pr >> 32) & 0x7F) == 2 && lsz != psz) { zfs_why = ZW_EMB; return 0 - 1; }
     var pl[112];
     memcpy(&pl, bp, 48);
     memcpy(&pl + 48, bp + 56, 24);
@@ -579,6 +583,7 @@ fn zfs_bp_read(bp, dst, cap) {
     var psz = (((pr >> 16) & 0xFFFF) + 1) << 9;
     var comp = (pr >> 32) & 0x7F;
     if (lsz > cap || psz > ZK_RAWMAX) { zfs_why = ZW_BIG; return 0 - 1; }
+    if (comp == 2 && lsz != psz) { zfs_why = ZW_CORRUPT; return 0 - 1; }     # 1.58.0: past psz `dst` is an older block
     var raw = dst;
     if (comp != 2) { raw = zfs_mem + ZR_RAW; }
     elif (psz > cap) { zfs_why = ZW_BIG; return 0 - 1; }
@@ -656,6 +661,10 @@ fn zfs_db_get(bp) {
 # --- dnodes (§ 5) --------------------------------------------------------------------------------------------------
 # Block `blkid` of the object whose dnode is at dn. meta = 1 -> a metadata block (cache; a hole reads as the zero
 # area); meta = 0 -> a data block (ZR_DATA; a hole returns 1). 0 on error.
+# ⛔ 1.58.0 — A BLOCK IS AS LONG AS ITS DNODE SAYS, OR IT IS CORRUPT (OpenZFS dbuf_read: the arc buffer's size is
+# db.db_size). Every caller indexes the block by the DNODE's size (up to 32 MiB, from the disk) while the buffer holds
+# what the block POINTER said (512 bytes will do), and nobody compared the two: a pool made by hand handed a reader of
+# its files the kernel memory after the buffer, or a page fault when that ran off the end of RAM.
 fn zfs_obj_blk(dn, blkid, meta) {
     var nl = load8(dn + 2);
     var epbs = load8(dn + 1) - 7;
@@ -675,14 +684,19 @@ fn zfs_obj_blk(dn, blkid, meta) {
             if (meta == 1) { return zfs_mem + ZR_ZERO; }
             return 1;
         }
+        if (zfs_bp_lsize(&bp) != (1 << load8(dn + 1))) { zfs_why = ZW_CORRUPT; return 0; }
         var ib = zfs_mc_get(&bp);
         if (ib == 0) { return 0; }
         lv = lv - 1;
         var idx = zfs_shr(blkid, epbs * lv) & ((1 << epbs) - 1);
         memcpy(&bp, ib + idx * 128, 128);
     }
+    if (zfs_bp_hole(&bp) == 1) {
+        if (meta == 1) { return zfs_mem + ZR_ZERO; }
+        return 1;
+    }
+    if (zfs_bp_lsize(&bp) != load16(dn + 8) << 9) { zfs_why = ZW_CORRUPT; return 0; }
     if (meta == 1) { return zfs_mc_get(&bp); }
-    if (zfs_bp_hole(&bp) == 1) { return 1; }
     return zfs_db_get(&bp);
 }
 
@@ -701,7 +715,12 @@ fn zfs_dnode(mdn, obj, out) {
     var ex = load8(out + 12);
     if (ex > 0) {
         var tot = (ex + 1) * 512;
-        if (bo + tot > bsz) { zfs_why = ZW_CORRUPT; return 0 - 1; }
+        # 1.58.0: and into `out`. A slot (zfs_dnslot, zfs_wdn) is 16 KiB, OpenZFS's DNODE_MAX_SIZE; the MOS's dnodes are
+        # all one slot (dmu_object_alloc: dnodesize 0) and their readers' buffers are 512 bytes, several of them on the
+        # kernel stack — dn_extra_slots is a byte from the disk, and 255 of them wrote 128 KiB there.
+        var room = 0x4000;
+        if (mdn == zfs_mem + ZR_MOS) { room = 512; }
+        if (bo + tot > bsz || tot > room) { zfs_why = ZW_CORRUPT; return 0 - 1; }
         memcpy(out + 512, b + bo + 512, tot - 512);
     }
     if (64 + load8(out + 3) * 128 + load16(out + 10) > (ex + 1) * 512) { zfs_why = ZW_CORRUPT; return 0 - 1; }
@@ -826,6 +845,9 @@ fn zfs_zap_next(dn, cur) {
     }
     if (t != 1 || load64(b0 + 8) != ZK_ZAPMAGIC) { zfs_why = ZW_CORRUPT; return 0 - 1; }
     var free = load64(b0 + 56);
+    # 1.58.0: a ZAP has no more blocks than the device (a hole among them is a leaf OpenZFS's zap_shrink gave back). As
+    # given, a zap_freeblk of 2^62 kept this walk going over blocks that are not there, under fs_lock.
+    if (free < 0 || (zfs_dev_bytes > 0 && free > zfs_dev_bytes / bsz + 1)) { zfs_why = ZW_CORRUPT; return 0 - 1; }
     var hs = zfs_leaf_geom(bsz);
     var nent = 1 << hs;
     var nch = (bsz - 2 * nent) / 24 - 2;
@@ -1144,8 +1166,13 @@ fn zfs_graft(dsobj, mp, ml, dsname, dnl) {
 
 # Walk dsl_dir dobj (MOS object): its effective mountpoint (§ 7: local, $recvd, else inherited), its graft, then
 # its children. pmp/pml = the parent's effective mountpoint, nm/nl = this dir's name, dnm/dnl = parent's full name.
+var zfs_dsl_n = 0;           # 1.58.0: directories visited, reset by zfs_mount_pool — a tree whose children name their parents
+# has 16 levels of them, and all their paths together never end
+enum ZfsDslMax { ZK_MAXDIRS = 16384; }
 fn zfs_dsl_walk(dobj, depth, pmp, pml, nm, nl, pnm, pnl) {
     if (depth >= 16) { return 0; }
+    zfs_dsl_n = zfs_dsl_n + 1;
+    if (zfs_dsl_n > ZK_MAXDIRS) { return 0; }
     var dn = zfs_mem + ZR_DSL + depth * 2048;
     var zdn = dn + 1024;
     if (zfs_dnode(zfs_mem + ZR_MOS, dobj, dn) != 0) { return 0 - 1; }
@@ -1637,6 +1664,7 @@ fn zfs_mount_pool() {
             if (zfs_zap_u64(pd, "bootfs", &bf) == 1) { zfs_bootfs = bf; }
         }
     }
+    zfs_dsl_n = 0;
     zfs_dsl_walk(rootdir, 0, 0, 0, 0, 0, 0, 0);
     zfs_build_namespace();
     return 0;
@@ -1833,12 +1861,13 @@ fn zfs_readlink(path, len, buf, cap) {
 # or S_IFREG | the AO_MODE bits, 0x4000 + bits 32..63 of flags — ABI § 3.3), in
 # its own txg (zfs_wcreate: never through a final component that resolves at all — a dangling symlink is EEXIST, the
 # final component is not followed) — AO_EXCL (0x2000) with it refuses an existing name, tested BEFORE AO_TRUNC, and a
-# file just created is not truncated; AO_APPEND (0x400) is not honoured (ext2's rule); AO_NOFOLLOW (0x1000): the final
-# component is not followed. Every -1 is named in zfs_wr_* (B6 review: open#7's arm logs a refused write-intent open,
+# file just created is not truncated; AO_APPEND (0x400, 1.58.0): every write#1 of the fd goes to the file's end;
+# AO_NOFOLLOW (0x1000): the final component is not followed. Every -1 is named in zfs_wr_* (B6 review: open#7's arm logs a refused write-intent open,
 # zfs_wr_say).
 enum ZfsFd {
     ZK_FDW   = 0x4000000000000000;       # payload[1] bit 62: the fd was opened for writing
-    ZK_FDGEN = 0x3FFFFFFFFFFFFFFF;       # payload[1] bits 0-61: ZPL_GEN at open (a txg: < 2^62)
+    ZK_FDAP  = 0x2000000000000000;       # payload[1] bit 61: opened with AO_APPEND (1.58.0, zfs_write.cyr zfs_fd_write)
+    ZK_FDGEN = 0x1FFFFFFFFFFFFFFF;       # payload[1] bits 0-60: ZPL_GEN at open (a txg: < 2^61)
 }
 fn zfs_open(path, len, flags) {
     var acc = flags & 3;
@@ -1915,6 +1944,7 @@ fn zfs_open(path, len, flags) {
         }
     }
     if (acc != 0) { gen = gen | ZK_FDW; }
+    if ((flags & AO_APPEND) != 0) { gen = gen | ZK_FDAP; }
     ktag_set(base, VFS_ZFS_FILE);
     kpayload_set(base, 0, 0);
     kpayload_set(base, 1, gen);
@@ -2197,11 +2227,67 @@ fn zfs_walk_dir(pb, pl, ref, depth) {
     }
     return 0;
 }
+# ⭐ 1.58.0 — BLOCK POINTERS AND DNODES NO POOL WOULD HOLD, handed to the reader directly: embedded ones, whose payload is
+# in the pointer, so no checksum stands in front of them (a hand-made pool's checksums are right anyway). Each must be
+# refused; every one of them was read until 1.58.0, and the second and third wrote past their buffers.
+var zfs_hx_n = 0;
+fn zfs_hx_bp(bp, comp, psz, lsz, pay) {
+    var pl[112];
+    memset(&pl, 0x5A, 112);
+    if (pay != 0) { memcpy(&pl, pay, psz); }
+    memset(bp, 0, 128);
+    memcpy(bp, &pl, 48);
+    memcpy(bp + 56, &pl + 48, 24);
+    memcpy(bp + 88, &pl + 72, 40);
+    store64(bp + 48, (1 << 63) | (1 << 39) | (comp << 32) | ((psz - 1) << 25) | (lsz - 1));
+    return 0;
+}
+fn zfs_hx_say(r, want, what, wl) {
+    if (r == want) { zfs_hx_n = zfs_hx_n + 1; return 0; }
+    kprint("zfs-hostile: FAIL ", 18);
+    kprint(what, wl);
+    kprint(" r=", 3);
+    kprint_num(r);
+    kprintln("", 0);
+    return 0;
+}
+fn zfs_hostile_selftest() {
+    var mdn = zfs_mem + ZR_WALK;                                  # the walk's path buffer: free until it starts
+    var bp = mdn + 64;
+    memset(mdn, 0, 512);
+    store8(mdn, 10);
+    store8(mdn + 1, 17);
+    store8(mdn + 2, 1);
+    store8(mdn + 3, 1);
+    # 112 stored bytes, uncompressed, that claim to be 4096: the rest came off the kernel stack
+    zfs_hx_bp(bp, 2, 112, 4096, 0);
+    zfs_hx_say(zfs_bp_read(bp, zfs_mem + ZR_DATA, 4096), 0 - 1, "embedded, lsize over psize", 26);
+    # a dnode of 128 slots (64 KiB) for a 16 KiB buffer
+    store16(mdn + 8, 128);
+    zfs_hx_bp(bp, 5, 92, 65536, "\x78\x01\xed\xc1\x41\x01\x00\x00\x04\x04\x30\x17\x41\x62\xd5\x7d\xb4\xb0\x2d\x9d\xd4\x99\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\xab\x05\x02\xa2\x00\x94");
+    zfs_hx_say(zfs_dnode(mdn, 0, zfs_dnslot(5)), 0 - 1, "dnode of 128 slots", 18);
+    # a MOS dnode of 2 slots, for buffers of one
+    zfs_hx_bp(bp, 5, 100, 65536, "\x78\x01\xed\xc1\x31\x01\x00\x20\x0c\x03\xb0\x56\x02\x92\xe6\xdf\x14\x0f\x07\x1e\x96\xa4\xa7\xcd\xd3\xb0\xcd\xb0\x5a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x73\x01\xc9\xb7\x82\x16");
+    var sv[512];
+    memcpy(&sv, zfs_mem + ZR_MOS, 512);
+    memcpy(zfs_mem + ZR_MOS, mdn, 512);
+    var r = zfs_dnode(zfs_mem + ZR_MOS, 0, zfs_dnslot(5));
+    memcpy(zfs_mem + ZR_MOS, &sv, 512);
+    zfs_hx_say(r, 0 - 1, "MOS dnode of 2 slots", 20);
+    # and the same block under a dnode that says its blocks are 32 MiB long
+    store16(mdn + 8, 0xFFFF);
+    zfs_hx_say(zfs_obj_blk(mdn, 0, 0), 0, "a block shorter than its dnode says", 35);
+    kprint("zfs-hostile: refused ", 21);
+    kprint_num(zfs_hx_n);
+    kprintln(" of 4", 5);
+    return 0;
+}
 fn zfs_selftest() {
     if (zfs_active == 0) { kprintln("zfs-walk: no pool", 17); return 0; }
     fs_spin_lock();
     var pb = zfs_mem + ZR_WALK;
     var root = zfs_root_ref();
+    zfs_hostile_selftest();
     kprintln("zfs-walk: begin", 15);
     if (root >= 0) { zfs_walk_dir(pb, 0, root, 0); }
     kprint("zfs-walk: done files=", 21);

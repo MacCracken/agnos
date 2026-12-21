@@ -40,7 +40,8 @@ slot's boot-pool buffer.
    and exhaustion sites publish CLOSED with the tag intact — that is the hold. ⭐ 1.57.7 (S6): closing an ESTABLISHED
    or CLOSE_WAIT conn (#50, VFS close, death) does NOT release it: the close body unstamps it FIRST (the owner's id is
    dead at once) and keeps it as a kernel-held FIN slot (state 3, tag 0) until the FIN handshake ends — it never
-   counts against a process and any claim can reclaim it (net-concurrency.md §11).
+   counts against a process and any claim can reclaim it (net-concurrency.md §11). 1.58.0: with bytes unread the
+   close is a RST and does release it at once.
 7. ⛔ **Held-slot trap:** every path that claims an owned slot and exits without handing out its id (connect
    timeout, RST/state 0, S6's ABORT) MUST release it by snapshot (`tcp_slot_release_if(id, st, g0)` or
    `tcp_slot_release_locked` under `tcp_same_locked`) — including when the slot is in state 0 — or Q1 holds it until
@@ -75,7 +76,8 @@ slot's boot-pool buffer.
     subnet's directed broadcast, 54 B (never larger than its cause), no slot, no rate limit (1:1, amplifies nothing).
     ⛔ **Loopback can no longer model a SILENT peer.** Every 127/8 and `net_ip` 4-tuple belongs to this host, so a dial
     to a closed local port is refused at once and a fake slot's looped output is answered with a RST that resets the
-    slot. A test that needs a peer which never answers cannot use a closed local port: TCP_SELFTEST raises
+    slot. (1.58.0: only a RST at exactly the slot's RCV.NXT, or one that ACKs its SYN; net-concurrency.md § 3.) A test
+    that needs a peer which never answers cannot use a closed local port: TCP_SELFTEST raises
     `tcp_rst_mute` (a TCP_SELFTEST-image-only hook) around its fake-peer arms, and TCP_ADDR_SELFTEST discards
     (`ta_lo_flush`) rather than delivers its fake clients' SYN-ACKs. Gates: TCP_ADDR_SELFTEST R1–R8
     (`sock-owner-smoke.sh` boot A) and `tcp-rst-smoke.sh` (from the host, through SLIRP).

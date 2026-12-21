@@ -477,12 +477,11 @@ sh "$ROOT/scripts/build.sh" >/dev/null 2>&1
 # ✅ 1.57.16 — DROPPED. The pin is cyrius 6.7.18, whose lib/syscalls_x86_64_agnos.cyr carries #109-#111: the gate reads
 # "kernel 111 · abi-doc 111 · cyrius 111" against the PINNED lib too (SIBLINGS_ROOT=/nonexistent, as CI sees it), so the
 # row has no reason to be red and any red in it is a real one.
-# ⭐ 1.57.18 — KNOWN RED BY DESIGN: the syscall ABI gate reads kernel 115 against cyrius 111 until cyrius's SysNrAgnos peers
-# carry #112-#115 (chdir/getcwd, power_source, fsync — filed in cyrius 2026-11-08). The signature admits ONLY that gate's
-# FAIL lines, so any other red inside check.sh is a new red and gets the normal attempts.
-# 1.57.20 mints #116 (boot_kernel): the gate reads kernel 116 against cyrius 111. #116's peer is NOT filed in cyrius yet.
+# ⭐ 1.58.0 — KNOWN RED BY DESIGN: the syscall ABI gate reads kernel 120 against cyrius 116 until cyrius's SysNrAgnos peers
+# carry #117-#120 (threads and futex, filed there 2026-12-21). #112-#116 are in cyrius 6.7.24, this release's pin. The
+# signature admits ONLY that gate's FAIL lines, so any other red inside check.sh is a new red and gets the normal attempts.
 run_gate "baseline check.sh (build/test/version/size)" "" "CHECK" "" \
-    "by design: the syscall ABI gate is red until cyrius's SysNrAgnos peers carry #112-#116 (#112-#115 filed in cyrius 2026-11-08)" \
+    "by design: the syscall ABI gate is red until cyrius's SysNrAgnos peers carry #117-#120 (filed there 2026-12-21)" \
     'syscall ABI \(kernel/doc/cyrius agree\)|syscall\(s\) the kernel implements are absent from cyrius'
 # ⭐ 1.57.12 — THE KTEST BOOT SELF-TESTS AND THE IN-KERNEL SUITE. scripts/ktest.sh had no row anywhere (sweep, check.sh,
 # test.sh, CI), so the KTEST self-tests the 1.57.12 rebuild made runnable again (syscall, context switch, VFS/initrd,
@@ -608,7 +607,7 @@ run_gate "1.57.3 AP stacks in region 7 (-smp 4, rodata intact after wake)" ""   
 run_gate "1.57.6/1.57.7 TSC + LAPIC tick on the ACPI PM timer (acpi-pm tiers, tick rate BSP+AP, FADT purity, uptime_us#95 IF=0; q35 -smp 1 + 4, pc)" "TSC_SELFTEST=1" "tsc-smoke.sh" "exclusive"
 # ⭐ 1.57.18 — power_source#114 (issue 2026-11-06-no-way-to-read-the-power-source, operator ruling 2026-11-08: a namespace
 # scan, no AML interpreter): plain kernel, crafted SSDTs built with iasl into the smoke's own work dir.
-run_gate "1.57.18 power_source#114 (ACPI namespace scan: no battery or every battery constant-absent = mains; a battery, no tables or a malformed table = cannot say; q35 + pc + acpi=off + 11 crafted SSDTs -smp 1, q35 -smp 4; ring-3 probe)" "" "power-source-smoke.sh"
+run_gate "1.57.18 power_source#114 (ACPI namespace scan: no battery or every battery constant-absent = mains; a battery, no tables or a malformed table = cannot say; q35 + pc + acpi=off + 12 crafted SSDTs -smp 1, q35 -smp 4; ring-3 probe)" "" "power-source-smoke.sh"
 # 1.57.6 — spawn_path#43: distinct failure codes, the per-process #62 / CH_ENDOW arms cleared on EVERY
 # failure kind (they were per-CPU and leaked into other processes' children), SPAWN_F_ARGV,
 # SPAWN_F_CLEANFD capture (stdout+stderr, 2>&1, an explicitly passed fd, daimon's full shape), execwait#37
@@ -645,7 +644,7 @@ run_gate "1.57.7 tcp_listen accept-one (TCP_LISTEN_SMOKE)" "TCP_LISTEN_SMOKE=1" 
 # ⭐ 1.57.17 — a segment for no connection is answered with ONE RST (RFC 9293 § 3.10.7.1 / .2; issue archived/2026-10-31-a-
 # segment-for-no-connection-gets-no-rst): a hostfwd connect to a guest port with no listener ends at once (86 s before), and a
 # released 4-tuple's half-open peer is reset. Same kernel flag as tcp-listen.
-run_gate "1.57.17 closed-state RST: a closed port refused at once, a released 4-tuple reset (hostfwd; -smp 1 + -smp 4)" "TCP_LISTEN_SMOKE=1" "tcp-rst-smoke.sh" "hostport"
+run_gate "1.57.17 closed-state RST + 1.58.0 a closed connection resets a peer that goes on sending (hostfwd; -smp 1 + -smp 4)" "TCP_LISTEN_SMOKE=1" "tcp-rst-smoke.sh" "hostport"
 # 1.57.7 (S4) — inbound TCP served in interrupt context, #49 EOF after the peer's FIN, FIN-before-accept half-close,
 # and a cross-CPU loopback mix: tests/tcpin as /bin/agnsh on a PLAIN kernel, three GATED variants.
 run_gate "1.57.7 inbound TCP in interrupt context (+ #49 EOF, half-close; -smp 1 msix/vectors0 + -smp 4)" "" "tcp-inbound-smoke.sh" "hostport"
@@ -664,7 +663,7 @@ run_gate "1.57.13 sock_send_dl#109 caller ceiling (local zero window + trickle +
 # ⭐ 1.57.17 — epoll_wait#21 WAITS (EPW_TIMED, max bit 32) and watches TCP conns / listeners with EPOLLOUT (issue
 # archived/2026-10-31-tcp-send-keeps-one-segment-in-flight, fix 2): tests/epoll. Group `hostport`: it picks its host port
 # by bind(0), like tcp-inbound.
-run_gate "1.57.17 blocking epoll_wait#21 (EPW_TIMED, EPOLLOUT on the held-segment ACK, TCP ids, signals -4/signalfd/blocked/SIGKILL, 128 watches, B1/B2/B3 rates, bystander; -smp 1 + -smp 4)" "" "epoll-smoke.sh" "hostport"
+run_gate "1.57.17 blocking epoll_wait#21 (1.58.0: pipe ends, EP_KEYS; EPW_TIMED, EPOLLOUT on the held-segment ACK, TCP ids, signals -4/signalfd/blocked/SIGKILL, 128 watches, B1/B2/B3 rates, bystander; -smp 1 + -smp 4)" "" "epoll-smoke.sh" "hostport"
 run_gate "ICMP echo (hermetic slots + wake; -smp 1 + -smp 4)" "ICMP_SELFTEST=1" "icmp-smoke.sh"
 # 1.57.7 — ADDED AFTER S6 BROKE IT UNSEEN. doom-smoke had no row, so S6 (the net waits) shipped with /bin/doom hung
 # forever in #47: its setu probe dials 127.0.0.1:7700, nobody answers, and a PRE-SCHEDULER caller (DOOM_SELFTEST
@@ -857,6 +856,18 @@ run_gate "1.44.x NB cooked-line read (-2/-3/line, line released)" "NBREAD_SELFTE
 # 1.44.0 (S3d: gated at last) — kernel threads: timer preemption round-robins two never-yielding kthreads, and the
 # preempt gate freezes them. Boots -smp 1 then -smp 4 in one invocation, banner-gated (it had no row since 1.44.0).
 run_gate "1.44.0 kernel threads: preempt + gate (-smp 1 + 4)" "THREAD_SELFTEST=1" "thread-smoke.sh"
+# 1.58.0 — ring-3 threads, and the P(-1) sweep's smokes. Each phase's failure on 1.57.20 is in the smoke's header: 1.57.20 halts
+# in ring3-harden's first phase, and evt-hard's shm phases write into another process's memory there.
+run_gate "1.58.0 ring-3 threads: create/exit/futex/FS base, one descriptor table, munmap refusal, slot reuse, every way a threaded process ends (-smp 1 + 4)" "" "thread-ring3-smoke.sh"
+run_gate "1.58.0 ring-3 hardening: output buffers in read-only pages, malformed ELF headers, every ring-3 CPU exception kills only its process (-smp 1 + 4)" "" "ring3-harden-smoke.sh"
+run_gate "1.58.0 event / IPC / fd-table syscalls against bad arguments and races: shm create + free under a writer, CH_MINT, CH_CLOSE by a terminal's program, close#6 of a channel, one-shot + far timerfd, fork's code read-only (ring 3; -smp 1 + 4)" "" "evt-hard-smoke.sh"
+run_gate "1.58.0 AO_APPEND on ext2, ZFS, FAT and exFAT: the end of the file inside the write, two fds and two processes; write-back and read fds lose nothing (ring 3 + e2fsck / fsck; -smp 1 + 4)" "" "append-smoke.sh"
+run_gate "1.58.0 a disk that lies: volumes longer than their partition, a root past the end, impossible group geometry, stale journal transactions" "" "fs-hostile-smoke.sh"
+run_gate "1.58.0 hostile devices and tables: EP0/bulk STALL, ring wrap, stolen completion, LBA past 2^32, rollover, Babble, late HDA verb, 4Kn, wild XSDT (-smp 1 + 4); empty reader first, NVMe 512+8 / 64K LBA, virtio-blk behind a root port" "" "dev-hostile-smoke.sh"
+run_gate "1.58.0 DNS stub: parse, cache, only the server's answer to our question" "DNS_SELFTEST=1" "dns-smoke.sh"
+run_gate "1.58.0 SNTP: parse, 2036 era, only the asked server's reply" "NTP_SELFTEST=1" "ntp-smoke.sh"
+run_gate "1.35.5 RTC boot clock" "RTC_SELFTEST=1" "rtc-smoke.sh"
+run_gate "1.38.3 ext4 journal replay on mount (synthetic one-transaction journal, e2fsck)" "" "jbd2-replay-smoke.sh"
 
 # --- 1.56.40 channel band (#97): the RING-3 half, and the only place §9.9's kill criteria can be met ---
 # ⛔ The boot selftest structurally cannot close either: it runs under the KERNEL's CR3 (so it says

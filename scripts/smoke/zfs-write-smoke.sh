@@ -1138,13 +1138,15 @@ B7A=(--want "zfs-wtest: unlink /agnos9/b6/many/f00 object [0-9]+: freed"
      --want "zfs-wtest: link ok refused \(link of a directory \(EPERM\)\)"
      --want "zfs-wtest: rename ok refused \(rename of a non-directory over a directory \(EISDIR\)\)")
 # B10 (design § c.5, k.63): ashift9's drain of the root DELETE_QUEUE B7 left — two objects freed, xd.txt refused by name —
-# and both of § c.5's flush cases on disk: a delta of FREEs only, and a metaslab holding a copy of its own space map's
-# block (whose COW frees it in log T)
+# and one of § c.5's flush cases on disk: a metaslab holding a copy of its own space map's block (whose COW frees it in
+# log T). The other, a delta of FREEs only, is `main`'s
 B10A=(--want "zfs-wtest: drain /agnos9 object [0-9]+: freed txgs=1 parts=0"
       --want "zfs-wtest: drain /agnos9 object [0-9]+: refused \(an object holding an extended-attribute directory \(zfs_rmnode's purge: not built\)\)"
-      --want "zfs-wtest: txg [0-9]+ hygiene: flushed=[1-9][0-9]* .* fonly=[1-9][0-9]* .*"
       --want "zfs-wtest: txg [0-9]+ hygiene: flushed=[1-9][0-9]* .* self=[1-9][0-9]* .*"
       --want "zfs-wtest: ghost logs: made=[1-9][0-9]* retired=[1-9][0-9]* alive=[0-3]")
+# (1.58.0) ashift9 no longer has to show the FREEs-only flush: this pool has 5 metaslabs, and whether one of them ever takes
+# frees and no allocation depends on where OpenZFS put its blocks, which each fixture build decides. The fixture the
+# 6.7.24-built payload made has none (86 flushes, on 1.57.20 as well). `main` (15 metaslabs) still wants it.
 # (the merge, k.133 (a)) the last want: agnos9's last null txg flushes every dirty metaslab (zfs_wt_flall), so logs T - 1
 # and T - 2 are destroyed inside B11's deferral window — GHOSTS made, T - 2's released and retired by T's own publish
 # B11 (design § h B11, § b.2 D1 (b)): what each policy-B op must show — 8 x 64 KiB through one fd is 8 txgs under policy

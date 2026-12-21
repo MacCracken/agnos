@@ -27,7 +27,7 @@ var spx_buf[512];       # 4096 B: pipe drains
 var spx_big[256];       # 2048 B: long lines / argv blobs
 var spx_line[64];       # 512 B: short lines
 var spx_env[32];        # 256 B: env blobs
-var spx_pids[32];       # sleeper pids
+var spx_pids[64];       # sleeper pids
 
 var SPX_TOK17 = "/bin/spawnx hello a b c d e f g h i j k l m n o";      # 17 space tokens
 var SPX_TOK16 = "/bin/spawnx argc16 b c d e f g h i j k l m n o";      # 16 space tokens
@@ -837,7 +837,7 @@ fn spx_phase_full() {
     o = spx_bput(b, o, "sleeper");
     var k = 0;
     var last = 0;
-    while (k < 20) {
+    while (k < 60) {                                     # 1.58.0: past PROC_MAX (48)
         spx_62(0, sr);
         last = syscall(43, b, o | 0x30000, 0, 0);
         if (last < 0) { k = k + 100; }

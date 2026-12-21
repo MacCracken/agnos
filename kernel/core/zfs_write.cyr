@@ -799,8 +799,11 @@ fn zfs_wdsl(root) {
     var sp = 0;
     var dobj = root;
     var dn = zfs_wdn(0);
+    var seen = 0;
     while (1 == 1) {
         if (dobj != 0) {
+            seen = seen + 1;
+            if (seen > ZK_MAXDIRS) { return zfs_wnon("dsl_dirs over ", ZK_MAXDIRS); }     # 1.58.0: or a cycle of them
             if (zfs_dnode(zfs_mem + ZR_MOS, dobj, dn) != 0) { return zfs_wnon("dsl_dir unreadable: object ", dobj); }
             var bon = zfs_bonus(dn);
             var head = load64(bon + 8);
@@ -5665,6 +5668,7 @@ fn zfs_wf_write1(di, obj, pos, src, n, end, grow, pol) {
     if (pol == 1 && rc == 0 && done == n) {
         if (zfs_wp_ref == 0) { zfs_wp_t = zfs_wp_now(); }
         zfs_wp_ref = ((di + 1) << 48) | obj;
+        zfs_wp_size = load64(bon + zfs_wf_sz);
         return done;
     }
     if (zfs_commit() != 0) { return 0 - 1; }
@@ -5713,6 +5717,13 @@ fn zfs_wf_write(ref, base, pos, src, n) {
             if (zfs_wp_ref != 0 && (zfs_wp_ref != ref || pol == 0 || zfs_wp_aged() == 1)) {
                 if (zfs_wp_flush_why("yield") != 0) { break; }
             }
+            # (1.58.0) AO_APPEND: the rest goes to where the file ends NOW — another append of it may have run in the gap
+            if (base != 0 && (kpayload(base, 1) & ZK_FDAP) != 0) {
+                var ae = zfs_fd_end(base);
+                if (ae < 0) { break; }
+                pos = ae - done;
+                kpayload_set(base, 0, ae);
+            }
         }
         var was = again;
         again = 0;
@@ -5742,12 +5753,25 @@ fn zfs_wf_write(ref, base, pos, src, n) {
 # write#1 of a VFS_ZFS_FILE fd (vfs_write's ZFS arm, fs_lock held): a writable fd (ZK_FDW) whose object is still the
 # one it opened (zfs_fd_size: the generation, D11), at its position, which moves with each txg. Bytes / -1. (B11) Policy
 # B: the bytes stay in the open txg — durable at close / sync (the B11 section), not at return.
+# ⭐ (1.58.0) AO_APPEND (ZK_FDAP): at the END OF THE FILE instead, taken in this fs_lock hold (OpenZFS zfs_write:
+# O_APPEND takes the whole file's range lock and sets the offset to z_size) and again after each release between two txgs
+# (zfs_wf_write). The end is the pending txg's when that holds this object (zfs_wp_size: the reader never sees the dirty
+# set), so a program appending line by line still commits ONE txg, at its close.
+fn zfs_fd_end(base) {
+    if (zfs_wp_ref != 0 && zfs_wp_ref == kpayload(base, 2)) { return zfs_wp_size; }
+    return zfs_fd_size(base);
+}
 fn zfs_fd_write(base, buf, count) {
     if (count == 0) { return 0; }
     if (count < 0) { return zfs_wno("negative count"); }
     if ((kpayload(base, 1) & ZK_FDW) == 0) { return zfs_wno("fd not open for writing"); }
     if (zfs_fd_size(base) < 0) { return zfs_wno("the fd's object is gone or is another one (generation, D11)"); }
-    return zfs_wf_write(kpayload(base, 2), base, kpayload(base, 0), buf, count);
+    var pos = kpayload(base, 0);
+    if ((kpayload(base, 1) & ZK_FDAP) != 0) {
+        pos = zfs_fd_end(base);
+        if (pos < 0) { return zfs_wno("the file's size is unreadable"); }
+    }
+    return zfs_wf_write(kpayload(base, 2), base, pos, buf, count);
 }
 
 # --- B11: POLICY B — per-fd write coalescing and its commit hooks (design § b.2 D1 (b), § b.3; ABI § 3.6) --------------
@@ -5775,6 +5799,7 @@ enum ZfsWP2 {
     ZWP_AGE = 5000000;                  # µs: zfs_txg_timeout (5 s, txg.c) — the pending txg's age bound
 }
 var zfs_wp_ref = 0;          # the ref (dataset slot + 1 << 48 | object) whose write#1s the open txg holds uncommitted; 0 none
+var zfs_wp_size = 0;         # (1.58.0) that object's SIZE in the open txg, for an append to it (zfs_fd_end)
 var zfs_wp_t = 0;            # klog_uptime_us when it opened (zfs_wp_now)
 var zfs_wp_c = 0;            # 1 while zfs_wf_write asks zfs_wf_write1 to CONTINUE a pending txg of its object
 var zfs_wp_pol = 1;          # 1 = policy B for fd writes (D1 (b)); 0 = policy A everywhere (the op list's comparisons)

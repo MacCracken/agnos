@@ -126,3 +126,15 @@ while the BSP runs IF=0 — so tick-denominated deadlines stretch there (TSC-key
 does). On a PM-less box the PIT path stays polled and the live-tick tier trusts it; `tsc_calibrate` then prints
 `tsc:   the live-tick tier trusted a PIT-measured reload -- a host CPU quota can bias it`.
 ⚠ Iron-only risk: the early ACPI reads under AMI firmware page tables — no QEMU gate can show a fault there.
+
+## Invariant 5 — the RTC is one index port and one data port, and every access pair holds `rtc_lock` (1.58.0)
+
+`time_unix`#46 reads the CMOS clock itself, on whichever CPU asks. The chip answers through port 0x70 (which register)
+and port 0x71 (its value), so two CPUs asking at once moved each other's index: four processes calling #46 together got
+1,742 wrong answers in 6,000 (a year of 2116, a 0). `rtc_lock` (`net_rtc.cyr`, IRQ-saved, a leaf: port I/O only under it)
+now covers a whole sample, and `cmos_read` / `cmos_write` (#26) each pair. Prior art: Linux `rtc_lock`, FreeBSD
+`atrtc_lock`. ⚠ The exception stubs (`idt.cyr`) and the crash reports stamp CMOS with raw port writes and do not take
+it, so `rtc_read_unix` compares two whole samples and retries: a stamp in the middle costs a retry. What it cannot
+prevent is the other direction, a stub's data write landing in the clock register a reader on another CPU has just
+selected. New code that touches 0x70 / 0x71 outside those stubs goes through `cmos_read` / `cmos_write`.
+Gate: `sock-owner-smoke.sh` `SOCK-RTC-STEADY-OK`.

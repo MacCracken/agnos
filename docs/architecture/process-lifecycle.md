@@ -5,6 +5,11 @@ A parent can **end** (`kill 9`), **stop** (`kill 19`) and **continue** (`kill 18
 ONE chain, and an orphan reaps itself. Issue: `docs/development/issues/archived/2026-09-23-parent-cannot-end-stop-or-continue-a-child.md`.
 ABI: `docs/development/agnos-userland-abi.md` rows #0/#3/#4/#16/#18/#37/#43/#96/#99 and §4.9.
 
+⭐ **1.58.0 — a process may have several threads** ([`threads.md`](threads.md) invariant 3). Everything below still describes
+one slot. A kill, a stop and a continue are applied to every thread of the process, each at its own boundary; `proc_end`
+stands in front of `proc_death`, and for a multi-threaded process the last thread out runs it for the leader. A leader whose
+own thread ended first waits in state 4 with its death not done.
+
 ## States (`proc_table + 8`)
 
 | value | meaning | picked by `sched_next` | reusable |
@@ -59,7 +64,7 @@ they end at B1 or a wait interrupt. `/bin/agnsh` is unstoppable (kmain waits on 
   0x23 latches `lifecycle: claimed a kernel continuation` (denied by every smoke).
 - **INV-L2 — the lifecycle tick path acts only on a CPL3-interrupted frame.** A CPU interrupted in ring 3 holds no
   kernel lock, so the death chain may take, from the timer ISR, locks the `smp.cyr` banner otherwise calls non-ISR
-  (proctab, flock, chan/snd/shm, console if a callee kprints, and pmm through one release — `shm_release_pid` →
+  (proctab, flock, `slot_lock` for the shm slots since 1.58.0, console if a callee kprints, and pmm through one release — `shm_release_pid` →
   `shm_free` → `pmm_free_2mb` for a pmm-backed shm slot, a short bitmap hold). The display hand-back runs in the ISR
   (`gpu_release_pid_isr` drops ownership at once) but its disk spill + kprint are deferred to the next B1
   (`klug_spill_owed`). TLB shootdowns there are IF=0 with a bounded ack wait (the fault path's shape).

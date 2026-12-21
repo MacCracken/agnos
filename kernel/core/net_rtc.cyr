@@ -26,52 +26,121 @@ fn civil_to_unix(y, mo, d, h, mi, s) {
 
 fn rtc_bcd(v) { return (v & 0x0F) + ((v >> 4) * 10); }
 
-fn cmos_read(reg) {
+# ⭐ 1.58.0 — THE CHIP IS ONE INDEX PORT AND ONE DATA PORT, SHARED BY EVERY CPU, and nothing kept two of them apart: a
+# second CPU's index write between another's two accesses gave that one the wrong register. time_unix#46 on four CPUs
+# at once answered wrong 1,742 times in 6,000, among them the year 2116 and 0, and TLS checks certificate dates with
+# it; and write_boot_checkpoint#26, moved the same way, could store its byte in a clock register. rtc_lock_word
+# (Linux's rtc_lock, FreeBSD's atrtc_lock) covers each access pair, a whole sample at a time: IRQ-saved, a LEAF (port
+# I/O only under it, nothing taken, never held across a wait). ⚠ The exception stubs' own stamps (idt.cyr, raw
+# `out 0x70` / `out 0x71`) and the crash reports' do not take it: rtc_read_unix_locked compares two whole samples, so
+# one of those in the middle costs a retry, not a wrong answer.
+var rtc_lock_word = 0;
+fn rtc_lock() {
+    var rk_f = kbd_irq_save();
+    rtc_spin_lock();
+    return rk_f;
+}
+fn rtc_unlock(ru_f) {
+    rtc_spin_unlock();
+    kbd_irq_restore(ru_f);
+    return 0;
+}
+# REGISTER CONTRACT (smp.cyr's fixed-global xchg lock, copied): in: the lock word's address and `old` in this frame's
+# two locals; out: `old`; clobbers rax, rcx.
+fn rtc_spin_lock() {
+    preempt_disable();
+    var old = 1;
+    while (old == 1) {
+        var addr = &rtc_lock_word;
+        asm {
+            0x48; 0x8B; 0x45; 0xF0;                      # mov rax, [rbp-0x10] (addr)
+            0x48; 0xC7; 0xC1; 0x01; 0x00; 0x00; 0x00;    # mov rcx, 1
+            0x48; 0x87; 0x08;                            # xchg [rax], rcx
+            0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
+        }
+    }
+    return 0;
+}
+# REGISTER CONTRACT: in: the lock word's address in this frame's local; out: none; clobbers rax, rcx.
+fn rtc_spin_unlock() {
+    var addr = &rtc_lock_word;
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
+        0x48; 0x31; 0xC9;              # xor rcx, rcx
+        0x48; 0x87; 0x08;              # xchg [rax], rcx
+    }
+    preempt_enable();
+    return 0;
+}
+
+fn cmos_raw(reg) {                                       # CALLER HOLDS rtc_lock
     outb(0x70, reg);
     return inb(0x71);
+}
+fn cmos_read(reg) {
+    var cr_f = rtc_lock();
+    var cr_v = cmos_raw(reg);
+    rtc_unlock(cr_f);
+    return cr_v;
+}
+fn cmos_write(reg, val) {
+    var cw_f = rtc_lock();
+    outb(0x70, reg);
+    outb(0x71, val & 0xFF);
+    rtc_unlock(cw_f);
+    return 0;
+}
+
+# One sample of the clock into p[0..7]: seconds, minutes, hours, day, month, year, the ACPI FADT century (commonly at
+# 0x32) and Status B, read right after the update-in-progress flag (Status A bit 7) clears. 0 = the flag never did.
+fn rtc_sample(p) {
+    var guard = 0;
+    while ((cmos_raw(0x0A) & 0x80) != 0) {
+        guard = guard + 1;
+        if (guard > 1000000) { return 0; }           # RTC stuck — give up
+    }
+    store8(p + 0, cmos_raw(0x00));
+    store8(p + 1, cmos_raw(0x02));
+    store8(p + 2, cmos_raw(0x04));
+    store8(p + 3, cmos_raw(0x07));
+    store8(p + 4, cmos_raw(0x08));
+    store8(p + 5, cmos_raw(0x09));
+    store8(p + 6, cmos_raw(0x32));
+    store8(p + 7, cmos_raw(0x0B));
+    return 1;
 }
 
 # Read the RTC and return Unix seconds, or 0 on a stuck/implausible read.
 # Bounded UIP wait + read-twice-until-stable (OSDev/Linux/SeaBIOS idiom);
 # BCD + 12h normalization per Status Register B; century reg or 2000+yy.
 fn rtc_read_unix() {
-    # Bounded wait for the update-in-progress flag (Status A bit 7) to clear.
-    var guard = 0;
-    while ((cmos_read(0x0A) & 0x80) != 0) {
-        guard = guard + 1;
-        if (guard > 1000000) { return 0; }           # RTC stuck — give up
-    }
-    var sec  = cmos_read(0x00);
-    var mins = cmos_read(0x02);
-    var hour = cmos_read(0x04);
-    var day  = cmos_read(0x07);
-    var mon  = cmos_read(0x08);
-    var yr   = cmos_read(0x09);
-    var cent = cmos_read(0x32);                      # ACPI FADT century (commonly here)
-    var regB = cmos_read(0x0B);
-    # Re-read until two consecutive reads of seconds agree (catches a tick that
-    # landed mid-read). Bounded.
+    var rr_f = rtc_lock();
+    var rr_u = rtc_read_unix_locked();
+    rtc_unlock(rr_f);
+    return rr_u;
+}
+fn rtc_read_unix_locked() {
+    # Sample until two in a row are the same, whole (1.58.0; it re-read the seconds only): a tick that landed
+    # mid-read, or a foreign index write, makes them differ. Bounded: never the same = 0.
+    var s1[8];
+    var s2[8];
+    if (rtc_sample(&s1) == 0) { return 0; }
+    if (rtc_sample(&s2) == 0) { return 0; }
     var tries = 0;
-    while (tries < 10) {
-        var g2 = 0;
-        while ((cmos_read(0x0A) & 0x80) != 0) {
-            g2 = g2 + 1;
-            if (g2 > 1000000) { return 0; }
-        }
-        var s2 = cmos_read(0x00);
-        if (s2 == sec) {
-            tries = 10;                              # stable — done
-        } else {
-            sec  = s2;
-            mins = cmos_read(0x02);
-            hour = cmos_read(0x04);
-            day  = cmos_read(0x07);
-            mon  = cmos_read(0x08);
-            yr   = cmos_read(0x09);
-            cent = cmos_read(0x32);
-            tries = tries + 1;
-        }
+    while (load64(&s1) != load64(&s2)) {
+        if (tries >= 10) { return 0; }
+        tries = tries + 1;
+        store64(&s1, load64(&s2));
+        if (rtc_sample(&s2) == 0) { return 0; }
     }
+    var sec  = load8(&s1 + 0);
+    var mins = load8(&s1 + 1);
+    var hour = load8(&s1 + 2);
+    var day  = load8(&s1 + 3);
+    var mon  = load8(&s1 + 4);
+    var yr   = load8(&s1 + 5);
+    var cent = load8(&s1 + 6);
+    var regB = load8(&s1 + 7);
     # Strip + remember the 12h PM flag before any BCD decode.
     var pm = hour & 0x80;
     hour = hour & 0x7F;

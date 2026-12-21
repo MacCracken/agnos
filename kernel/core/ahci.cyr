@@ -974,16 +974,25 @@ fn ahci_print_id_string(id_buf, off, len) {
     var printed = 0;
     while (i < len) {
         if (printed < trim) {
-            kprint(id_buf + off + i + 1, 1);
+            blk_print_text(id_buf + off + i + 1, 1);
             printed = printed + 1;
         }
         if (printed < trim) {
-            kprint(id_buf + off + i, 1);
+            blk_print_text(id_buf + off + i, 1);
             printed = printed + 1;
         }
         i = i + 2;
     }
     return 0;
+}
+
+# Logical sector size from IDENTIFY (ACS-3 7.12.7.52/.61): word 106 is valid when bits 15:14 are 01, and its bit 12 says
+# words 117-118 hold the size in 16-bit words. Otherwise 512. 1.58.0.
+fn ahci_id_sector_bytes(id_buf) {
+    var w106 = load16(id_buf + 212);
+    if ((w106 & 0xC000) != 0x4000) { return 512; }
+    if ((w106 & 0x1000) == 0) { return 512; }
+    return (load16(id_buf + 234) | (load16(id_buf + 236) << 16)) * 2;
 }
 
 # --- Issue IDENTIFY DEVICE on one port -------------------------------
@@ -1086,7 +1095,7 @@ fn ahci_identify_device_inner(port) {
     # words" → check word 117-118 for actual size. Phase 3 simple path
     # assumes 512 B/LBA (true for >99% of consumer drives).
     ahci_id_lba48     = load64(id_kva + 200);
-    ahci_id_lba_bytes = 512;
+    ahci_id_lba_bytes = ahci_id_sector_bytes(id_kva);     # 1.58.0: read, not assumed; ahci_register_block_dev refuses != 512
 
     kprint("ahci: port ", 11);
     kprint_num(port);
@@ -1704,6 +1713,13 @@ fn ahci_register_block_dev() {
     # Refresh capacity from a per-port IDENTIFY (Phase 3 cached only
     # the last-called port's data; re-run for the registration port).
     if (ahci_identify_device(port) == 0) { return 0; }
+    # 1.58.0: every command here counts 512-byte sectors. A 4Kn drive was registered as 512 B: sector n came back as the
+    # first 512 bytes of 4 KB sector n (the HBA drops the rest, PxIS.OFS, not an error bit here), with no error.
+    if (ahci_id_lba_bytes != 512) {
+        kprint("ahci: REFUSED - the disk has ", 29); kprint_num(ahci_id_lba_bytes);
+        kprintln("-byte logical sectors; this driver is 512-byte only", 51);
+        return 0;
+    }
 
     # 1.57.10: the block layer's bounce page, the only DMA address ahci_blk_* ever uses. No page, no block device:
     # ahci_blk_port >= 0 means the bounce exists (ahci_bounce_rw_inner refuses without one all the same).

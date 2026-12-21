@@ -27,6 +27,9 @@ var ext2_blocks_per_group   = 0;
 var ext2_inodes_per_group   = 0;
 var ext2_inode_size         = 0;    # 128 (legacy) or 256 (modern ext4)
 var ext2_first_data_block   = 0;    # 0 for blocksize >= 2048, 1 for blocksize == 1024
+var ext2_vol_blocks         = 0;   # 1.58.0: blocks that exist: s_blocks_count, no more than the partition holds
+var ext2_part_sectors       = 0;   # the partition's length, 0 = a whole disk
+var ext2_ro_forced          = 0;   # 1.58.0: 1 = this file system must not be written, whatever the journal's replay says
 var ext2_partition_first_lba = 0;   # 0 = whole-disk; set by Phase 3+ partition mount
 var ext2_sectors_per_block  = 0;    # cached: blocksize / 512
 
@@ -286,6 +289,10 @@ fn ext2_inode_set_block_ptr(inode, i, v) { return ext2_store32_le(inode, 40 + i 
 # and the block map handles up to the triple-indirect tree — so a file past 4 GiB reads correctly
 # once i_size_hi is set. LARGE_FILE (ro_compat 0x2) is not in ro_danger, so such a fs mounts
 # read+write. (No 2 GiB cap — a prior comment here claimed one that the code never had.)
+# A DIRECTORY's size is the low word alone (Linux ext2_iget: only a regular file's i_size takes the high one; it was
+# i_dir_acl). 1.58.0: the walks below read both, so one with a high word of 0x10000000 kept a lookup going for 2^48
+# blocks that are holes, under fs_lock.
+fn ext2_dir_bytes(inode) { return ext2_inode_size_lo(inode); }
 fn ext2_inode_filesize(inode) {
     var lo = ext2_inode_size_lo(inode);
     var hi = ext2_inode_size_hi(inode);
@@ -386,6 +393,7 @@ fn ext2_try_partition_mount(tag) {
         if (ext2_probe_backend(tag, gpt_q_first_lba) == 1) {
             ext2_backend = tag;
             ext2_partition_first_lba = gpt_q_first_lba;
+            ext2_part_sectors = gpt_q_sectors;
             return 1;
         }
     }
@@ -421,6 +429,7 @@ fn ext2_init() {
         if (ext2_probe_backend(tag, 0) == 1) {
             ext2_backend = tag;
             ext2_partition_first_lba = 0;
+            ext2_part_sectors = 0;
             matched = 1;
             break;
         }
@@ -493,7 +502,8 @@ fn ext2_init() {
     var ro_compat = ext2_sb_feature_ro_compat(&ext2_sb_buf);
     var ro_danger = 0x0010 | 0x0200;
     ext2_write_ok = 1;
-    if ((ro_compat & ro_danger) != 0) { ext2_write_ok = 0; }
+    ext2_ro_forced = 0;
+    if ((ro_compat & ro_danger) != 0) { ext2_write_ok = 0; ext2_ro_forced = 1; }
 
     # metadata_csum (1.33.1 bite 2): detect + compute the csum seed NOW, so
     # the write-back primitives can recompute checksums once the later bites
@@ -566,6 +576,15 @@ fn ext2_init() {
             kprintln("ext2: inode_size > 256 unsupported", 34);
             return 0 - 1;
         }
+        # ⛔ 1.58.0 — 128 or 256, as ext2_fill_super asks (a power of two, 128 at least). An inode never crosses a block
+        # then; with 200 the 21st one starts at byte 4000 of a 4096-byte block, and ext2_put_inode wrote its last 104
+        # bytes into whatever follows ext2_block_buf.
+        if (ext2_inode_size != 128 && ext2_inode_size != 256) {
+            kprint("ext2: inode_size is not 128 or 256: ", 36);
+            kprint_num(ext2_inode_size);
+            kprintln("", 0);
+            return 0 - 1;
+        }
     } else {
         ext2_inode_size = 128;
     }
@@ -579,8 +598,9 @@ fn ext2_init() {
         if ((incompat & 0x80) != 0) {
             var ds = ext2_sb_desc_size(&ext2_sb_buf);
             if (ds == 0) { ds = 32; }
-            if (ds > 64) {
-                kprint("ext2: s_desc_size > 64 unsupported: ", 36);
+            # 1.58.0: 32 or 64 exactly. With 8, the last descriptors of a block run past ext2_bgdt_buf
+            if (ds != 32 && ds != 64) {
+                kprint("ext2: s_desc_size is not 32 or 64: ", 35);
                 kprint_num(ds);
                 kprintln("", 0);
                 return 0 - 1;
@@ -605,6 +625,26 @@ fn ext2_init() {
     # can't be 0 (desc_size 32..64, blocksize 1024..4096). META_BG is
     # mount-refused above, so the BGDT is contiguous and the resident chunk for
     # group g is g / groups_per_block at FS block first_data_block+1+chunk.
+    # ⛔ 1.58.0 — A GROUP'S BITMAP IS ONE BLOCK, so it counts at most 8 * blocksize blocks, and as many inodes (Linux
+    # ext2_fill_super: "error: #blocks per group too big", "#inodes per group too big"). Neither was checked against the
+    # 4 KB ext2_bitmap_buf: with blocks_per_group 2^31 the search for a free bit ran on through kernel memory, and the
+    # first create SET the first clear bit it met there. Read-only rather than refused: reading needs no bitmap, and a
+    # bigalloc file system (read-only already) has more blocks than bits.
+    if (ext2_blocks_per_group > ext2_blocksize * 8 || ext2_inodes_per_group > ext2_blocksize * 8) {
+        ext2_write_ok = 0;
+        ext2_ro_forced = 1;
+        kprintln("ext2: a group is larger than its bitmap -- read-only", 52);
+    }
+    # 1.58.0 — no block outside the volume (ext2_blk_ok). s_blocks_count is the disk's word; the partition's end is not.
+    ext2_vol_blocks = ext2_sb_blocks_count(&ext2_sb_buf);
+    if ((incompat & 0x80) != 0) { ext2_vol_blocks = ext2_vol_blocks | (ext2_load32_le(&ext2_sb_buf, 0x150) << 32); }
+    if (ext2_partition_first_lba > 0) {
+        if (ext2_vol_blocks > ext2_part_sectors / ext2_sectors_per_block) {
+            ext2_vol_blocks = ext2_part_sectors / ext2_sectors_per_block;
+            kprintln("ext2: the file system is larger than its partition -- nothing past the end is used", 82);
+        }
+    }
+
     ext2_groups_per_block = ext2_blocksize / ext2_desc_size;
     var grp_total_blocks  = ext2_sb_blocks_count(&ext2_sb_buf) - ext2_first_data_block;
     ext2_total_groups     = (grp_total_blocks + ext2_blocks_per_group - 1) / ext2_blocks_per_group;
@@ -662,7 +702,17 @@ fn ext2_block_to_lba(block_num) {
 # Read one FS block into the caller's buffer (buf must be sized >=
 # ext2_blocksize). Returns 0 on success, -1 on read error.
 
+# ⛔ 1.58.0 — may block `blk`, and the `n` - 1 after it, be read or written? Block numbers come from the disk (a group
+# descriptor's bitmap and inode table, an indirect block, an extent, a journal tag), and one past the end named another
+# partition: an inode table pointer of 0xFFFFFF had the next create write an inode there. ext4 refuses the mount when the
+# device is too short; here the block is refused, whatever named it.
+fn ext2_blk_ok(blk, n) {
+    if (blk < 0) { return 0; }
+    if (blk + n > ext2_vol_blocks) { return 0; }
+    return 1;
+}
 fn ext2_read_block(block_num, buf) {
+    if (ext2_blk_ok(block_num, 1) == 0) { return 0 - 1; }
     var lba = ext2_block_to_lba(block_num);
     # One multi-sector read per FS block instead of ext2_sectors_per_block
     # single-LBA reads. Per-backend dispatch via ext2_backend (same as the
@@ -686,6 +736,7 @@ fn ext2_blk_write(sector, buf) {
 }
 
 fn ext2_write_block(block_num, buf) {
+    if (ext2_blk_ok(block_num, 1) == 0) { return 0 - 1; }
     ext2_mark_dirty();          # 1.33.3 bite 4: first write of the mount clears s_state VALID_FS
     var lba = ext2_block_to_lba(block_num);
     # 1.47.1 perf: ONE multi-sector write (the mirror of ext2_read_block's blk_read_sectors_on
@@ -1820,6 +1871,7 @@ fn ext2_extent_append_block(inode_buf, lblk, inode_num) {
         var leafblk2 = ext2_load32_le(iix, 4) | (ext2_load16_le(iix, 8) << 32);
         if (leafblk2 == 0) { return 0; }
         if (ext2_read_block(leafblk2, &ext2_extent_buf) != 0) { return 0; }   # peek leaf
+        if (ext2_extent_header_validate(&ext2_extent_buf, ext2_extent_cap_block()) == 0) { return 0; }   # 1.58.0: le2 indexes it
         var le2 = ext2_load16_le(&ext2_extent_buf, 2);
         var lm2 = ext2_load16_le(&ext2_extent_buf, 4);
         var lb2 = 0; var ll2 = 0; var lp2 = 0; var goal2 = 0;
@@ -1855,6 +1907,7 @@ fn ext2_extent_append_block(inode_buf, lblk, inode_num) {
         var leafblk = ext2_load32_le(ix, 4) | (ext2_load16_le(ix, 8) << 32);
         if (leafblk == 0) { return 0; }
         if (ext2_read_block(leafblk, &ext2_extent_buf) != 0) { return 0; }   # peek leaf
+        if (ext2_extent_header_validate(&ext2_extent_buf, ext2_extent_cap_block()) == 0) { return 0; }   # 1.58.0: le indexes it
         var le = ext2_load16_le(&ext2_extent_buf, 2);
         var lm = ext2_load16_le(&ext2_extent_buf, 4);
         var lb = 0; var ll = 0; var lp = 0; var goal = 0;
@@ -2221,6 +2274,7 @@ fn ext2_read_at(inode_num, offset, buf, maxlen) {
                 run = run + 1;
             }
             if (run >= 2) {
+                if (ext2_blk_ok(phys, run) == 0) { return 0 - 1; }
                 if (blk_read_sectors_direct(ext2_backend, ext2_block_to_lba(phys), run * ext2_sectors_per_block, dst) != 0) {
                     return 0 - 1;
                 }
@@ -2306,7 +2360,7 @@ fn ext2_print_dir(dir_inode_num) {
     # and uses ext2_inode_buf as scratch... actually it doesn't, it
     # takes a buf arg. But ext2_get_inode DOES use ext2_inode_buf.
     # So we re-fetch on each loop iteration if needed.)
-    var dir_size = ext2_inode_filesize(&ext2_inode_buf);
+    var dir_size = ext2_dir_bytes(&ext2_inode_buf);
     if (dir_size == 0) { return 0; }
 
     var count = 0;
@@ -2434,7 +2488,7 @@ fn ext2_readdir_sys_locked(path, buf, max_entries) {
     if (ext2_get_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     var mode = ext2_inode_mode(&ext2_inode_buf);
     if ((mode & 0xF000) != 0x4000) { return 0 - 4; }    # not a directory
-    var dir_size = ext2_inode_filesize(&ext2_inode_buf);
+    var dir_size = ext2_dir_bytes(&ext2_inode_buf);
     if (dir_size == 0) { return 0; }
 
     var count = 0;
@@ -2548,7 +2602,7 @@ fn ext2_readdir_at_sys_locked(path, buf, max_entries, cursor_uva) {
     if (ext2_get_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     var mode = ext2_inode_mode(&ext2_inode_buf);
     if ((mode & 0xF000) != 0x4000) { return 0 - 4; }    # not a directory
-    var dir_size = ext2_inode_filesize(&ext2_inode_buf);
+    var dir_size = ext2_dir_bytes(&ext2_inode_buf);
     if (dir_size == 0) { store64(cursor_uva, 0 - 1); return 0; }
     if ((start & 3) != 0) { return 0 - 5; }             # ext2 records are 4-byte aligned
     if (start >= dir_size) { store64(cursor_uva, 0 - 1); return 0; }
@@ -2611,7 +2665,7 @@ fn ext2_dir_lookup_in(inode_buf, name, name_len) {
     var mode = ext2_inode_mode(inode_buf);
     if ((mode & 0xF000) != 0x4000) { return 0 - 1; }
 
-    var dir_size = ext2_inode_filesize(inode_buf);
+    var dir_size = ext2_dir_bytes(inode_buf);
     if (dir_size == 0) { return 0; }
 
     var bytes_done = 0;
@@ -3190,7 +3244,9 @@ fn ext2_dir_is_empty(dir_ino) {
                 var e_ino = ext2_load32_le(d, 0);
                 var e_rl  = ext2_load16_le(d, 4);
                 var e_nl  = load8(d + 6);
-                if (e_rl == 0) { return 0 - 1; }
+                # 1.58.0: the whole check, as every other walk makes it: with only `!= 0` a record length of 4090 put
+                # the next header, and ext2_dir_set_dotdot's store, past the end of ext2_dir_buf
+                if (ext2_dirent_valid(off, e_rl, e_nl) == 0) { return 0 - 1; }
                 if (e_ino != 0) {
                     var is_dot = 0;
                     if (e_nl == 1) { if (load8(d + 8) == 46) { is_dot = 1; } }          # "."
@@ -3349,7 +3405,7 @@ fn ext2_dir_set_dotdot(dir_ino, new_parent) {
                 var e_ino = ext2_load32_le(d, 0);
                 var e_rl  = ext2_load16_le(d, 4);
                 var e_nl  = load8(d + 6);
-                if (e_rl == 0) { return 0 - 1; }
+                if (ext2_dirent_valid(off, e_rl, e_nl) == 0) { return 0 - 1; }     # 1.58.0: see ext2_dir_is_empty
                 if (e_ino != 0) {
                     if (e_nl == 2) {
                         if (load8(d + 8) == 46) { if (load8(d + 9) == 46) {
@@ -3737,6 +3793,10 @@ fn ext2_symlink(parent_ino, name, name_len, target, target_len) {
     if (ext2_write_ok == 0) { return 0 - 1; }
     if (target_len < 1) { return 0 - 1; }
     if (target_len > ext2_blocksize) { return 0 - 1; }       # one block max (base-stage)
+    # 1.58.0: read ONCE, into a kernel copy that is then checked and stored: another thread of the caller could write a
+    # NUL into it between the two
+    memcpy(&ext2_symres_tmp, target, target_len);
+    target = &ext2_symres_tmp;
     var tz = 0;
     while (tz < target_len) {
         if (load8(target + tz) == 0) { return 0 - 1; }
@@ -4016,9 +4076,10 @@ fn ext2_path_lookup(path, path_len) {
 #
 # Opens a file by absolute path, allocates a VFS slot tagged
 # VFS_EXT2_FILE, and returns the FD index for vfs_read / vfs_close.
-# Returns -1 on lookup failure / non-regular / no free FD.
+# Returns -1 on lookup failure / non-regular / no free FD. flags: open#7's a3, of which only AO_APPEND is kept (1.58.0,
+# vfs_write).
 
-fn ext2_open(path, path_len) {
+fn ext2_open(path, path_len, flags) {
     var inode_num = ext2_path_lookup(path, path_len);
     if (inode_num == 0 - 1) { return 0 - 1; }
     if (inode_num == 0)     { return 0 - 1; }
@@ -4033,16 +4094,20 @@ fn ext2_open(path, path_len) {
     var mode = ext2_inode_mode(&ext2_inode_buf);
     if ((mode & 0xF000) != 0x8000) { return 0 - 1; }
 
-    var fsize = ext2_inode_filesize(&ext2_inode_buf);
-
     var fd = vfs_alloc();
     if (fd < 0) { return 0 - 1; }
     var base = vfs_fd_table() + fd * 32;
     ktag_set(base, VFS_EXT2_FILE);
     kpayload_set(base, 0, 0);          # pos
-    kpayload_set(base, 1, fsize);      # size
+    kpayload_set(base, 1, flags & AO_APPEND);
     kpayload_set(base, 2, inode_num);  # inode_num
     return fd;
+}
+# The size, now, of the file behind the VFS_EXT2_FILE slot `base` (its inode's: 1.58.0, no fd caches it), or -1. Caller
+# holds fs_lock.
+fn ext2_fd_size(base) {
+    if (ext2_get_inode(kpayload(base, 2), &ext2_inode_buf) != 0) { return 0 - 1; }
+    return ext2_inode_filesize(&ext2_inode_buf);
 }
 
 # Open a DIRECTORY for getdents(29): look up `path`, verify it's a directory,
@@ -4089,7 +4154,7 @@ fn ext2_getdents(dir_ino, start_off, ubuf, ubufsize) {
     if (start_off < 0) { return 0 - 1; }
     if (ext2_get_inode(dir_ino, &ext2_inode_buf) != 0) { return 0 - 1; }
     if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) != 0x4000) { return 0 - 1; }
-    var dir_size = ext2_inode_filesize(&ext2_inode_buf);
+    var dir_size = ext2_dir_bytes(&ext2_inode_buf);
     var written = 0;
     var off = start_off;
     while (off < dir_size) {
@@ -4359,8 +4424,9 @@ fn ext2_need_large_file() {
 # Allocates blocks on demand (sparse holes between old EOF and offset stay
 # holes — their pointers remain 0, read-zero-filled). Grows i_size; bumps
 # i_blocks by (blocks allocated)*sectors_per_block. Returns bytes written
-# (>=0, may be < len on ENOSPC or at the largest size the file may reach) or
-# -1 on error, an offset at or past that size included (Linux: EFBIG). Per
+# (>0, may be < len on ENOSPC or at the largest size the file may reach) or
+# -1 on error, an offset at or past that size included (Linux: EFBIG), and
+# when nothing could be written at all (1.58.0: it was 0). Per
 # doc § 3 the data lands before the inode pointer/size is persisted
 # (put_inode is last).
 fn ext2_write_at(inode_num, offset, src, len) {
@@ -4415,6 +4481,7 @@ fn ext2_write_at(inode_num, offset, src, len) {
                 if (nphys != rphys + wrun) { break; }   # non-contiguous / ENOSPC → end the run
                 wrun = wrun + 1;
             }
+            if (ext2_blk_ok(rphys, wrun) == 0) { break; }
             if (blk_write_sectors_direct(ext2_backend, ext2_block_to_lba(rphys), wrun * ext2_sectors_per_block, srcp) != 0) { break; }
             written = written + wrun * ext2_blocksize;
             cur = cur + wrun * ext2_blocksize;
@@ -4461,6 +4528,9 @@ fn ext2_write_at(inode_num, offset, src, len) {
     # no allocation, no I/O of its own.
     ext2_stamp_mtime(&ext2_inode_buf);
     if (ext2_put_inode(inode_num, &ext2_inode_buf) != 0) { return 0 - 1; }
+    # 1.58.0: nothing taken is -1 (Linux: ENOSPC, EIO). 0 told a program that writes until its count is done to go on
+    # writing: a `cp` onto a full disk never ended.
+    if (written == 0) { return 0 - 1; }
     return written;
 }
 
@@ -6863,7 +6933,17 @@ fn ext2_jbd2_crash_selftest() {
     return 0;
 }
 
-fn ext2_jbd2_replay_one_tx(start_blk) {
+# ⛔ 1.58.0 — THE LOG ENDS WHERE THE SEQUENCE NUMBERS DO, AND IT IS A RING. `seq` is the number this transaction must have.
+# A journal that has gone round holds whole older transactions after its newest one, magic and checksums right, told apart
+# by nothing but a smaller number (Linux do_one_pass: `if (sequence != next_commit_ID) break`; the loop there wraps with
+# wrap(journal, next_log_block)). Without that test the walk went on into them and wrote last week's metadata over
+# today's; a transaction that ran over the end of the log was refused, or — when one ended exactly there — everything
+# after it was dropped and the log marked clean.
+fn ext2_jbd2_wrap(blk) {
+    if (blk >= ext2_jbd2_size) { return blk - ext2_jbd2_size + ext2_jbd2_first; }
+    return blk;
+}
+fn ext2_jbd2_replay_one_tx(start_blk, seq) {
     var bs = ext2_blocksize;
 
     # === Read + validate descriptor ===
@@ -6873,6 +6953,9 @@ fn ext2_jbd2_replay_one_tx(start_blk) {
     }
     if (ext2_load32_be(&ext2_jbd2_sb_buf, 0) != JBD2_MAGIC) {
         return 0;                                                  # end of log
+    }
+    if (ext2_load32_be(&ext2_jbd2_sb_buf, 8) != seq) {
+        return 0;                                                  # end of log: an older turn of the ring
     }
     var bt = ext2_load32_be(&ext2_jbd2_sb_buf, 4);
     if (bt == JBD2_BLOCKTYPE_REVOKE) {
@@ -6957,7 +7040,8 @@ fn ext2_jbd2_replay_one_tx(start_blk) {
     }
 
     # === Read + validate commit block (validate-first, apply-second) ===
-    var commit_blk = start_blk + 1 + n_tags;
+    if (n_tags + 2 > ext2_jbd2_size - ext2_jbd2_first) { return 0 - 1; }
+    var commit_blk = ext2_jbd2_wrap(start_blk + 1 + n_tags);
     # 1.38.8 hardening: bound commit_blk against journal size. A malformed
     # descriptor claiming a wildly large tag count would push commit_blk past
     # the journal — refuse before the read so we don't off-end the inode.
@@ -7031,7 +7115,7 @@ fn ext2_jbd2_replay_one_tx(start_blk) {
         }
 
         # Read journal data block.
-        var data_blk = start_blk + 1 + i;
+        var data_blk = ext2_jbd2_wrap(start_blk + 1 + i);
         if (ext2_read_at(ext2_jbd2_inum, data_blk * bs, &ext2_jbd2_data_buf, bs) < bs) {
             kprint("jbd2: replay: short read on data blk=", 37);
             kprintln_num_only(data_blk);
@@ -7159,11 +7243,13 @@ fn ext2_jbd2_replay() {
 
     var blk = ext2_jbd2_start;
     var seq = ext2_jbd2_sequence;
-    var safety_cap = 64;
+    # 1.58.0: every transaction of the log, each of 2 blocks at least. It stopped after 64 and then marked the log CLEAN,
+    # so the later ones were gone, and older copies of blocks they had rewritten were on the disk for good.
+    var safety_cap = ext2_jbd2_size;
     var loops = 0;
     while ((blk < ext2_jbd2_size) & (loops < safety_cap)) {
         loops = loops + 1;
-        var consumed = ext2_jbd2_replay_one_tx(blk);
+        var consumed = ext2_jbd2_replay_one_tx(blk, seq);
         if (consumed < 0) {
             kprintln("jbd2: replay: ABORTED -- FS may be in mixed state", 49);
             ext2_write_ok = 0;                                      # safety: refuse RW
@@ -7171,8 +7257,8 @@ fn ext2_jbd2_replay() {
             return 0 - 1;
         }
         if (consumed == 0) { break; }                              # end of log
-        blk = blk + consumed;
-        seq = seq + 1;
+        blk = ext2_jbd2_wrap(blk + consumed);
+        seq = (seq + 1) & 0xFFFFFFFF;
     }
 
     # Replay walked clean. Rewrite the journal SB.
@@ -7196,6 +7282,10 @@ fn ext2_jbd2_replay() {
     # `e2fsck -fn` see "cleanly unmounted" rather than warning about
     # the dirty bit ext2_mark_dirty cleared during replay's writes.
     ext2_sync();
+    # 1.58.0: the replay lifts the refusal the DIRTY JOURNAL put there, not the one the file system's features did
+    # (ext2_init: GDT_CSUM, BIGALLOC, a group larger than its bitmap): pulled out without an unmount, such a disk came up
+    # writable, and the first write broke it.
+    if (ext2_ro_forced == 1) { ext2_write_ok = 0; }
 
     # 1.38.9 iron-burn automation: replay succeeded — stamp OUTCOME=1 + the
     # replayed-tx count (saturating byte; covers tx counts ≤ 255 directly).
@@ -7208,6 +7298,7 @@ fn ext2_jbd2_replay() {
     kprint_num(ext2_jbd2_replay_count);
     kprint(" tx; SB now clean (next seq=", 28);
     kprint_num(seq);
+    if (ext2_ro_forced == 1) { kprintln(") -- read-only all the same", 27); return 0; }
     kprintln(") -- RW mount LIFTED", 20);
     return 0;
 }

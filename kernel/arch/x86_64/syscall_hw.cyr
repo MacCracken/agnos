@@ -98,7 +98,13 @@ fn syscall_handler(user_rsp, sc_num, sc_arg1, sc_arg2, sc_arg3, sc_arg4) {
     var result = 0;
     # sched_yield(#44): the in-kernel yield-or-park — see above. The INV-FG-1 tripwire stays (PLAN S7-E1). ⭐ 1.57.9:
     # QUIET — no cross-CPU kick; the DIRECTED yield is sched_yield_to#108, an ordinary ksyscall arm (syscall.cyr).
-    if (sc_num == 44) { fg_if0_tripwire(sh_me); result = sys_sched_yield_k(); }
+    # ⭐ 1.58.0: a thread of a multi-threaded process takes its process's kernel lock for the length of the syscall
+    # (core/thread.cyr "the process lock"); -1 = a kill arrived while it waited, and B1 below ends it.
+    var sh_tg = 0;
+    if (thr_groups != 0) { sh_tg = thr_sc_enter(sh_me, sc_num); }
+    if (sh_tg < 0) { result = 0 - 1; }
+    elif (sc_num >= 117 && sc_num <= 120) { result = thread_sys(sc_num, sc_arg1, sc_arg2, sc_arg3, sc_arg4); }
+    elif (sc_num == 44) { fg_if0_tripwire(sh_me); result = sys_sched_yield_k(); }
     else {
         # ⛔ fork#96 dispatches HERE: it needs `user_rsp`, which only this function is handed, and the child's resume
         # registers come from the CALLER's own syscall frame (sc_frame_get), which exists only on a path reached from
@@ -119,6 +125,7 @@ fn syscall_handler(user_rsp, sc_num, sc_arg1, sc_arg2, sc_arg3, sc_arg4) {
     # load). sh_me, not proc_current_get(): a per-process fact valid across a block or migration inside the dispatch.
     # In-kernel ksyscall(3/37/43) bypasses this — inert: pid 0 never arms outside ktest K2, which clears its own arm.
     if (sc_num == 3 || sc_num == 37 || sc_num == 43) { lim_arm_clear(sh_me); }
+    if (thr_groups != 0) { thr_sc_exit(sh_me); }       # 1.58.0: the lock and the recorded user ranges end with the syscall
     proc_b1_check(sh_me);                              # sched.cyr: may park (a stop) or never return (a kill)
     return result;
 }
@@ -153,6 +160,7 @@ fn syscall_handler(user_rsp, sc_num, sc_arg1, sc_arg2, sc_arg3, sc_arg4) {
 # place the two diverge. The parent gets its value by returning it from here as normal.
 fn sys_fork(user_rsp) {
     var parent = proc_current_get();
+    var fk_pr = proc_self();                       # 1.58.0: the child is the PROCESS's; it is born with one thread, a copy of the caller
     var src_cr3 = proc_get_cr3(parent);
     if (src_cr3 == 0) { return 0 - 1; }
     if (src_cr3 == 0x1000) { return 0 - 1; }      # a kernel-CR3 caller is not a forkable ring-3 proc
@@ -164,20 +172,20 @@ fn sys_fork(user_rsp) {
     # ⭐ 1.57.7 (S7): the parent INCARNATION is recorded FIRST (moved up from below the frame copy), so the birth check
     # sees it: a caller with a pending kill creates no child, and a tree-stopped caller's child is born stop-pending
     # (proc_birth_check, sched.cyr — the same rule as proc_create_user). proc_alloc_slot's scrub set ppid 0.
-    store64(&proc_ppid + child * 8, parent);
-    store64(&proc_ppid_epoch + child * 8, proc_epoch_get(parent));
+    store64(&proc_ppid + child * 8, fk_pr);
+    store64(&proc_ppid_epoch + child * 8, proc_epoch_get(fk_pr));
     if (proc_birth_check(child, parent) == 0) { proc_slot_release_unborn(child); return 0 - 1; }
     # 1.57.7 (S8): the child inherits the parent's CAPS (never its arm — the alloc reset ran with child != current)
     # and continues its HIGH-ARENA CURSOR (its copied high pages sit below it; a fresh cursor started at the floor,
     # on those copies). No cap check: the child's footprint equals the parent's, which is <= the parent's cap. A capped
     # fork child starts at 0 ticks with the same CPU cap (budgets are per process).
-    lim_copy(child, parent);
-    himmap_cursor_copy(child, parent);
+    lim_copy(child, fk_pr);
+    himmap_cursor_copy(child, fk_pr);
 
     var dst_cr3 = proc_dup_address_space(src_cr3);
     if (dst_cr3 == 0) {
         # ⚠ Hand the slot back. proc_alloc_slot marked it CLAIMING(3); leaving it there would leak a
-        # process-table entry on every failed fork, and the table is 16 deep.
+        # process-table entry on every failed fork, and the table is small.
         # ⛔ 1.57.7 (S7, D-10): through proc_slot_release_unborn, NOT proc_set_state(child, 0): with the ppid now set
         # early, a bare state 0 would be a PHANTOM ZOMBIE that waitpid(-1) would "reap" with a stale exit code.
         proc_slot_release_unborn(child);
@@ -217,12 +225,13 @@ fn sys_fork(user_rsp) {
     # ⚠ RING-3 SELECTORS, or the child resumes at CPL0 on the parent's user RIP. proc_alloc_slot leaves
     # the ring-0 defaults from proc_create_user's shape; a forked child is ring 3 by construction.
     proc_set_ring3(child);
+    store64(&proc_fsbase + child * 8, load64(&proc_fsbase + parent * 8));   # 1.58.0: and its thread pointer
     # (ppid + ppid_epoch were stored above, before the birth check — 1.57.7 S7.)
     # ⭐ THE CHILD INHERITS A COPY OF THE PARENT'S fd TABLE — open files, pipes and sockets survive the
     # fork, which is the entire point for a fork-per-connection server: the accepted socket must be in
     # the child. Same single inheritance point every other user proc uses.
-    vfs_fd_inherit(child, parent);
-    proc_cwd_inherit(child, parent);               # 1.57.18: and its working directory (chdir#112) — Linux copy_fs
+    vfs_fd_inherit(child, fk_pr);
+    proc_cwd_inherit(child, fk_pr);               # 1.57.18: and its working directory (chdir#112) — Linux copy_fs
     # ⭐ AND ITS NAME — a forked child is the same program, so `proclist`#99 should say so rather than
     # leaving the slot's freshly-scrubbed empty name. Copied byte-wise from the parent's 32-byte cell.
     var cn_dst = proc_name_ptr(child);
@@ -297,7 +306,9 @@ fn sc_frame_get(pid, off) { return load64(proc_rsp0_top(pid) - off); }
 fn kstack_install(pid) {
     var top = proc_rsp0_top(pid);
     tss_set_rsp0(top);
-    store64(&pcpu_syscall_kstack_top + pcpu_cpu() * 8, top);
+    var ki_c = pcpu_cpu();                             # ONE LAPIC read (a VM exit under KVM) for both cells
+    store64(&pcpu_syscall_kstack_top + ki_c * 8, top);
+    fsbase_install(pid, ki_c);                               # 1.58.0: and ring 3's thread pointer (core/thread.cyr)
     return 0;
 }
 
@@ -406,10 +417,15 @@ fn syscall_init() {
     # S9: Check CPUID for IBRS support (leaf 7, subleaf 0, EDX bit 26)
     ibrs_supported = 0;
     var cpuid_edx = 0;
+    # asm contract: in none; out cpuid_edx ([rbp-0x08]) = EDX of leaf 7; clobbers RAX, RCX, RDX. CPUID also writes
+    # RBX, where a caller's local may live (this function holds asm, so cyrius saves nothing for it): it is pushed
+    # and popped here (1.58.0).
     asm {
+        0x53;                             # push rbx
         0xB8; 0x07; 0x00; 0x00; 0x00;   # mov eax, 7
         0x31; 0xC9;                       # xor ecx, ecx (subleaf 0)
         0x0F; 0xA2;                       # cpuid
+        0x5B;                             # pop rbx
         0x48; 0x89; 0x55; 0xF8;          # mov [rbp-0x08], rdx (cpuid_edx)
     }
     if ((cpuid_edx & (1 << 26)) != 0) {

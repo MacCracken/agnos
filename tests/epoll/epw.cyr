@@ -18,6 +18,13 @@
 #   LIFE (1.57.20) the watch list goes with the last fd that names it: 20,000 instances grown past 8 watches and closed
 #        leave free RAM where it was; a list a child inherited outlives the parent's growth and close, is still the
 #        child's watches afterwards, and goes when the child exits.
+#   P1-P9 (1.58.0) a PIPE END is a watch: the readiness of an empty / full / drained ring; a first byte, a last writer's
+#        close and its death, room in a full ring and a last reader's death each end a 5 s wait 50 ms in; 300 ms of
+#        nothing is a timeout; two waiters both wake; a closed or re-minted fd never reports the old pipe, and a watch
+#        keeps no pipe alive.
+#   Q0-Q6 (1.58.0, keys typed by the smoke through QEMU's monitor) the raw KEY RING is a watch (EP_KEYS), the console fd is
+#        not: a key ends a wait, and kbscan#42 has it; two watchers both wake; a cooked reader beside a watcher gets its
+#        line; EP_KEYS + the non-blocking read#5 assemble a line; 140 keys nobody reads keep the FIRST 255 scancodes.
 # The driver ALWAYS ends `EPW-DONE` and exits 0 (a non-zero exit drops kybernet into the emergency shell).
 
 # Module-scope `var X[N]` is N u64 = 8N BYTES.
@@ -32,6 +39,7 @@ var plist[128];         # 1024 B: #99 records (16 x 64 B)
 
 var EPW_TIMED = 0x100000000;    # #21 max bit 32: a4 is the timeout (ms)
 var EP_TCP = 0x10000;           # #20 op-3 target: EP_TCP | a TCP conn / listener id
+var EP_KEYS = 0x20000;          # #20 op-3 target (1.58.0): the raw key ring
 var EPOLLIN = 1;
 var EPOLLPRI = 2;               # not a bit agnos reports: an op-3 interest of "nothing" (ERR / HUP only)
 var EPOLLOUT = 4;
@@ -143,7 +151,7 @@ fn ph_cap() {
     var f1 = ep_set(ep, 0, EPOLLIN);                               # fd 0 is the console: not a watchable type
     var f2 = ep_set(ep, 31, EPOLLIN);                              # a free fd
     var f3 = ep_set(ep, EP_TCP | 7, EPOLLIN);                      # a TCP id the caller does not own
-    var f4 = ep_set(ep, 0x20000, EPOLLIN);                         # not a target encoding
+    var f4 = ep_set(ep, 0x20001, EPOLLIN);                         # not a target encoding
     var f5 = ep_set(ep, 29, 0);                                    # DEL of an unwatched target
     var g1 = ep_set(ep, s, EPOLLIN);                               # SET replaces all 128 legacy entries with ONE
     syscall(16, getpid(), 10, 0, 0);
@@ -486,6 +494,240 @@ fn ph_life() {
     return 0;
 }
 
+# ═══ 1.58.0 — PIPES (issue 2026-12-21-raw-keys-and-pipes-cannot-be-waited-on) ═══
+var pfd[2];             # 16 B: pipe#25's two fds
+var PR = 0;
+var PW = 0;
+fn p_new() { if (syscall(25, &pfd, 0, 0, 0) != 0) { return 0 - 1; } PR = load64(&pfd); PW = load64(&pfd + 8); return 0; }
+fn p_close() { syscall(6, PR, 0, 0, 0); syscall(6, PW, 0, 0, 0); return 0; }
+fn p_fork() { return syscall(96, 0, 0, 0, 0); }
+fn p_quit(c) { syscall(0, c, 0, 0, 0); return 0; }
+fn p_wr(n) { return syscall(1, PW, &pat, n, 1); }                  # O_NONBLOCK
+fn p_rd(n) { return syscall(5, PR, &rxb, n, 1); }
+fn p_mask(ep) { store32(&ev, 0); if (ep_wait(ep, 4, 0) < 1) { return 0; } return ev_mask(0); }   # a poll of one watch
+# One wait line: the count, the mask of the first record, whether it names `tg`, the time it took.
+fn p_line(tag, r, tg, d) {
+    o_out(tag); o_kv("rc", r); o_kv("ev", ev_mask(0)); o_kv("dataok", ev_data(0) == tg); o_kv("us", d); o_nl();
+    return 0;
+}
+fn p_wait(tag, tg, evm, tmo) {
+    var ep = ep_new();
+    ep_set(ep, tg, evm);
+    store32(&ev, 0);
+    var t0 = us();
+    var r = ep_wait(ep, 4, tmo);
+    p_line(tag, r, tg, us() - t0);
+    syscall(6, ep, 0, 0, 0);
+    return r;
+}
+# Return 50 ms after `pid` is seen BLOCKED (#99 state 6): an act timed from anything else can land before a slow guest's
+# waiter has begun to wait, and then nothing was woken.
+fn p_blocked(pid) {
+    var t0 = ms();
+    while (ms() - t0 < 10000) { if (pstate(pid) == 6) { break; } sleep(2); }
+    sleep(50);
+    return 0;
+}
+# `act` 50 ms after the caller blocks, in a child that then lives 1.5 s more: whatever ends the wait before that is the act itself, not
+# the SIGCHLD of the child's death. act 1 = write a byte, 2 = close the write end, 3 = read 1024 bytes.
+fn p_later(act) {
+    var me = getpid();
+    var p = p_fork();
+    if (p == 0) {
+        if (act == 2) { syscall(6, PR, 0, 0, 0); }
+        if (act == 3) { syscall(6, PW, 0, 0, 0); }
+        p_blocked(me);
+        if (act == 1) { p_wr(1); }
+        if (act == 2) { syscall(6, PW, 0, 0, 0); }
+        if (act == 3) { p_rd(1024); }
+        sleep(1500);
+        p_quit(0);
+    }
+    return p;
+}
+fn ph_pipe() {
+    var ep = ep_new();
+    var i = 0;
+    p_new();
+    var g1 = ep_set(ep, PR, EPOLLIN | EPOLLOUT);
+    var e0 = p_mask(ep);                                           # empty, a writer: nothing
+    ep_set(ep, PR, 0);
+    var g2 = ep_set(ep, PW, EPOLLIN | EPOLLOUT);
+    var w0 = p_mask(ep);                                           # empty: EPOLLOUT
+    while (p_wr(512) == 512) { i = i + 1; }                        # 7 x 512 = 3584 of 4080: 496 free
+    var w1 = p_mask(ep);                                           # no room for a PIPE_BUF write: nothing
+    p_rd(16);                                                      # 512 free
+    var w2 = p_mask(ep);
+    ep_set(ep, PW, 0);
+    ep_set(ep, PR, EPOLLIN);
+    var e1 = p_mask(ep);                                           # bytes: EPOLLIN
+    syscall(6, PW, 0, 0, 0);
+    var e2 = p_mask(ep);                                           # bytes and no writer: EPOLLIN | EPOLLHUP
+    while (p_rd(2048) > 0) { }
+    var e3 = p_mask(ep);                                           # EOF: the same
+    ep_set(ep, PR, 0);
+    syscall(20, ep, 1, PR, 0);                                     # a legacy op-1 entry: mask 1
+    var e4 = p_mask(ep);
+    syscall(20, ep, 2, 0, 0);
+    syscall(6, PR, 0, 0, 0);
+    p_new();
+    ep_set(ep, PW, EPOLLOUT);
+    syscall(6, PR, 0, 0, 0);
+    var w3 = p_mask(ep);                                           # no reader: EPOLLOUT | EPOLLERR
+    syscall(6, PW, 0, 0, 0);
+    o_out("EPW-P1"); o_kv("g1", g1); o_kv("g2", g2); o_kv("empty", e0); o_kv("room", w0); o_kv("full", w1);
+    o_kv("fit", w2); o_kv("bytes", e1); o_kv("last", e2); o_kv("eof", e3); o_kv("op1", e4); o_kv("noreader", w3); o_nl();
+    if (g1 == 0 && g2 == 0 && e0 == 0 && w0 == 4 && w1 == 0 && w2 == 4 && e1 == 1 && e2 == 17 && e3 == 17 && e4 == 1
+        && w3 == 12 && i == 7) { o_out("EPW-P1-OK\n"); }
+
+    p_new();
+    var c = p_later(1);
+    p_wait("EPW-P2", PR, EPOLLIN, 5000);                           # a first byte
+    reap(c);
+    p_rd(16);
+    p_wait("EPW-P3", PR, EPOLLIN, 300);                            # 300 ms of nothing
+    c = p_later(2);
+    syscall(6, PW, 0, 0, 0);
+    p_wait("EPW-P4", PR, EPOLLIN, 5000);                           # the last writer's close
+    reap(c);
+    syscall(6, PR, 0, 0, 0);
+
+    p_new();
+    while (p_wr(512) == 512) { }
+    c = p_later(3);
+    p_wait("EPW-P5", PW, EPOLLOUT, 5000);                          # room again
+    reap(c);
+    p_close();
+
+    # the last writer / reader DIES 50 ms in; the waiter is its SIBLING, so no SIGCHLD of its reaches the waiter
+    p_new();
+    var w = p_fork();
+    if (w == 0) { syscall(6, PW, 0, 0, 0); p_wait("EPW-P6", PR, EPOLLIN, 5000); p_quit(0); }
+    c = p_fork();
+    if (c == 0) { syscall(6, PR, 0, 0, 0); p_blocked(w); p_quit(0); }
+    p_close();
+    reap(w);
+    reap(c);
+    p_new();
+    while (p_wr(512) == 512) { }
+    w = p_fork();
+    if (w == 0) { syscall(6, PR, 0, 0, 0); p_wait("EPW-P7", PW, EPOLLOUT, 5000); p_quit(0); }
+    c = p_fork();
+    if (c == 0) { syscall(6, PW, 0, 0, 0); p_blocked(w); p_quit(0); }
+    p_close();
+    reap(w);
+    reap(c);
+
+    # two waiters on one pipe, one byte: both wake
+    p_new();
+    var a = p_fork();
+    if (a == 0) { p_quit(p_wait("EPW-P8A", PR, EPOLLIN, 5000)); }
+    var b = p_fork();
+    if (b == 0) { p_quit(p_wait("EPW-P8B", PR, EPOLLIN, 5000)); }
+    p_blocked(a);
+    p_blocked(b);
+    p_wr(1);
+    var ra = reap(a);
+    var rb = reap(b);
+    # the watch names the fd: a closed one is silent, and a new pipe on the same number is judged as itself
+    var ep2 = ep_new();
+    ep_set(ep2, PR, EPOLLIN);
+    var old = PR;
+    var h0 = p_mask(ep2);
+    p_close();
+    var h1 = p_mask(ep2);
+    p_new();
+    var h2 = p_mask(ep2);
+    var same = PR == old;
+    p_wr(1);
+    var h3 = p_mask(ep2);
+    syscall(6, PR, 0, 0, 0);                                       # the watch does not hold the read end: EPIPE when full
+    var wr = 0;
+    while (1) { wr = p_wr(512); if (wr <= 0) { break; } }
+    syscall(6, PW, 0, 0, 0);
+    o_out("EPW-P9"); o_kv("both", ra + rb); o_kv("before", h0); o_kv("closed", h1); o_kv("same", same); o_kv("new", h2);
+    o_kv("newbyte", h3); o_kv("epipe", wr); o_nl();
+    if (ra == 1 && rb == 1 && h0 == 1 && h1 == 0 && same == 1 && h2 == 0 && h3 == 1 && wr == (0 - 1)) { o_out("EPW-P9-OK\n"); }
+    syscall(6, ep2, 0, 0, 0);
+    syscall(6, ep, 0, 0, 0);
+    return 0;
+}
+
+# ═══ 1.58.0 — THE KEY RING ═══
+fn k_scan() { return syscall(42, &rxb, 512, 0, 0); }
+fn k_drain() { sleep(300); while (k_scan() > 0) { sleep(50); } return 0; }     # a key's break comes 100 ms after its make
+fn ph_keys() {
+    var ep = ep_new();
+    var g0 = ep_set(ep, 0, EPOLLIN);                               # the console fd: a line reader's, refused
+    var g1 = ep_set(ep, EP_KEYS, EPOLLIN);
+    var c1 = ep_set(ep, EP_KEYS | 1, EPOLLIN);
+    o_out("EPW-Q0-ARM\n");                                         # the smoke types until this answers (a boot's first key may be lost)
+    var r0 = ep_wait(ep, 4, 20000);
+    o_out("EPW-Q0"); o_kv("fd0", g0); o_kv("keys", g1); o_kv("bad", c1); o_kv("rc", r0); o_nl();
+    if (r0 != 1) { o_out("EPW-FAIL no key\n"); syscall(6, ep, 0, 0, 0); return 0; }
+    k_drain();
+    p_wait("EPW-Q1", EP_KEYS, EPOLLIN, 300);                       # nothing typed
+    var a = p_fork();
+    if (a == 0) { p_quit(p_wait("EPW-Q2", EP_KEYS, EPOLLIN, 10000)); }
+    p_blocked(a);
+    o_out("EPW-Q2-ARM\n");
+    reap(a);
+    var n = k_scan();
+    o_out("EPW-Q2S"); o_kv("n", n); o_kv("sc", load8(&rxb)); o_nl();
+    k_drain();
+    # two watchers
+    a = p_fork();
+    if (a == 0) { p_quit(p_wait("EPW-Q3A", EP_KEYS, EPOLLIN, 10000)); }
+    var b = p_fork();
+    if (b == 0) { p_quit(p_wait("EPW-Q3B", EP_KEYS, EPOLLIN, 10000)); }
+    p_blocked(a);
+    p_blocked(b);
+    o_out("EPW-Q3-ARM\n");
+    var ra = reap(a);
+    var rb = reap(b);
+    o_out("EPW-Q3"); o_kv("both", ra + rb); o_nl();
+    k_drain();
+    # a cooked reader beside a watcher
+    a = p_fork();
+    if (a == 0) {
+        var got = syscall(5, 0, &rxb, 64, 0);
+        if (got == 3 && load8(&rxb) == 104 && load8(&rxb + 1) == 105 && load8(&rxb + 2) == 10) { p_quit(1); }
+        p_quit(2);
+    }
+    b = p_fork();
+    if (b == 0) { while (1) { ep_wait(ep, 4, 0 - 1); } }           # never reads: it only looks
+    p_blocked(a);
+    p_blocked(b);
+    o_out("EPW-Q4-ARM\n");
+    ra = reap(a);
+    syscall(16, b, 9, 0, 0);
+    reap(b);
+    o_out("EPW-Q4"); o_kv("line", ra); o_nl();
+    k_drain();
+    # a line, assembled by the non-blocking read, one event at a time
+    o_out("EPW-Q5-ARM\n");
+    var waits = 0;
+    var r = 0 - 2;
+    var t0 = us();
+    while (us() - t0 < 10000000) {
+        if (ep_wait(ep, 4, 5000) < 1) { break; }
+        waits = waits + 1;
+        r = syscall(5, 0, &rxb, 64, 1);
+        if (r >= 0) { break; }
+    }
+    o_out("EPW-Q5"); o_kv("n", r); o_kv("c0", load8(&rxb)); o_kv("c1", load8(&rxb + 1)); o_kv("waits", waits); o_nl();
+    k_drain();
+    # 140 keys and nobody reading: 'q' first
+    o_out("EPW-Q6-ARM\n");
+    sleep(100);
+    if (ep_wait(ep, 4, 10000) == 1) { sleep(12000); }              # the typing takes ~6 s
+    n = k_scan();
+    o_out("EPW-Q6"); o_kv("n", n); o_kv("s0", load8(&rxb)); o_kv("s1", load8(&rxb + 1)); o_nl();
+    k_drain();
+    syscall(6, ep, 0, 0, 0);
+    return 0;
+}
+
 fn driver() {
     var i = 0;
     while (i < 4096) { store8(&pat + i, (i * 7 + 3) & 0xFF); i = i + 1; }
@@ -498,6 +740,8 @@ fn driver() {
     ph_k(2, 10);
     ph_k(3, 14);
     ph_k(4, 9);
+    ph_pipe();
+    ph_keys();
     if (NET_IP != 0) { ph_net(); } else { o_out("EPW-NONET\n"); }
     o_out("EPW-DONE\n");
     return 0;

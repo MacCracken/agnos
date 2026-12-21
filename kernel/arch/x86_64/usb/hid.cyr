@@ -79,6 +79,7 @@ var hid_first_report = 0;   # one-shot: has the registry dispatched a keyboard r
 # stay, so the message is still exactly one line per boot; only WHERE it prints changed.
 var hid_first_report_pending = 0;   # kbd one-shot owed to the console
 var hid_mouse_first_pending  = 0;   # mouse one-shot owed to the console
+var hid_ep_stalled[8];              # 1.58.0: that halt was a STALL — the DEVICE holds its end halted too
 var hid_ep_needs_reset[8];          # per-row: endpoint Halted, owed a reset from thread context
 
 # ── HALT-RECOVERY TALLY (1.56.59) — THE ORACLE THE IRON BURN NEEDS ────────────────────────────────
@@ -270,6 +271,10 @@ fn hid_row_cycle(i) {
 # `hid_process_report` / `hid_process_mouse_report` from inside an MSC spin loop WITHOUT `hid_poll_lock`,
 # racing the real drain on another CPU over `hid_mouse_dx` and `kb_buf`. A keystroke lost during disk
 # I/O is a far smaller defect than a corrupted accumulator — and vastly smaller than a dead endpoint.
+#
+# ⭐ 1.58.0: the command and transfer waiters no longer drop reports. They own the ring (xhci_evt_own) from the
+# doorbell to the completion, so they serve a HID event in place through hid_take_events. This reclaim is what is left for
+# xhci_drain_transfer_events, whose discard is deliberate.
 #
 # ⛔ AND IT DEFERS RATHER THAN ARMING HERE, which is the whole reason this is two functions. The waiters
 # run in THREAD context with interrupts ENABLED (an MSC bulk read spins for a long time); `hid_poll` runs
@@ -515,8 +520,8 @@ fn hid_mouse_configure(slot_id) {
             &intf_num, &ep_addr, &mps_buf, &interval_byte) == 0) {
             return bound;                 # no further boot-mouse interface on this device
         }
-        var mps = load16(&mps_buf);
-        if (mps == 0) { mps = 8; }
+        var mps = hid_ep_mps(load16(&mps_buf));   # 1.58.0: 0 = refused, see hid_ep_mps
+        if (mps == 0) { kprintln("hid: mouse endpoint refused (wMaxPacketSize over 1024)", 54); return bound; }
 
         # ⚠ SET_CONFIGURATION ONLY IF NOTHING IS BOUND ON THIS SLOT YET. Re-issuing it on a composite
         # device whose keyboard is already configured would reset that keyboard's endpoint.
@@ -642,13 +647,26 @@ fn hid_kbd_init() {
 # so that one consumer (`scancode_to_ascii`) serves the whole system; the encoding outlived the bus that
 # named it. ⭐ Since 2026-08-08 this is the ONLY producer of kb_buf — the i8042 ISR that used to share it
 # is deleted (see the tombstone at the top of arch/x86_64/keyboard.cyr).
+var kb_ext_dropped = 0;            # (input_lock) 1 = the last push dropped an 0xE0 prefix: the code after it goes too
 fn hid_kb_push(scancode) {
     # input_lock (keyboard.cyr): serialize the kb_head RMW vs the kb_isr IRQ1 producer
     # (same-CPU, excluded by cli-first) and a foreign-CPU accessor (cross-CPU spinlock).
     var f = kbd_irq_save();
     input_spin_lock();
-    store8(&kb_buf + kb_head, scancode & 0xFF);
-    kb_head = (kb_head + 1) & 0xFF;
+    # ⛔ 1.58.0 — A FULL RING DROPS THE NEW KEY, NOT THE OLD ONES (Linux n_tty_receive_char: a full read_buf discards the
+    # input). It wrapped: the 256th unread scancode made head == tail, "empty", and every key typed before it was gone.
+    # What was left of the type-ahead was its TAIL — `echo x; rm y` typed under a program that reads no keys could come
+    # back to the shell as `rm y`. An 0xE0 prefix goes in only with room for the code it announces, and takes that code
+    # out with it, so the ring never holds half of an extended key.
+    var kp_room = 255 - ((kb_head - kb_tail) & 0xFF);
+    var kp_drop = 0;
+    if (kb_ext_dropped == 1) { kp_drop = 1; kb_ext_dropped = 0; }
+    elif ((scancode & 0xFF) == 0xE0) { if (kp_room < 2) { kp_drop = 1; kb_ext_dropped = 1; } }
+    elif (kp_room < 1) { kp_drop = 1; }
+    if (kp_drop == 0) {
+        store8(&kb_buf + kb_head, scancode & 0xFF);
+        kb_head = (kb_head + 1) & 0xFF;
+    }
     input_spin_unlock();
     kbd_irq_restore(f);
     # ⭐ 1.57.7 (Path 2, S3.7): wake a blocked keyboard reader (syscall.cyr kbd_read_line_waiting). The condition
@@ -659,6 +677,7 @@ fn hid_kb_push(scancode) {
     # for the rest of that keystroke's pushes. (hid.cyr is parsed after proc.cyr/sched.cyr: a by-value WK_KBD read and a
     # backward call.)
     wq_wake(WK_KBD);
+    ep_wake_keys();                                  # 1.58.0: an epoll_wait#21 watching EP_KEYS, the same way
     return 0;
 }
 
@@ -766,6 +785,17 @@ fn hid_set_protocol_boot(slot_id, interface) {
 #   6. Configure Endpoint command (TRB type 12)
 #   7. Ring the kbd doorbell to kick the first IN transaction
 # Returns 1 on success (keyboard ready to deliver reports), 0 otherwise.
+fn hid_ep_mps(raw) {
+    # 1.58.0: wMaxPacketSize is the DEVICE's number and becomes the length of every IN TRB armed on one 4 KB report
+    # page, so it is held to what USB allows an interrupt endpoint: bits 10:0, at most 1024 (USB 2.0 9.6.6, 5.7.3;
+    # Linux usb_parse_endpoint clamps it the same way). It was used raw: 0xFFFF let the controller write 65,535 bytes
+    # of the device's choosing from the start of that page. Bits 12:11 are extra transactions per microframe - a boot
+    # report never needs them. 0 = refuse the endpoint.
+    var em_v = raw & 0x7FF;
+    if (em_v > 1024) { return 0; }
+    if (em_v == 0) { return 8; }
+    return em_v;
+}
 fn hid_kbd_configure(slot_id) {
     # Reuse the shared descriptor scratch buffer xhci_get_device_descriptor
     # has already provisioned by this point.
@@ -801,8 +831,8 @@ fn hid_kbd_configure(slot_id) {
         kprintln("hid: no HID-boot-kbd interface in config", 40);
         return 0;
     }
-    var mps = load16(&mps_buf);
-    if (mps == 0) { mps = 8; }      # HID-boot reports are always 8 bytes
+    var mps = hid_ep_mps(load16(&mps_buf));      # HID-boot reports are always 8 bytes
+    if (mps == 0) { kprintln("hid: keyboard endpoint refused (wMaxPacketSize over 1024)", 57); return 0; }
 
     # Step 2.5: SET_CONFIGURATION (USB 2.0 §9.4.7). Transitions the device
     # from Address → Configured state; per §9.1.1.5, endpoints other than
@@ -956,6 +986,18 @@ fn hid_process_report(report_phys) {
     var kr = dma_kva(report_phys);     # 1.57.8: the DMAed report, read through the direct map (ISR, any CR3)
     for (var i = 0; i < 8; i = i + 1) {
         store8(&hid_curr_report + i, load8(kr + i));
+    }
+    # 1.58.0: codes 1..3 are ErrorRollOver / POSTFail / ErrorUndefined, not keys: more keys are down than the report
+    # can name. The modifiers in such a report are real and its key array is not, so the array keeps its last real value
+    # (Linux hid_input_array_field ignores it too). Read as keys, it "released" every held key and the next real report
+    # typed all of them again.
+    var ro = 0;
+    for (var rk = 2; rk < 8; rk = rk + 1) {
+        var rc = load8(&hid_curr_report + rk);
+        if (rc >= 1) { if (rc <= 3) { ro = 1; } }
+    }
+    if (ro == 1) {
+        for (var rp = 2; rp < 8; rp = rp + 1) { store8(&hid_curr_report + rp, load8(&hid_prev_report + rp)); }
     }
     var curr_mods = load8(&hid_curr_report + 0);
     var prev_mods = load8(&hid_prev_report + 0);
@@ -1120,7 +1162,7 @@ fn hid_flush_oneshots() {
 # ⚠⚠ PROVEN REACHABLE, NOT PROVEN CORRECT — AND THE DIFFERENCE MATTERS FOR WHOEVER TOUCHES THIS NEXT.
 # ⛔⛔ AND READ THIS BEFORE REACHING FOR THE FLAG — THERE ARE TWO, AND ONLY ONE REACHES THIS BODY.
 # `HID_CC_INJECT` forces `ccode = 2` ("Data Buffer Error": rejected, but NOT a halting code), while
-# `hid_ep_needs_reset` is set only for 4/6/8. ⇒ Turning on `HID_CC_INJECT=1` and seeing nothing
+# `hid_ep_needs_reset` is set only for 3/4/6. ⇒ Turning on `HID_CC_INJECT=1` and seeing nothing
 # happen is the EXPECTED result, not evidence that no stall occurred.
 # ⭐ USE `HID_CC_INJECT_HALT=1 sh scripts/build.sh` INSTEAD. It injects 6 and DOES reach this body,
 # and it ships — it is declared a few lines below the other flag in this same file and is wired in
@@ -1157,6 +1199,13 @@ fn hid_recover_halted() {
                 if (xhci_cmd_reset_endpoint(slot, dci) == 0) {
                     kprintln("hid: an endpoint halted and the controller refused to reset it", 62);
                 } else {
+                    # 1.58.0: after a STALL the device answers STALL for ever until CLEAR_FEATURE(ENDPOINT_HALT)
+                    # (USB 2.0 9.4.5; Linux hid_reset -> usb_clear_halt), so without it every reset below was undone by
+                    # the next poll. The IN endpoint's address is its DCI: 0x80 | (dci / 2).
+                    if (load64(&hid_ep_stalled + i * 8) == 1) {
+                        store64(&hid_ep_stalled + i * 8, 0);
+                        xhci_control_no_data(slot, 0x02, 0x01, 0, 0x80 | (dci >> 1));
+                    }
                     # Reposition the dequeue pointer at the ring slot the producer will fill next, with
                     # the producer's current cycle state, then re-arm and ring the doorbell. Without the
                     # Set TR Dequeue the controller resumes at the pinned TRB and halts again immediately.
@@ -1279,6 +1328,29 @@ fn hid_poll() {
     # xHCI init ran before `xhci_rt_base` is touched, and a non-empty registry proves that just as well.
     if (hid_ep_count == 0) { return 0; }
     if (hid_poll_trylock() == 0) { return 0; }     # another context owns the ring; it will drain it
+    var hp_n = hid_poll_held(0);
+    hid_poll_unlock();
+    return hp_n;
+}
+
+# 1.58.0 — THE EVENT RING HAS ONE OWNER AT A TIME: hid_poll_lock. A synchronous command or transfer takes it
+# before its doorbell and holds it until its completion is consumed, so no tick or MSI-X handler - on this CPU or
+# another - can consume that completion (hid_poll drops what is not a HID row) or advance the dequeue index beside it.
+# Spins on the try-lock: the ISRs only ever try, and a holder has preemption off, so the owner always runs.
+fn xhci_evt_own() { while (hid_poll_trylock() == 0) { } return 0; }
+fn xhci_evt_disown() { hid_poll_unlock(); return 0; }
+# The waiter's half: the event at the head belongs to a HID row. Serve it and any HID events behind it the way
+# hid_poll does (fold, re-arm, doorbell) instead of dropping the report. 1 = the head has moved, 0 = not a HID event.
+# CALLER HOLDS THE RING.
+fn hid_take_events(te_dw3) {
+    if (((te_dw3 >> 10) & 0x3F) != XHCI_TRB_TRANSFER_EVENT) { return 0; }
+    if (hid_ep_find((te_dw3 >> 24) & 0xFF, (te_dw3 >> 16) & 0x1F) < 0) { return 0; }
+    hid_poll_held(1);
+    return 1;
+}
+
+# The drain itself. CALLER HOLDS THE RING. only_hid = 1 (a waiter): stop at the first event that is not a HID row's.
+fn hid_poll_held(only_hid) {
     # Re-arm interrupter 0 FIRST (before draining): write-1-clear IMAN.IP (bit 0), keep IE (bit 1)
     # by writing 0x3 — the same value init used. Per xHCI 1.2 §5.5.2.1 an MSI-X message is generated
     # on the IP 0->1 edge; if software leaves IP set the controller sends NO further MSI-X, so the
@@ -1308,6 +1380,10 @@ fn hid_poll() {
         var evt_type = (evt_dw3 >> 10) & 0x3F;
         var evt_slot = (evt_dw3 >> 24) & 0xFF;
         var evt_ep   = (evt_dw3 >> 16) & 0x1F;
+        if (only_hid == 1) {
+            if (evt_type != XHCI_TRB_TRANSFER_EVENT) { break; }
+            if (hid_ep_find(evt_slot, evt_ep) < 0) { break; }
+        }
         if (evt_type == XHCI_TRB_TRANSFER_EVENT) {
             # ⭐ ONE DRAIN, DISPATCHED. This used to compare against `hid_kbd_slot_id` and a freshly
             # recomputed `xhci_dci_for_ep(hid_kbd_ep_addr)` — a hardcoded single-device match, below a
@@ -1377,7 +1453,7 @@ fn hid_poll() {
             }
             #endif
             # ⛔ A HALTING CODE MAKES A BARE RE-ARM INERT, so re-arming is necessary but NOT sufficient.
-            # Stall (6), Transaction Error (4) and Babble (8) leave the endpoint HALTED with its dequeue
+            # Stall (6), Transaction Error (4) and Babble (3) leave the endpoint HALTED with its dequeue
             # pointer pinned: the controller will not advance it again until software issues Reset
             # Endpoint + Set TR Dequeue Pointer. Those commands BLOCK on a Command Completion Event, so
             # they cannot run here in ISR context — flag the row and let hid_recover_halted() do it from
@@ -1387,9 +1463,10 @@ fn hid_poll() {
                 var halting = 0;
                 if (ccode == 4) { halting = 1; }
                 if (ccode == 6) { halting = 1; }
-                if (ccode == 8) { halting = 1; }
+                if (ccode == XHCI_CC_BABBLE_DETECTED) { halting = 1; }   # 3; it tested 8, Bandwidth Error, until 1.58.0
                 if (halting == 1) {
                     store64(&hid_ep_needs_reset + row * 8, 1);
+                    if (ccode == 6) { store64(&hid_ep_stalled + row * 8, 1); }
                     # ⚠ ISR CONTEXT — a plain add and nothing else. See the tally banner: no kprint
                     # (console_spin_lock is non-recursive) and no klug_append (it mutates the ring
                     # head outside that lock and would garble a concurrent line). This counter is the
@@ -1436,9 +1513,8 @@ fn hid_poll() {
                 store32(mdb, evt_ep & 0xFF);
             }
         }
-        # Consume the event regardless of which path matched — non-kbd
-        # events drop silently here. (If EP0 transfers run concurrently
-        # this would race with xhci_wait_transfer_event; see note above.)
+        # Consume the event regardless of which path matched — a non-HID event here belongs to nobody (a late
+        # completion of a command or transfer that already gave up): a live waiter holds the ring.
         xhci_evt_ring_idx = xhci_evt_ring_idx + 1;
         if (xhci_evt_ring_idx == XHCI_EVT_RING_SEGMENT_SIZE) {
             xhci_evt_ring_idx = 0;
@@ -1452,10 +1528,6 @@ fn hid_poll() {
         var new_erdp = xhci_evt_ring_phys + xhci_evt_ring_idx * 16;
         xhci_rt_write64(ir0 + XHCI_IR_ERDP, new_erdp | 0x8);
     }
-    # ⚠ THE ONLY EXIT PAST THE TRY-LOCK. Verified by inspection: between the acquire and here every branch
-    # falls through rather than returning, so one release covers the function. Any `return` added inside
-    # this body MUST release first, or the drain wedges for the rest of the boot and input dies silently.
-    hid_poll_unlock();
     return processed;
 }
 

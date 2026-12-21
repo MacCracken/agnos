@@ -148,6 +148,11 @@ lane() {
                       done
                   else echo "    b3a: FAIL — $(strings "$_log" | grep -E 'zfs-wb3:' | tail -1)"; _ok=0; fi ;;
     esac
+    # 1.58.0: block pointers and dnodes no pool holds, handed to the reader directly (core/zfs.cyr zfs_hostile_selftest)
+    if [ "$_mark" = "zfs-walk: done" ]; then
+        if strings "$_log" | grep -qE "zfs-hostile: refused 4 of 4"; then echo "    hostile: four made-up blocks and dnodes refused"
+        else echo "    hostile: FAIL — $(strings "$_log" | grep -E 'zfs-hostile:' | paste -sd'|')"; _ok=0; fi
+    fi
     if [ "$_ok" = "1" ]; then echo "  PASS: $_img"; else echo "  FAIL: $_img ($_log)"; rc=1; fi
     rm -f "$_d"
 }

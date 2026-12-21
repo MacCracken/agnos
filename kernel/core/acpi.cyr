@@ -51,6 +51,19 @@ fn acpi_va(phys) {
     return phys;                                            # legacy gnoboot full-RAM identity CR3
 }
 
+# 1.58.0 — CAN A TABLE POINTER BE READ AT ALL? An XSDT entry, X_DSDT and the RSDP's XSDT address are 64-bit values from
+# the firmware, and every one was dereferenced to see whether a table is there. One with bit 63 set passed the signed
+# test above and went out raw; one past the installed direct map became an unmapped VA: a #PF at CPL0 and the box halts
+# in boot, over a table nobody needed. 1 = readable; a caller treats 0 as "no table there". Under the firmware's own CR3
+# (acpi_pm_early_probe) all RAM is identity-mapped and its top is not known here: only the sign is checked.
+fn acpi_phys_ok(phys) {
+    if (phys <= 0) { return 0; }
+    if (phys < 0x100000000) { return 1; }
+    if ((dm_read_cr3() & 0xFFFFFFFFFFFFF000) != 0x1000) { return 1; }
+    if (phys >= (directmap_pdpt_top + 1) * 0x40000000 - DIRECTMAP_BASE) { return 0; }
+    return 1;
+}
+
 fn acpi_load8(phys)  { return load8(acpi_va(phys)); }
 fn acpi_load16(phys) { return load16(acpi_va(phys)); }
 fn acpi_load32(phys) { return load32(acpi_va(phys)); }
@@ -128,7 +141,7 @@ fn acpi_xsdt_find(xsdt, sig0, sig1, sig2, sig3) {
     var entries = (len - 36) / 8;
     for (var i = 0; i < entries; i = i + 1) {
         var entry_addr = acpi_load64(xsdt + 36 + i * 8);
-        if (entry_addr != 0) {
+        if (acpi_phys_ok(entry_addr) == 1) {
             if (acpi_sig_match(entry_addr, sig0, sig1, sig2, sig3) == 1) {
                 return entry_addr;
             }
@@ -341,7 +354,7 @@ fn acpi_find_fadt() {
     # required once the table lives above 4 GB.
     if (acpi_fadt_has(140, 8) == 1) {
         xa = acpi_load64(f + 140);
-        if (xa != 0) { acpi_dsdt_addr = xa; }
+        if (acpi_phys_ok(xa) == 1) { acpi_dsdt_addr = xa; }
     }
     # ⭐ 1.56.60 — X_PM1a_EVT_BLK (148). This was the ONE PM register never promoted to its X-form
     # while X_DSDT, X_PM1a_CNT_BLK and X_PM1b_CNT_BLK all were. Consequence on firmware that zeroes
@@ -433,6 +446,7 @@ fn acpi_pm_early_probe() {
     acpi_rsdp_via_bootinfo = 1;
     acpi_rsdt_addr = acpi_load32(ep_rs + 16);
     if (acpi_load8(ep_rs + 15) >= 2) { acpi_xsdt_addr = acpi_load64(ep_rs + 24); }
+    if (acpi_phys_ok(acpi_xsdt_addr) == 0) { acpi_xsdt_addr = 0; }
     acpi_find_fadt();
     return acpi_pm_tmr_port;
 }
@@ -676,6 +690,7 @@ fn acpi_init() {
     # Try XSDT first if revision >= 2 (64-bit at offset 24)
     if (revision >= 2) {
         acpi_xsdt_addr = acpi_load64(rsdp + 24);
+        if (acpi_phys_ok(acpi_xsdt_addr) == 0) { acpi_xsdt_addr = 0; }   # 1.58.0: fall back to the RSDT
     }
 
     # Find DMAR table — try XSDT first, fall back to RSDT

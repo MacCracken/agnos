@@ -458,6 +458,40 @@ fn kstack_guard_init() {
     return 1;
 }
 
+# ⭐ 1.58.0 — THE KERNEL STACKS OF SLOTS 16 AND UP. Region 7 has room for 16 processes; threads need more, so one more
+# 2 MB region is taken from the pmm at boot, cut into 32 stacks of 64 KB, each with its lowest 4 KB not present, exactly
+# as region 7's (kstack_guard_init above: the same shared direct-map directory, so every address space sees the split).
+# Called once from main.cyr after room_init, whose contiguous carve-out it must not split. Without the region (or in a
+# BOOTCR3_KEEP_GNOBOOT_CR3 build, which has no direct map) the table stays at 16 slots, and says so.
+fn kstack_ext_init() {
+    var ke_phys = pmm_alloc_2mb_run(1);
+    var ke_pt = 0;
+    if (ke_phys != 0) { if (ke_phys < 0x40000000) { ke_pt = pmm_alloc(); } }
+    var ke_pd = load64(0x2000 + 8 * 8) & 0x000FFFFFFFFFF000;
+    var ke_i = (ke_phys >> 21) & 0x1FF;
+    if (ke_pt == 0 || ke_pd == 0 || (load64(pmm_kva_for_access(ke_pd) + ke_i * 8) & 0x80) == 0) {
+        kprintln("kstack: no second stack pool -- the process table stays at 16 slots", 67);
+        return 0;
+    }
+    var ke_ptk = pmm_kva_for_access(ke_pt);
+    var ke_k = 0;
+    while (ke_k < 512) {
+        if ((ke_k & 15) == 0) { store64(ke_ptk + ke_k * 8, 0); }            # a slot bottom: NOT PRESENT
+        else { store64(ke_ptk + ke_k * 8, (ke_phys + ke_k * 0x1000) | 0x8000000000000003); }   # P|RW|NX, WB
+        ke_k = ke_k + 1;
+    }
+    store64(pmm_kva_for_access(ke_pd) + ke_i * 8, ke_pt | 0x3);
+    # Flush the old 2 MB translation. REGISTER CONTRACT: no inputs, no outputs; clobbers rax.
+    asm {
+        0x0F; 0x20; 0xD8;          # mov rax, cr3
+        0x0F; 0x22; 0xD8;          # mov cr3, rax
+    }
+    kstack_ext_kva = pmm_kva_for_access(ke_phys);
+    proc_slot_max = PROC_MAX;
+    kprintln("kstack: second stack pool installed (32 slots) -- 48 processes and threads", 74);
+    return 1;
+}
+
 fn vmm_unmap(virt) {
     var pd_idx = (virt >> 21) & 0x1FF;
     store64(0x3000 + pd_idx * 8, 0);

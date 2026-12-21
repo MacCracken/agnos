@@ -51,7 +51,7 @@
 # holds live DMA rings, contexts and page tables. msc_configure_endpoints reaches ~12 KB past for
 # slot 64. Bounded now, and the bound is DERIVED from the allocation rather than asserted next to it.
 var msc_slot_count    = 0;       # number of MSC-BBB devices found
-var msc_first_slot    = 0;       # first slot_id that completed Phase 1
+var msc_first_slot    = 0;       # first slot_id whose medium the block layer can use (1.58.0)
 # (Phase 2+ will operate on this slot;
 #  multi-device support widens later)
 
@@ -310,7 +310,6 @@ fn msc_probe_slot(slot_id) {
     store16(row + 4, ep_in_mps);
     store16(row + 6, ep_out_mps);
     store8(row + 8, max_lun);
-    if (msc_first_slot == 0) { msc_first_slot = slot_id; }
     msc_slot_count = msc_slot_count + 1;
 
     # Step 7: one-line per-slot summary.
@@ -401,6 +400,13 @@ fn msc_probe_slot(slot_id) {
                 kprint("B -> ", 5);
                 kprint_num(mib);
                 kprintln(" MiB", 4);
+                # 1.58.0: the block layer's slot is the first one with a disk in it that the block layer can use. It was
+                # the first slot with a mass-storage DESCRIPTOR: an empty card reader or a 2048-byte optical drive on a
+                # lower slot kept a good stick behind it from ever being registered.
+                if (msc_first_slot == 0) {
+                    if (blk == 512) { msc_first_slot = slot_id; }
+                    if (blk == 4096) { msc_first_slot = slot_id; }
+                }
             } else {
                 kprint("msc: slot ", 10);
                 kprint_num(slot_id);
@@ -727,7 +733,17 @@ fn msc_build_cbw(slot_id, lun, cdb_p, cdb_len, data_len, dir_in) {   # cdb_p: a 
 #     wall) instead of cmd-ring 10M (~25ms). Real Silicon Motion sticks
 #     routinely NAK bulk-IN for 50–200ms before first response; the old
 #     timeout was abandoning live transfers as wedged.
+# 1.58.0: it holds the event ring from the CBW doorbell to the CSW. hid_poll runs from the tick and the MSI-X handler
+# and drops every event that is not a HID row's: with a keyboard bound, one landing inside a wait below ate this
+# command's completion - a 200M-spin timeout and a Reset Recovery, an I/O error when it happened to the retry too - and
+# on another CPU both advanced the dequeue index at once.
 fn msc_bbb_exec(slot_id, lun, cdb_phys, cdb_len, data_phys, data_len, dir_in) {
+    xhci_evt_own();
+    var be_r = msc_bbb_exec_held(slot_id, lun, cdb_phys, cdb_len, data_phys, data_len, dir_in);
+    xhci_evt_disown();
+    return be_r;
+}
+fn msc_bbb_exec_held(slot_id, lun, cdb_phys, cdb_len, data_phys, data_len, dir_in) {
     var row = msc_row_addr(slot_id);
     # 1.56.52: msc_row_addr returns 0 for an out-of-range slot (the bound added this cut), and every
     # `store8(row + …)` below assumes otherwise. Cheap to close for the whole function.
@@ -1051,7 +1067,9 @@ fn msc_reset_recovery(slot_id) {
     # handler processes Transfer Events in the same handler (xhci-ring.c
     # handle_stopped_endpoint); we equivalently drain immediately after
     # the Stop commands return, before the host-side ring rewind.
+    xhci_evt_own();                     # 1.58.0: the dequeue index is hid_poll's too
     xhci_drain_transfer_events(slot_id);
+    xhci_evt_disown();
 
     # --- Step 8: host-side ring rewind ---
     # ⛔⛔ 1.56.52 — THE LINK C BIT IS 0 HERE TOO. This block re-establishes the rings from scratch, so
@@ -1771,9 +1789,7 @@ fn msc_print_ascii_field(p, n) {
     if (last < 0) { return 0; }
     i = 0;
     while (i <= last) {
-        var c = load8(p + i);
-        if (c == 0) { c = 32; }
-        kprint(p + i, 1);
+        blk_print_text(p + i, 1);      # 1.58.0: the DEVICE's bytes, cleaned; a cleaned copy was computed here and the raw byte printed
         i = i + 1;
     }
     return 0;
@@ -1839,6 +1855,11 @@ fn msc_read_lba(slot_id, lun, lba, count, buf_phys) {
     if (blk == 0) { return 0; }
     var bytes = count * blk;
     if (bytes > 65535) { return 0; }              # single-TRB cap
+    # 1.58.0: a 10-byte CDB carries 32 bits of LBA and the byte builder drops the rest, so a read past 2 TiB (512 B)
+    # returned the data of LBA mod 2^32 as success, and a write overwrote it. A disk READ CAPACITY(10) cannot describe
+    # (0xFFFFFFFF) is registered at 2^32 LBAs, but block maps and a non-active handle are not bounded by that.
+    if (lba < 0) { return 0; }
+    if (lba + count > load64(row + 72) + 1) { return 0; }
     #ifdef MSC_CDB_CANARY
     var cdb_canary = 0x5952414E41434443;   # MUST stay the local declared immediately before cdb_buf
     #endif
@@ -1887,6 +1908,8 @@ fn msc_write_lba(slot_id, lun, lba, count, buf_phys) {
     if (blk == 0) { return 0; }
     var bytes = count * blk;
     if (bytes > 65535) { return 0; }
+    if (lba < 0) { return 0; }                    # 1.58.0: see msc_read_lba
+    if (lba + count > load64(row + 72) + 1) { return 0; }
     #ifdef MSC_CDB_CANARY
     var cdb_canary = 0x5952414E41434443;   # MUST stay the local declared immediately before cdb_buf
     #endif
@@ -2323,20 +2346,20 @@ fn xhci_shadow_selftest() {
     # --- the shadowed window: interrupts off, nothing printed ---------------------------------------------
     var xs_ai = hid_kbd_xfer_idx;
     var xs_ac = hid_kbd_xfer_cycle;
-    var xs_lock = hid_poll_trylock();
     var xs_fl = kbd_irq_save();
     cr3_load(xs_cr3);
     var xs_cmd = xhci_cmd_issue(0, 0, 0, 23 << 10);        # TRB type 23 = No Op Command (xHCI 1.2 §6.4.3.1)
     var xs_dsc = xhci_get_device_descriptor(s, 18);
     var xs_rd = msc_read_lba(s, 0, 0, 1, xs_data);
+    var xs_lock = hid_poll_trylock();      # 1.58.0: only for the direct arm / fold: the three calls above take it
     var xs_arm = 0;
     if (xs_lock == 1) {
         xs_arm = hid_arm_xfer_trb();
         hid_process_report(xs_rep);
     }
     cr3_load(0x1000);
-    kbd_irq_restore(xs_fl);
     if (xs_lock == 1) { hid_poll_unlock(); }
+    kbd_irq_restore(xs_fl);
 
     # --- verdicts, under the kernel CR3 ------------------------------------------------------------------
     var xs_fail = 0;

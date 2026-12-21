@@ -553,6 +553,9 @@ else
         # XHCI_SHADOW_SELFTEST=1 — 1.57.8: the xHCI command / EP0 / MSC bulk / HID paths under a CR3 whose whole pool
         # window is shadowed by junk (msc.cyr xhci_shadow_selftest; scripts/smoke/xhci-shadow-smoke.sh). Test-only.
         [ -n "$XHCI_SHADOW_SELFTEST" ] && echo '#define XHCI_SHADOW_SELFTEST'
+        # DEVHARD_SELFTEST=1 — 1.58.0: hostile-device and malformed-table arms over the xHCI / HID / MSC / HDA / AHCI /
+        # ACPI code (selftests.cyr devhard_selftest; scripts/smoke/dev-hostile-smoke.sh). Test-only.
+        [ -n "$DEVHARD_SELFTEST" ] && echo '#define DEVHARD_SELFTEST'
         # VTD_SELFTEST=1 — 1.57.10: under VT-d translation, an ungranted page is BLOCKED (fault recorded), a grant made after
         # TE gets exactly the invalidation Caching Mode needs, and the page then works (iommu.cyr vtd_selftest; NVMe
         # IDENTIFY as the DMA engine; scripts/smoke/vtd-smoke.sh). Test-only.

@@ -230,7 +230,7 @@ fn sh_cmd_cat(arg, arglen) {
     # filesystem owns it — ext2 (inode/path) or FAT/exFAT (mount-relative path).
     if (sh_abspath(arg, arglen) >= 0) {
         var be = vfs_resolve_mount(&sh_path_buf, sh_path_len);
-        if (be == FS_EXT2) { fd = ext2_open(&sh_path_buf, sh_path_len); }
+        if (be == FS_EXT2) { fd = ext2_open(&sh_path_buf, sh_path_len, 0); }
         if (be == FS_FAT || be == FS_EXFAT) {
             fd = vfs_open_on(be, &sh_path_buf + vfs_mnt_reloff, sh_path_len - vfs_mnt_reloff);
         }

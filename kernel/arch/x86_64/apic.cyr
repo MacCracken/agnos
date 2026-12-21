@@ -728,7 +728,9 @@ fn apic_send_ipi_one(target, vector) {
 
 # THE PUBLIC ENTRY. Call AFTER the page-table mutation is visible in memory and BEFORE the affected
 # pages can be reused. Single-core (cpu_count < 2) is a pure local flush — no IPI, no wait.
-fn tlb_shootdown_all() {
+fn tlb_shootdown_all() { return tlb_shootdown_mask(cpu_online_mask()); }
+# 1.58.0: only the CPUs in `mask` (thr_munmap names those running a thread of the caller's process — Linux mm_cpumask).
+fn tlb_shootdown_mask(sd_mask) {
     asm {
         0x0F; 0x20; 0xD8;            # mov rax, cr3
         0x0F; 0x22; 0xD8;            # mov cr3, rax   (flush THIS cpu first, always)
@@ -759,7 +761,7 @@ fn tlb_shootdown_all() {
     # disagree with the set that was actually armed. It is published before the first IPI goes out.
     # ⚠ Bounds are the ARRAY SIZE (4) now, not a count, so pcpu_tlb_pending[4] cannot be exceeded
     # even if cpu_count were ever wrong.
-    var mask = cpu_online_mask();
+    var mask = cpu_online_mask() & sd_mask;
     var want = 0;
     var a = 0;
     while (a < 4) {

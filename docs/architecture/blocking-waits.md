@@ -1,6 +1,6 @@
 # Blocking waits — the BLOCKED state and the wait/wake primitive (invariants)
 
-> **Last Updated**: 2026-11-08 (1.57.18 — terminal channel WRITES block: § Channel writes, `WK_CHAN | CHAN_WKEY`, `chan_lock`; `epoll_wait`#21 watches `#97` channel endpoints: `WK_EPOLL` bits 8..39, `ep_wake_chan`; `sock_connect`#47's `SC_TIMED` caller deadline and non-blocking form: § Network waits. Before: 1.57.17 — `epoll_wait`#21 blocks: § epoll_wait, `WK_EPOLL`, `wq_wake_anybit`, the signal-post wakes. Before that: 1.57.9 ENDFIX — the #108 handoff; pipeline fd hygiene. Before that: 1.57.9 — `#44` is a quiet local yield again; the directed yield `sched_yield_to`#108
+> **Last Updated**: 2026-12-21 (1.58.0 — `epoll_wait`#21 watches pipe ends and the raw key ring: `WK_EPOLL` bits 40..55, `ep_wake_pipe`, `ep_wake_keys`, § epoll_wait. Before: 1.57.18 — terminal channel WRITES block: § Channel writes, `WK_CHAN | CHAN_WKEY`, `chan_lock`; `epoll_wait`#21 watches `#97` channel endpoints: `WK_EPOLL` bits 8..39, `ep_wake_chan`; `sock_connect`#47's `SC_TIMED` caller deadline and non-blocking form: § Network waits. Before: 1.57.17 — `epoll_wait`#21 blocks: § epoll_wait, `WK_EPOLL`, `wq_wake_anybit`, the signal-post wakes. Before that: 1.57.9 ENDFIX — the #108 handoff; pipeline fd hygiene. Before that: 1.57.9 — `#44` is a quiet local yield again; the directed yield `sched_yield_to`#108
 > kicks only its named peer's CPU; pipe WRITES block too — `wr1_wait`, `pipe_wkey`, `pipe_lock`, PIPE_BUF 512, EPIPE. 1.57.8 — blocking pipe / channel reads, `WK_PIPE`/`WK_CHAN`, `wq_wake_m`, the `#44`
 > directed park kick (withdrawn 1.57.9). 1.57.7 — Path 2 step S3d, bites S3.6–S3.9: keep-current, the `#44`/`#14` park, the
 > halt protocol and `cpu_kickable`, the idle step, the 0xE1 reschedule kick, the keyboard's one-reader-per-line wait,
@@ -269,7 +269,7 @@ in-kernel `ksyscall(108)` returns -1 with no effect (as `ksyscall(44)` does).
   `ThreadSwitch(nilthread)`. So `#44` is quiet. Where a DIRECTED yield exists its reach is a trust group or a capability
   (Linux `yield_to`: the thread group; KVM: the VM; Mach `thread_switch`: a port / the task), and only Linux `yield_to`
   signals across CPUs — `resched_curr(p_rq)`, one IPI to the target's own CPU. `#108` follows that targeting; agnos's
-  only trust group is the spawn edge (no threads, no process groups).
+  trust groups are the spawn edge and, since 1.58.0, the threads of one process.
 - ⭐ **The HANDOFF (1.57.9 end review YIELD-R1).** Every directed yield in that table first makes its target run NEXT
   when it can run where the caller is: Linux `yield_to_task_fair()` → `set_next_buddy()` ("we'd really like se to run
   next"; `pick_eevdf()` returns `cfs_rq->next` first — "will affect latency but not fairness" — and `clear_buddies()`
@@ -630,8 +630,10 @@ canonical C9 wait (`ep_wait`, syscall.cyr); without the bit it is the old poll, 
   caller is authorized for). `wq_wake_anybit(WK_EPOLL, m)` wakes every BLOCKED proc of that class whose bits overlap `m` —
   the "any bit" match `wq_wake_m`'s equality cannot express. Linux `ep_poll_callback` likewise reaches only the epitems on
   the woken file's wait queue; FreeBSD `KNOTE` only the object's knote list. A wait with no socket or channel watch arms
-  the bare class and no TCP or channel event matches it. ⛔ The arm masks the scan's bits with `0xFFFFFFFFFF` (bits 0..39):
-  masked back to `0xFF` (mutation), every channel wait ran to its 5 s deadline.
+  the bare class and no TCP or channel event matches it. 1.58.0: bit 40
+  (`EP_KEYS_BIT`) = the raw key ring, bits 41..55 = a pipe, one of 15 by its buffer's page (`ep_pipe_bit`): two pipes on
+  one bit wake each other's waiters for a scan that finds nothing, never the reverse. ⛔ The arm masks the scan's bits with
+  the 56 below the class byte: masked back to `0xFF` (mutation), every channel wait ran to its 5 s deadline.
 - **The wakers, each AFTER its condition store.** TCP: `net_handle_tcp` collects `tcp_demux_epm` under `tcp_tab_lock`
   (bytes queued; a passive child reaching ESTABLISHED sets its LISTENER's bit; every `tcp_demux_wake` event — the ACK
   that clears the held segment (**EPOLLOUT**), a FIN, a RST — sets the touched slot's) and calls `ep_wake_tcp` after the
@@ -662,6 +664,25 @@ canonical C9 wait (`ep_wait`, syscall.cyr); without the bit it is the old poll, 
   EPOLLHUP on `TTY_OTHER_CLOSED`), `unix_dgram_poll()` (not writable while the PEER's receive queue is full —
   `unix_recvq_full`: exactly this inbox rule), FreeBSD `tty_kqops_write` (`kn_data = ttyoutq_bytesleft()`, EV_EOF when
   gone).
+- **Pipes (1.58.0).** `pipe_ep_events(slot)` re-reads the fd's slot on every pass, so a watch holds NO reference: the slot
+  it reads is what keeps the buffer alive, a closed fd reads `VFS_FREE` and reports nothing, and a new pipe on the same fd
+  number is judged as itself — no buffer address is ever kept, so none can come back as another pipe's. Read end:
+  **EPOLLIN** = bytes, or no writer left; **EPOLLHUP** = no writer left. Write end: **EPOLLOUT** = `PIPE_BUF` bytes free, or
+  no reader left; **EPOLLERR** = no reader left. The writers are looked for BEFORE the ring is read, so a last write
+  followed by a close is seen as bytes. Wakers, `ep_wake_pipe(bits)` after each condition store and the fence of the unlock
+  before it: `pipe_write_n` (the head), `pipe_read` (the tail), `vfs_close_inner` (either end), `proc_death_finish` and
+  `proc_orphan_owed_run` (all 15 bits: the dead table may be gone, so its pipes cannot be named). There is no 100 ms
+  backstop here, unlike `rd5_wait`: every path that can change the answer must wake. Prior art: Linux `pipe_poll`
+  (EPOLLIN, EPOLLHUP, EPOLLOUT, EPOLLERR), FreeBSD `pipe_poll` (readable at EOF; writable from `PIPE_BUF` free).
+- **The key ring (1.58.0): `EP_KEYS`, and why the console fd is refused.** Linux `n_tty_poll` can say "a line is ready"
+  because n_tty edits and echoes at interrupt time (`canon_head`). Here the READER assembles the line
+  (`kbd_read_line_waiting`, or the NB reader's `nbline_buf`): before one comes there are scancodes and no line, so a cooked
+  fd has no readiness the kernel could honour, and there is no raw console read. So the ring has its own target, as
+  `EP_TCP` is for connections: **EPOLLIN** = `kbscan`#42 would return a scancode. The pass asks `kb_has_key` (it drains the
+  xHCI ring, as `kbscan` does); the post-arm probe only looks (`kbd_ring_nonempty`). Waker: `hid_kb_push` → `ep_wake_keys`,
+  beside its `wq_wake(WK_KBD)`, after `input_spin_unlock` — in the xHCI MSI ISR and the BSP tick too: `wq_wake_anybit` saves
+  IF and takes `sched_lock` alone. Every watcher wakes, and so does a blocked cooked reader; a watcher that never reads
+  takes nothing from it. A program that wants lines answers each event with the NB `read`#5.
 - **EINTR.** -4 needs a POST during the wait (`ep_signew`), not merely a pending bit — under D3 a bit stays pending
   until a signalfd read clears it, so "pending" would make every later wait return at once. A signal blocked by
   `sigprocmask`#17 does not end the wait (it wakes it; the re-scan finds nothing and it re-arms); SIGCONT never does
@@ -687,7 +708,7 @@ canonical C9 wait (`ep_wait`, syscall.cyr); without the bit it is the old poll, 
   poll; no EPOLLHUP → ep-hup; EPOLLIN unconditional → ep-timeout.
 - **`fd_wait_ready` on agnos.** ONE watch — an op-3 SET on an instance, `epoll_wait` with `EPW_TIMED`, an op-3 DELETE —
   is a readiness wait on one fd with a deadline in ms that consumes nothing (issue `2026-11-06-no-readiness-wait-on-one-fd`):
-  a channel, a signalfd, a timerfd, a kernel socket fd, or `EP_TCP | id` for a ring-3 socket (cyrius's tagged fds name a
-  TCP id, not a VFS fd). A fresh instance per call is fine since 1.57.20: the watch list goes with the last fd that names
+  a channel, a pipe end (1.58.0), a signalfd, a timerfd, a kernel socket fd, `EP_KEYS` (1.58.0), or `EP_TCP | id` for a
+  ring-3 socket (cyrius's tagged fds name a TCP id, not a VFS fd). A fresh instance per call is fine since 1.57.20: the watch list goes with the last fd that names
   it (vfs.cyr `ep_list_put`). Until then it was never freed, and each call leaked 128 B of kernel heap. Filed for cyrius:
   `cyrius/docs/development/issues/2026-11-08-agnos-fd-wait-ready-and-sock-connect-deadline.md`.

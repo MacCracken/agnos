@@ -576,6 +576,10 @@ fb_shadow_init();
 # covers the room's PD slot — NOT the parity the image gave these arrays (kernel-image-room.md § The KEEP_GNOBOOT build).
 # It also moves the klug log ring out of its 8 KB early ring. Halts by name on failure.
 room_init();
+# 1.58.0: the kernel stacks of process-table slots 16-47 (threads). After the room, whose contiguous region it must not split.
+#ifndef BOOTCR3_KEEP_GNOBOOT_CR3
+kstack_ext_init();
+#endif
 
 # 1.50.10 hardening — guard the 1.50.9 bitmap-VA-shadow fix on EVERY boot (cheap; mirrors the always-on
 # directmap probe). When the bitmap migrated (RAM > 256 MB) it MUST now be reached via the direct-map
@@ -913,7 +917,7 @@ nvme_disable();
 # I/O queue creation + blocking read.
 if (nvme_admin_init() == 1) {
     nvme_identify_ctrl();
-    nvme_identify_ns(1);
+    var nvme_ns1_ok = nvme_identify_ns(1);   # 1.58.0: 0 = no namespace this driver can use - no I/O queues, no demo
     # NVMe Phase 3 — Create I/O CQ + Create I/O SQ via admin commands
     # (qid=1, 64 entries each, polling-only — MSI-X is Phase 5). CMOS
     # checkpoint 0x44 stamps when both creates land.
@@ -927,7 +931,7 @@ if (nvme_admin_init() == 1) {
     # the registration below (nvme_ktest_rw). PASS/FAIL prints
     # to serial; mismatches don't halt — the visual receipt is the
     # post-mortem signal.
-    if (nvme_io_queue_init() == 1) {
+    if (nvme_ns1_ok == 1 && nvme_io_queue_init() == 1) {
         nvme_rw_demo();
         # NVMe Phase 5 — register NVMe with the block-dispatch layer.
         # Overrides whatever virtio-blk_init registered earlier so
@@ -1119,6 +1123,11 @@ xhci_shadow_selftest();
 # hid_mouse_defer_selftest banner; scripts/smoke/hid-mouse-deferred-smoke.sh). BSP, before the APs, MSI-X armed.
 #ifdef HID_MOUSE_DEFER_SELFTEST
 hid_mouse_defer_selftest();
+#endif
+# 1.58.0 — test-only: what a hostile or merely odd device / firmware table can make the drivers do (selftests.cyr
+# devhard_selftest; scripts/smoke/dev-hostile-smoke.sh). BSP, before the APs, every driver up.
+#ifdef DEVHARD_SELFTEST
+devhard_selftest();
 #endif
 
 if (gpt_init() == 1) {
@@ -8402,7 +8411,7 @@ fn fpctxsw_selftest_setup() {
     if (vmm_is_mapped(fpctxsw_shared) == 0) { vmm_map(fpctxsw_shared, fpctxsw_shared, 0x83); }
     store64(fpctxsw_shared + 0, 0);
     var i = 0;
-    while (i < 16) { store64(&proc_last_cpu + i * 8, 0 - 1); i = i + 1; }   # migration witness init
+    while (i < PROC_MAX) { store64(&proc_last_cpu + i * 8, 0 - 1); i = i + 1; }   # migration witness init
     fpctxsw_migrations = 0;
     fpctxsw_payload_fill();
     fpctxsw_pid_a = fpctxsw_spawn(fpctxsw_wit_a);

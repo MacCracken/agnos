@@ -1,6 +1,7 @@
 #!/bin/bash
 # tcp-rst-smoke — agnos 1.57.17: a segment that matches no connection is answered with ONE RST (RFC 9293 § 3.10.7.1),
-# measured from the HOST through QEMU user networking (SLIRP), at -smp 1 and -smp 4.
+# and 1.58.0: a connection agnos has CLOSED resets a peer that goes on sending (§ 3.6.1 SHLD-3) — both measured from
+# the HOST through QEMU user networking (SLIRP), at -smp 1 and -smp 4.
 #
 # Issue: docs/development/issues/archived/2026-10-31-a-segment-for-no-connection-gets-no-rst.md (filed from agora 1.12.4).
 # Kernel: kernel/core/net_tcp.cyr tcp_rst_noconn + net_handle_tcp_locked's no-match path. The in-kernel shapes (SEQ /
@@ -15,15 +16,21 @@
 #   H  HALF-OPEN (the issue's case 1, a 4-tuple agnos let go of): the server sends its banner and closes (FIN); the
 #      host reads EOF but keeps its end OPEN, so SLIRP holds CLOSE_WAIT toward the guest. agnos's held FIN slot sees
 #      its FIN ACKed and is released TCP_FINWAIT2_US (8 s) later — the 4-tuple is gone. After TCPRST_HOLD (11 s) the
-#      host sends a byte every 0.25 s. The held slot advertised window 0 (its ring is unbound), so SLIRP's first
-#      segment to the guest is a zero-window PROBE on its persist timer (TCPTV_PERSMIN, 5 s — measured 5.0 / 5.5 s).
-#      Before 1.57.17 every probe was dropped and SLIRP kept probing: every send succeeded and the host never
-#      learned. Now the probe draws <SEQ=SEG.ACK><CTL=RST>, SLIRP closes the host socket, and a later send raises
-#      EPIPE / ECONNRESET. PASS: an error within 10 s of the first send (the 5 s persist floor + margin).
-#   then a second plain fetch (`http: served conn=2`, the dwell marker) proves the server outlived both.
+#      host sends a byte every 0.25 s. Before 1.57.17 the guest dropped what arrived: every send succeeded and the
+#      host never learned. Now it draws <SEQ=SEG.ACK><CTL=RST>, SLIRP closes the host socket, and a later send raises
+#      EPIPE / ECONNRESET. PASS: an error within 10 s of the first send. (Until 1.58.0 the held slot advertised window
+#      0, so what arrived was SLIRP's zero-window probe, 5 s later on its persist timer; the FIN now advertises the
+#      room the ring had, and the first byte goes out at once.)
+#   R  CLOSED, EVERYTHING READ (1.58.0, issue 2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s):
+#      the host sends a request, the server reads it, answers and closes; the host reads to EOF and goes on sending 100
+#      bytes every 0.1 s. PASS: an error within 1 s. Until 1.58.0 the held FIN slot took the bytes for 8 s.
+#   U  CLOSED WITH BYTES UNREAD: the same with 5 bytes after the request that the server never reads: it resets in
+#      place of its FIN. PASS: the host got the reply, and a send fails within 1 s.
+#   then a second plain fetch (`http: served conn=4`, the dwell marker) proves the server outlived them all.
 # Exit 0 = every check of every variant passed; 1 = any FAIL; 2 = a variant never booted (firmware VOID).
 # Env: TCPRST_SMP (default "1 4"); SMOKE_KERNEL=<path> boots a prebuilt kernel (the falsification hook — a kernel
-#      without the fix fails C with `end=timeout dt=20` and H with `end=none`); TCPRST_CAP (default 20 s: the wait
+#      without the 1.57.17 fix fails C with `end=timeout dt=20` and H with `end=none`, one without the 1.58.0 fix
+#      fails R and U with dt over 5 s); TCPRST_CAP (default 20 s: the wait
 #      ceiling for each end); TCPRST_HOLD (default 11 s); QEMU_TRIES; QEMU_TIMEOUT (default 150).
 # Requires: a kernel built with TCP_LISTEN_SMOKE=1 (sweep's run_gate builds it), qemu, OVMF, mtools, parted, gnoboot,
 # python3.
@@ -120,7 +127,26 @@ try:
     s.close()
 except Exception as e:
     res.write("HALFOPEN end=error:%s\n" % e)
-# The closing fetch: the server outlived both (and its `http: served conn=2` ends the dwell).
+# R and U — the server closed and the host goes on sending: 100 bytes every 0.1 s until a send fails.
+for name, req in (("READALL", b"GET / HTTP/1.0\r\n\r\n"), ("UNREAD", b"GET / HTTP/1.0\r\n\r\nHELLO")):
+    try:
+        s = socket.create_connection(("127.0.0.1", srv), timeout=10); s.settimeout(10); s.sendall(req)
+        data = b""; eof = "eof"
+        while True:
+            try: d = s.recv(4096)
+            except ConnectionResetError: eof = "reset"; break
+            if not d: break
+            data += d
+        t1 = time.time(); end = "none"; n = 0
+        while time.time() - t1 < cap:
+            try: s.send(b"x" * 100); n += 1
+            except (BrokenPipeError, ConnectionResetError): end = "reset"; break
+            time.sleep(0.1)
+        res.write("%s banner=%d saw=%s end=%s dt=%.2f sends=%d\n" % (name, b"tcp_listen smoke" in data, eof, end, time.time() - t1, n))
+        s.close()
+    except Exception as e:
+        res.write("%s end=error:%s\n" % (name, e))
+# The closing fetch: the server outlived them all (and its `http: served conn=4` ends the dwell).
 try:
     s, data = fetch(); s.close()
     res.write("FINAL-FETCH ok=%d\n" % (b"tcp_listen smoke" in data))
@@ -150,7 +176,7 @@ for smp in ${TCPRST_SMP:-1 4}; do
     python3 "$WORK/probe.py" "$LOG" "$HP_SRV" "$HP_CLOSED" "$HOUT" "$CAP" "$HOLD" > "$LOGS/smp$smp.probe-err" 2>&1 &
     PROBE_PID=$!
     # shellcheck disable=SC2086
-    qemu_dwell_kernel "$LOG" "http: served conn=2" "${QEMU_TIMEOUT:-150}" "$WORK/vars.fd" "$OVMF_VARS_SRC" \
+    qemu_dwell_kernel "$LOG" "http: served conn=4" "${QEMU_TIMEOUT:-150}" "$WORK/vars.fd" "$OVMF_VARS_SRC" \
         qemu-system-x86_64 -machine q35 -m 512M -smp "$smp" $ACCEL \
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
         -drive "if=pflash,format=raw,file=$WORK/vars.fd" \
@@ -166,7 +192,7 @@ for smp in ${TCPRST_SMP:-1 4}; do
     echo "  -- $P verdicts --"
     want "http: serving :8080"                   "$P the server came up"
     want "http: served conn=1"                   "$P the server served the half-open connection"
-    want "http: served conn=2"                   "$P the server outlived both cases (the closing fetch)"
+    want "http: served conn=4"                   "$P the server outlived every case (the closing fetch)"
     if grep -q "^HALFOPEN-BANNER ok=1" "$HOUT"; then ok "$P host received the banner"; else bad "$P host did not receive the banner"; fi
     C="$(hget CLOSED)"; CE="$(hfield "$C" end)"; CD="$(hfield "$C" dt)"
     case "$CE" in
@@ -180,6 +206,12 @@ for smp in ${TCPRST_SMP:-1 4}; do
     if [ "$HE" = "reset" ] && python3 -c "import sys; sys.exit(0 if float('${HD:-99}') < 10.0 else 1)"; then
         ok "$P H: a send into the 4-tuple agnos released was reset (the host learned ${HD} s after its first send)"
     else bad "$P H: the host never learned its peer was gone (end=${HE:-?} dt=${HD:-?}; want reset in < 10 s)"; fi
+    for row in "READALL|R: the server read everything and closed" "UNREAD|U: the server closed with 5 bytes unread"; do
+        X="$(hget "${row%%|*}")"; XE="$(hfield "$X" end)"; XD="$(hfield "$X" dt)"; XB="$(hfield "$X" banner)"
+        if [ "$XE" = "reset" ] && [ "$XB" = "1" ] && python3 -c "import sys; sys.exit(0 if float('${XD:-99}') < 1.0 else 1)"; then
+            ok "$P ${row#*|}: the reply arrived whole and a later send was reset after ${XD} s"
+        else bad "$P ${row#*|} (banner=${XB:-?} end=${XE:-?} dt=${XD:-?}; want the reply, then a reset in < 1 s)"; fi
+    done
     if grep -q "^FINAL-FETCH ok=1" "$HOUT"; then ok "$P the closing fetch got the banner"; else bad "$P the closing fetch failed"; fi
     deny "fault:|PANIC"                          "$P no fault / PANIC"
     deny "$SMOKE_INVARIANT_DENY"                 "$P no latched invariant (incl. net: lock overlap/missing)"

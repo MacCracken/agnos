@@ -17,6 +17,8 @@
 #              vs #109 + #44 (agora 1.13.2's shape); the host verifies the pattern and reports each rate.
 #              GATED: B1 >= 0.4 x B2 in the same boot (measured 0.61 KVM -smp 4, 0.91 TCG -smp 1). B3 is reported
 #              only (the issue's "before": at -smp 4 each #44 parks until a tick, ~136 KB/s).
+#   P1-P9      (1.58.0, issue 2026-12-21-raw-keys-and-pipes-cannot-be-waited-on) a pipe end as a watch.
+#   Q0-Q6      (1.58.0) the raw key ring as a watch (EP_KEYS), typed through QEMU's monitor on a USB keyboard.
 #   S1         ONE process: client A never reads (#109 no-wait to it whenever EPOLLOUT says so), client B echoes
 #              16-byte lines every 20 ms for 4 s: B's worst round trip < 1 s (its first, which carries the guest's
 #              console write of the marker, reported apart) and the loop made < 20000 waits (it blocked: a poll loop
@@ -29,6 +31,10 @@
 #   M1 net_handle_tcp without `nht_e |= 1 << nht_t` (no epoll wake on the ACK / FIN / RST events) -> every B1 EPOLLOUT
 #      wait runs to its 2 s deadline (slow > 0, 512 KB never sent), H1 / H2 return only at their 10 s timeouts;
 #   M2 the data-queued bit dropped -> R1 returns only at its 10 s timeout;
+#   (1.58.0) the 1.57.20 kernel fails 39 checks: op 3 refuses a pipe and EP_KEYS, so every P and Q phase but the timeouts.
+#      Mutants of the fix, each red at -smp 4: pipe_write_n's epoll wake dropped -> P2, P8; the close's -> P4; pipe_read's
+#      -> P5; proc_death_finish's -> P6, P7; hid_kb_push's -> Q2, Q3; the arm's key mask back to 40 bits -> P2, P4-P7, Q2,
+#      Q3; the ring wrapping as before -> Q6 (24 scancodes left of 280, and not the first).
 #   M3 ep_sig_locked never waking -> K1 / K2 return only at their 3 s / 5 s timeouts.
 # ⚠ A level-triggered wait re-scans at its deadline, so a LOST wake still answers rc 1 there: every wake gate bounds
 #   the ELAPSED time, never only the return code.
@@ -67,10 +73,26 @@ cat > "$WORK/helper.py" <<'PY'
 # Host half of epoll-smoke: follows the serial log (offset reset whenever it SHRINKS — qemu_dwell truncates it on every
 # VOID retry) and runs each phase's peer action when its marker line appears. Results go to the out file.
 import os, socket, statistics, struct, sys, time
-log, port, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+log, port, out, mon = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 res = open(out, "a", buffering=1)
 pat = bytes(((i * 7 + 3) & 0xFF) for i in range(256))
 st = {}
+def keys(names, hold=60, gap=0.1):
+    # the monitor of the CURRENT boot (a VOID retry starts another QEMU on the same socket path)
+    m = socket.socket(socket.AF_UNIX); m.settimeout(2.0); m.connect(mon)
+    for k in names:
+        m.sendall(("sendkey %s %d\n" % (k, hold)).encode()); time.sleep(gap)
+        try: m.recv(65536)
+        except OSError: pass
+    m.close()
+def q0():
+    for _ in range(20):
+        keys(["z"], gap=0.5)
+        if b"EPW-Q0 " in open(log, "rb").read(): break
+def q2(): time.sleep(0.05); keys(["a"]); res.write("H Q2 typed\n")
+def q4(): keys(["h", "i", "ret"])
+def q5(): keys(["o", "k", "ret"])
+def q6(): keys(["q"] + ["x"] * 139, hold=15, gap=0.04); res.write("H Q6 typed 140\n")
 def conn(tmo=15.0):
     s = socket.create_connection(("127.0.0.1", port), timeout=tmo)
     s.settimeout(tmo)
@@ -137,7 +159,8 @@ def s1b():
     res.write("HOST-S1 n=%d max_ms=%d med_ms=%.1f first_ms=%d err=%s\n" % (len(rtts), int(mx), med, int(first), err))
     try: st["a"].close()
     except Exception: pass
-acts = [(b"EPW-L1-ARM\n", l1), (b"EPW-R1-ARM\n", r1), (b"EPW-H1-ARM\n", h1), (b"EPW-H2-ACC\n", h2acc),
+acts = [(b"EPW-Q0-ARM\n", q0), (b"EPW-Q2-ARM\n", q2), (b"EPW-Q3-ARM\n", q2), (b"EPW-Q4-ARM\n", q4), (b"EPW-Q5-ARM\n", q5),
+        (b"EPW-Q6-ARM\n", q6), (b"EPW-L1-ARM\n", l1), (b"EPW-R1-ARM\n", r1), (b"EPW-H1-ARM\n", h1), (b"EPW-H2-ACC\n", h2acc),
         (b"EPW-H2-ARM\n", h2), (b"EPW-B1-GO\n", lambda: bulk("B1")), (b"EPW-B2-GO\n", lambda: bulk("B2")),
         (b"EPW-B3-GO\n", lambda: bulk("B3")), (b"EPW-S1-GO\n", s1), (b"EPW-S1-GOT-A\n", s1b)]
 off = 0; buf = b""; done = set(); t0 = time.time()
@@ -181,11 +204,13 @@ for SMP in ${EPW_SMP:-1 4}; do
     HP="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
     echo ""
     echo "Boot -smp $SMP  accel: $R3_ACCEL  host port $HP"
-    python3 "$WORK/helper.py" "$LOG" "$HP" "$HOUT" > "$LOGS/helper-smp$SMP.err" 2>&1 &
+    MON="$(smoke_qsock "$WORK/mon-$SMP.sock")"; rm -f "$MON"
+    python3 "$WORK/helper.py" "$LOG" "$HP" "$HOUT" "$MON" > "$LOGS/helper-smp$SMP.err" 2>&1 &
     HPID=$!
     cp "$WORK/E.img" "$WORK/E-$SMP.img"
     ring3_seed_boot "$WORK/E-$SMP.img" "$LOG" "EPW-DONE" "${QEMU_TIMEOUT:-400}" "$WORK" -smp "$SMP" \
-        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$HP-:8090" -device "virtio-net-pci,netdev=n0"
+        -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$HP-:8090" -device "virtio-net-pci,netdev=n0" \
+        -device "qemu-xhci,id=xhci" -device "usb-kbd,bus=xhci.0" -monitor "unix:$MON,server,nowait"
     brc=$?
     kill "$HPID" 2>/dev/null; wait "$HPID" 2>/dev/null
     if [ "$brc" -eq 2 ]; then echo "  VOID: -smp $SMP never booted"; void=$((void + 1)); continue; fi
@@ -216,6 +241,39 @@ for SMP in ${EPW_SMP:-1 4}; do
     eqv   EPW-KP4 status 265                    "[$SMP] K4: SIGKILL ends it (status 265)"
     range EPW-KP4 reap_us 0 1000000             "[$SMP] K4: ... and it is reaped promptly"
     deny  "EPW-K4 rc="                            "[$SMP] K4: the killed waiter never returned to ring 3"
+    want "EPW-P1-OK"                          "[$SMP] P1: a pipe end's readiness: empty 0, room 4, no PIPE_BUF 0, bytes 1, no writer 17, no reader 12, op 1 mask 1"
+    for P in "2 1 a first byte" "4 17 the last writer's close" "5 4 room in a full pipe" "6 17 the last writer's death" "7 12 the last reader's death"; do
+        N="${P%% *}"; R="${P#* }"; M="${R%% *}"; W="${R#* }"
+        eqv   EPW-P$N rc 1                      "[$SMP] P$N: $W ends the wait"
+        eqv   EPW-P$N ev "$M"                   "[$SMP] P$N: ... mask $M"
+        eqv   EPW-P$N dataok 1                  "[$SMP] P$N: ... the record names the fd"
+        range EPW-P$N us 30000 1000000          "[$SMP] P$N: ... ~50 ms in (its timeout is 5 s; a lost wake shows at 1.5 s, the child's death, or there)"
+    done
+    eqv   EPW-P3 rc 0                           "[$SMP] P3: 300 ms with nothing is a timeout"
+    range EPW-P3 us 300000 400000               "[$SMP] P3: ... after >= 300 ms"
+    range EPW-P8A us 30000 1000000              "[$SMP] P8: one byte wakes the first of two waiters"
+    range EPW-P8B us 30000 1000000              "[$SMP] P8: ... and the second"
+    want "EPW-P9-OK"                          "[$SMP] P9: both had the event; a closed or re-minted fd never reports the old pipe; a watch holds none"
+    eqv   EPW-Q0 fd0 -1                         "[$SMP] Q0: the console fd is refused (its line is the reader's to assemble)"
+    eqv   EPW-Q0 keys 0                         "[$SMP] Q0: EP_KEYS is a target"
+    eqv   EPW-Q0 bad -1                         "[$SMP] Q0: EP_KEYS | 1 is not"
+    eqv   EPW-Q1 rc 0                           "[$SMP] Q1: 300 ms with no key is a timeout"
+    range EPW-Q1 us 300000 400000               "[$SMP] Q1: ... after >= 300 ms"
+    eqv   EPW-Q2 rc 1                           "[$SMP] Q2: a key ends the wait"
+    eqv   EPW-Q2 ev 1                           "[$SMP] Q2: ... EPOLLIN"
+    eqv   EPW-Q2 dataok 1                       "[$SMP] Q2: ... the record names EP_KEYS"
+    range EPW-Q2 us 30000 5000000               "[$SMP] Q2: ... it waited, and did not run to its 10 s timeout"
+    eqv   EPW-Q2S sc 30                         "[$SMP] Q2: ... and kbscan#42 has the key (0x1E)"
+    eqv   EPW-Q3 both 2                         "[$SMP] Q3: two watchers both wake on one key"
+    range EPW-Q3A us 30000 5000000              "[$SMP] Q3: ... the first, promptly"
+    range EPW-Q3B us 30000 5000000              "[$SMP] Q3: ... the second, promptly"
+    eqv   EPW-Q4 line 1                         "[$SMP] Q4: a cooked reader beside a watcher gets its line whole"
+    eqv   EPW-Q5 n 3                            "[$SMP] Q5: EP_KEYS + the non-blocking read assemble a line"
+    eqv   EPW-Q5 c0 111                         "[$SMP] Q5: ... its first byte"
+    range EPW-Q5 waits 1 40                     "[$SMP] Q5: ... an event per batch of keys, without spinning"
+    eqv   EPW-Q6 n 255                          "[$SMP] Q6: 140 unread keys fill the ring (255 scancodes)"
+    eqv   EPW-Q6 s0 16                          "[$SMP] Q6: ... and it holds the FIRST ones ('q' make 0x10"
+    eqv   EPW-Q6 s1 144                         "[$SMP] Q6: ... and break 0x90)"
     eqv   EPW-L1 set 0                          "[$SMP] L1: op-3 SET on the caller's listener id"
     eqv   EPW-L1 rc 1                           "[$SMP] L1: a listener's child wakes the wait"
     eqv   EPW-L1 ev 1                           "[$SMP] L1: ... EPOLLIN"

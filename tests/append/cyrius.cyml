@@ -1,0 +1,17 @@
+[package]
+name = "appx"
+version = "0.1.0"
+description = "agnos 1.58.0 ring-3 exerciser — AO_APPEND on ext2, ZFS, FAT and exFAT (the four rows of issue 2026-12-21-an-append-open-writes-from-the-start-of-the-file, two fds of one process and two processes), the FAT / exFAT write-back pool (a child that dies with a file open, an inherited copy closed, a redirect onto a FAT file) and the streaming FAT / exFAT read fd. Seeded as /bin/agnsh by scripts/smoke/append-smoke.sh."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.24"
+
+[build]
+src = "appx.cyr"
+output = "build/appx"
+
+# AGNOS ONLY — build with `cyrius build --agnos appx.cyr build/appx`.
+[deps]
+# The FULL closure, transitives included (the tests/spawn closure: string and args -> alloc -> atomic, fnptr, poison).
+stdlib = ["syscalls", "string", "alloc", "args", "atomic", "fnptr", "poison"]

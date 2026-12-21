@@ -68,14 +68,16 @@ if not VER:
 VER = VER.group(1)
 
 
-def version(tag):
-    """The same kernel under another version of the same length: it boots, and its banner says which one it is."""
-    v = VER[:-len(tag)] + tag
+def version(digit):
+    """The same kernel under another version of the same length: it boots, and its banner says which one it is. Only the last digit
+    changes. Two characters were replaced until 1.58.0, whose patch number is one digit long: `1.5877` is no version."""
+    v = VER[:-1] + digit
     return A.replace(VER, v), v.decode()
 
 
-B, VB = version(b"77")
-C, VC = version(b"88")
+_d = [d for d in (b"7", b"8", b"9") if d != VER[-1:]]
+B, VB = version(_d[0])
+C, VC = version(_d[1])
 VA = VER.decode()
 _e = struct.unpack_from("<Q", A, 24)[0] - 0x100000
 HANG = A[:_e] + b"\xeb\xfe" + A[_e + 2:]                    # passes every check, and loops at its first instruction

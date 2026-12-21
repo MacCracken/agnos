@@ -50,7 +50,7 @@ var ELF_INIT_STR   = 0x1FF200;      # argv/envp string region: ELF_INIT_STR .. E
 # pages: proc_free_address_space is the only reclaimer and it is reached exclusively via
 # proc_reap / proc_reap_child WITH A PID — and no pid was ever created, so the tables are unreachable
 # from any CR3 chain and are lost until reboot.
-# ⚠ RING-3 REACHABLE WITH NO CRAFTED FILE. Fill the 16-slot process table with spinning children, then
+# ⚠ RING-3 REACHABLE WITH NO CRAFTED FILE. Fill the process table with spinning children, then
 # loop spawn#3 / spawn_path#43: proc_create_user then fails and the fully-populated address space is
 # dropped on the floor — that tail had no failure arm at all. Per call this loses at least one PT_LOAD
 # 2 MB page + the 2 MB user stack + 3 x 4 KB tables = 4,206,592 B, and a binary sized at the loaders'
@@ -81,6 +81,16 @@ fn elf_bail_code(cr3, e) {
 # ring 3 with a crafted ELF on ext2, and invisible to any cap. Mapping the page once with the union of the permissions
 # is excluded: text+data in one page would be W+X, which the loaders refuse (1.57.2). Runs after the validation
 # pre-pass, so every PT_LOAD lies in [0x400000, 0x10000000): page index < 128. Pure.
+# ⛔ 1.58.0 — TWO HEADER WORDS THAT HALTED THE MACHINE, each from a 4 KB file any program could write and run:
+#   e_phoff, compared signed and never tested for < 0: `hdr + phoff` was then any address, and the first program-header load
+#     took a CPL0 #PF (or a #GP on a non-canonical one).
+#   e_entry, with a floor and no ceiling: 0x800000000000 is not canonical, and the iretq into it raises #GP in RING 0.
+# No segment may reach past 0x10000000 (below), so no entry point does either. 1 = refuse.
+fn elf_hdr_bad(entry, phoff) {
+    if (phoff < 0) { return 1; }
+    if (entry >= 0x10000000) { return 1; }
+    return 0;
+}
 fn elf_load_pages(ph0, phnum, phentsize) {
     var em[16];                    # 16 BYTES = two u64: bit (pg >> 21), pages 0..127
     store64(&em, 0);
@@ -159,6 +169,7 @@ fn elf_load(elf_addr, elf_size) {
     # Security: entry must be in userspace, not kernel memory. 1.56.39: the floor is 0x400000
     # (PD[2]), not 0x200000 — see the PT_LOAD floor below for why PD[1] is not userspace.
     if (entry < 0x400000) { return 0 - 1; }
+    if (elf_hdr_bad(entry, load64(elf_addr + 32)) == 1) { return 0 - 1; }
 
     # Read program header offset (e_phoff at offset 32)
     var phoff = load64(elf_addr + 32);
@@ -378,7 +389,7 @@ fn elf_load(elf_addr, elf_size) {
     # are wired; we flip it ready (state=1) as the LAST step. The spawned proc is scheduler-run.
     var new_pid = proc_create_user(entry, stack_top);
     # ⛔ 1.56.52 — THIS TAIL HAD NO FAILURE ARM. proc_create_user returns -1 once proc_alloc_slot
-    # refuses (the 16-slot process table is full), and the FULLY-POPULATED address space — every
+    # refuses (the process table is full), and the FULLY-POPULATED address space — every
     # PT_LOAD page plus the 2 MB user stack plus the three table pages — was simply dropped: no pid
     # ever referenced it, so no reap can ever reclaim it. That is the cheapest form of the leak,
     # needing no crafted binary at all: fill the table with spinning children, then loop spawn.
@@ -482,6 +493,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
     if (load8(hdr + 4) != 2) { return 0 - SPAWN_E_NOEXEC; }
     var entry = load64(hdr + 24);
     if (entry < 0x400000) { return 0 - SPAWN_E_NOEXEC; }               # 1.56.39: PD[1] is not userspace
+    if (elf_hdr_bad(entry, load64(hdr + 32)) == 1) { return 0 - SPAWN_E_NOEXEC; }
     var phoff = load64(hdr + 32);
     var phentsize = load16(hdr + 54);
     var phnum = load16(hdr + 56);
@@ -738,7 +750,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
         # and every process that never chdir'd). A PWD that said "/" for a child the kernel resolves from elsewhere would
         # send a $PWD-resolving program (thoth's fs_path) to the wrong file — the bug chdir#112 exists to end. When it
         # does not fit the string region the variable is OMITTED, never cut (getcwd#113 still answers).
-        var pw_me = proc_current_get();
+        var pw_me = proc_self();
         var pw_n = proc_cwd_len_get(pw_me);
         var pw_src = "/";
         if (pw_n == 0) { pw_n = 1; } else { pw_src = proc_cwd_ptr(pw_me); }

@@ -8,10 +8,12 @@
 # (net_dns_server), falling back to the gateway then 1.1.1.1. Multi-source
 # convergent per docs/development/dns-stub-resolver-prior-art.md
 # (RFC 1035/3596 + musl res_* + lwIP/iPXE dns.c + Plan 9 ndb/dns).
-var DNS_CLIENT_PORT = 0xC353;   # 50003 — fixed ephemeral source port for the stub
-var dns_listener = 0;           # listener id once bound (lazy)
-var dns_listener_bound = 0;     # 0 until the first udp_bind(DNS_CLIENT_PORT)
-var dns_query_id = 0x1535;      # incrementing transaction id
+# ⭐ 1.58.0 — AN ANSWER MUST BE THE SERVER'S AND MUST BE OURS (RFC 5452 § 9). The source port was fixed (50003), the
+# id counted up from 0x1535, and the reply's sender was never looked at: anyone who could send this host one UDP
+# datagram while a lookup was open could name the address, and the cache then kept it for up to an hour. Now the id and
+# the port are drawn per query (RDRAND; Linux and the BSDs randomise the port in the kernel, a resolver the id), the
+# port is bound for that query alone, and only a datagram from the server's port 53 that repeats our question counts
+# (dns_reply_ok).
 var dns_last_ttl = 0;           # TTL (seconds) of the A record from the last parse
 
 # DNS positive cache (1.35.6) — 8 slots, TTL-respecting, evict-soonest. lwIP
@@ -134,6 +136,24 @@ fn dns_parse_answer(msg, len, want_id, out_ip) {
     return 0 - 1;
 }
 
+# Is this datagram the server's reply to THIS query? From server:53, one question, and that question ours, letter case
+# aside. `q` is the query as sent, `qlen` its length: its question section is [12, qlen).
+fn dns_reply_ok(sip, sport, server, q, qlen, msg, len) {
+    if (sip != server || sport != 53) { return 0; }
+    if (len < qlen) { return 0; }
+    if (dns_u16(msg + 4) != 1) { return 0; }
+    var i = 12;
+    while (i < qlen) {
+        var a = load8(q + i);
+        var b = load8(msg + i);
+        if (a >= 65 && a <= 90) { a = a + 32; }
+        if (b >= 65 && b <= 90) { b = b + 32; }
+        if (a != b) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 # Cache lookup: return the slot index of a live (unexpired) exact-name match,
 # or 0-1 on miss. Names > 63 bytes are never cached.
 fn dns_cache_find(host, host_len) {
@@ -198,36 +218,33 @@ fn dns_resolve(host, host_len, out_ip) {
     if (server == 0) { server = ip4(1, 1, 1, 1); }   # 1.1.1.1 last resort
     if (server == 0) { return 0 - 1; }
 
-    if (dns_listener_bound == 0) {
-        var bound = udp_bind(DNS_CLIENT_PORT);
-        if (bound < 0) { return 0 - 1; }
-        dns_listener = bound;
-        dns_listener_bound = 1;
-    }
-
-    dns_query_id = (dns_query_id + 1) & 0xFFFF;
-    var id = dns_query_id;
-
+    var id = (rdrand_u64() ^ (timer_ticks * 64017 + 1)) & 0xFFFF;
     var qbuf[320];
     var qlen = dns_build_query(&qbuf, id, host, host_len);
     if (qlen < 0) { return 0 - 1; }
 
-    var rbuf[512];
-    # Drop whatever is still queued from an earlier query (1.57.20: a queue; bounded, so a flood cannot hold us here).
-    for (var dr = 0; dr < UDP_QDEPTH; dr = dr + 1) {
-        if (udp_recv_from(dns_listener, &rbuf, 512, 0, 0) <= 0) { break; }
+    # A port for this query alone (49152..65535), released below.
+    var port = 0;
+    var lid = 0 - 1;
+    for (var bt = 0; bt < 8 && lid < 0; bt = bt + 1) {
+        port = 49152 + ((rdrand_u64() ^ (timer_ticks * 64017 + bt)) & 0x3FFF);
+        lid = udp_bind(port);
     }
+    if (lid < 0) { return 0 - 1; }
 
-    udp_send_from(net_ip, server, DNS_CLIENT_PORT, 53, &qbuf, qlen);
+    var rbuf[512];
+    var sip = 0;
+    var sport = 0;
+    udp_send_from(net_ip, server, port, 53, &qbuf, qlen);
 
     var result = 0 - 1;
     for (var ti = 0; ti < 800; ti = ti + 1) {
         if (ti == 400) {   # one midpoint retransmit (musl/lwIP retry discipline)
-            udp_send_from(net_ip, server, DNS_CLIENT_PORT, 53, &qbuf, qlen);
+            udp_send_from(net_ip, server, port, 53, &qbuf, qlen);
         }
         net_poll();
-        var n = udp_recv_from(dns_listener, &rbuf, 512, 0, 0);
-        if (n > 0) {
+        var n = udp_recv_from(lid, &rbuf, 512, &sip, &sport);
+        if (n > 0 && dns_reply_ok(sip, sport, server, &qbuf, qlen, &rbuf, n) == 1) {
             if (dns_parse_answer(&rbuf, n, id, out_ip) == 0) {
                 dns_cache_put(host, host_len, load64(out_ip), dns_last_ttl);  # cache the answer (TTL-clamped)
                 result = 0;
@@ -236,6 +253,7 @@ fn dns_resolve(host, host_len, out_ip) {
         }
         arch_wait();
     }
+    udp_unbind(lid);
     return result;
 }
 

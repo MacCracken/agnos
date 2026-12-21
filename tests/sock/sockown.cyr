@@ -151,6 +151,63 @@ fn ph_held() {
     return 0;
 }
 
+# ═══ Phase CL — a sender learns that its peer closed (1.58.0, issue
+# 2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s): the end that closed had read everything, or had
+# left 5 bytes unread; 20 ms later the other end sends 100 bytes every 100 ms. Linux refuses the second send and the first ═══
+# Returns the number of sends #48 accepted before its first -1 (100 at most); S_CLMS = the ms from the close to that -1;
+# S_CLEV = what epoll_wait#21 says of the sender's id before its first send (0x2005 = a peer that may only have finished
+# sending; 0x19 = the reset).
+var S_CLMS = 0;
+var S_CLEV = 0;
+var s_ev[4];
+fn cl_run(port, sp, unread) {
+    var l = s_listen(port);
+    var c = s_connect(S_LO, port, sp);
+    var a = 0 - 1;
+    if (l >= 0 && c >= 0) { a = s_accept_wait(l); }
+    var w = 0;
+    var n = 0;
+    if (a >= 0) { w = s_send(c, "HELLO", 5); }
+    if (w == 5 && unread == 0) { n = s_read_n(a, 5); }
+    var got = 0 - 1;
+    if (w == 5 && (unread == 1 || n == 5)) {
+        s_close(a);
+        a = 0 - 1;
+        var t0 = s_ms();
+        while (s_ms() - t0 < 20) { s_yield(); }          # the loopback queue has carried what the close sent
+        var ep = syscall(19, 0, 0, 0, 0);
+        S_CLEV = 0;
+        syscall(20, ep, 3, 0x10000 | c, 0x5);                       # op 3 SET, EP_TCP | c, EPOLLIN | EPOLLOUT
+        if (syscall(21, ep, &s_ev, 1 | 0x100000000, 0) == 1) { S_CLEV = load32(&s_ev); }
+        syscall(6, ep, 0, 0, 0);
+        got = 0;
+        while (got < 100) {
+            if (s_send(c, &s_buf, 100) < 0) { break; }
+            got = got + 1;
+            var t1 = s_ms();
+            while (s_ms() - t1 < 100) { s_yield(); }
+        }
+        S_CLMS = s_ms() - t0;
+    }
+    if (a >= 0) { s_close(a); }
+    if (c >= 0) { s_close(c); }
+    if (l >= 0) { s_close(l); }
+    return got;
+}
+fn ph_cl() {
+    var r = cl_run(7200, 40200, 0);
+    s_out("SOCK-CL-READ"); s_kv("accepted", r); s_kv("ms", S_CLMS); s_kv("ev", S_CLEV); s_nl();
+    if (r < 0) { s_pre("CLOSED-DATA", r); }
+    elif (r == 1 && S_CLMS < 1000) { s_ok("SOCK-CLOSED-DATA-RST-OK"); }
+    else { s_fail("CLOSED-DATA", r); }
+    r = cl_run(7201, 40201, 1);
+    s_out("SOCK-CL-UNREAD"); s_kv("accepted", r); s_kv("ms", S_CLMS); s_kv("ev", S_CLEV); s_nl();
+    if (r < 0) { s_pre("CLOSED-UNREAD", r); }
+    elif (r == 0 && S_CLMS < 1000 && S_CLEV == 0x19) { s_ok("SOCK-CLOSED-UNREAD-RST-OK"); }
+    else { s_fail("CLOSED-UNREAD", r); }
+    return 0;
+}
+
 # ═══ Phase 0 — an ANY listener: 127.0.0.1, 127.0.0.2 and net_ip [B2; peers B4] ═══
 fn ph_0() {
     var peers = 1;
@@ -389,15 +446,59 @@ fn ph_q() {
     return 0;
 }
 
+# ═══ Phase RTC — time_unix#46 on several CPUs at once (1.58.0): four processes ask 1,500 times each, and no answer
+# is out of step with the one before it. The clock chip is one index port and one data port: a second CPU moving the
+# index between a reader's two accesses gave that reader another register, the minute for the year ═══
+fn rtc_run() {
+    var last = syscall(46, 0, 0, 0, 0);
+    var bad = 0;
+    var k = 0;
+    while (k < 1500) {
+        var now = syscall(46, 0, 0, 0, 0);
+        if (now < last || now > last + 5) {
+            if (bad == 0) { s_out("SOCK-RTC-BAD"); s_kv("last", last); s_kv("now", now); s_nl(); }
+            bad = bad + 1;
+        } else { last = now; }
+        k = k + 1;
+    }
+    return bad;
+}
+fn ph_rtc() {
+    var pids[4];
+    var n = 0;
+    while (n < 3) {
+        var pid = syscall(96, 0, 0, 0, 0);
+        if (pid == 0) {
+            var cb = rtc_run();
+            if (cb > 100) { cb = 100; }
+            s_flush();
+            syscall(0, cb, 0, 0, 0);
+        }
+        store8(&pids + n, pid);
+        n = n + 1;
+    }
+    var bad = rtc_run();
+    while (n > 0) {
+        n = n - 1;
+        var w = s_wait(load8(&pids + n));
+        if (w != 0) { bad = bad + w; }
+    }
+    s_out("SOCK-RTC"); s_kv("bad", bad); s_nl();
+    if (bad == 0) { s_ok("SOCK-RTC-STEADY-OK"); } else { s_fail("RTC-STEADY", bad); }
+    return 0;
+}
+
 fn main(): i64 {
     s_ok("SOCKOWN-ALIVE");
     S_NIP = syscall(61, 0, 0, 0, 0);
     s_out("SOCKOWN-NIP"); s_kv("nip", S_NIP); s_nl();
     ph_h();
     ph_held();
+    ph_cl();
     ph_0();
     ph_lo();
     ph_q();
+    ph_rtc();
     var l = s_listen(7070);
     if (l < 0) { s_pre("L7070", l); }
     else {

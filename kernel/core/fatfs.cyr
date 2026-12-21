@@ -30,12 +30,24 @@ var fatfs_file_buf[512];             # memfile content scratch (4 KB; multi-clus
 var fatfs_fsinfo_sector = 0;         # FAT32 FSInfo sector (partition-relative); 0 = none
 var fatfs_slot_sec = 0;              # write: dir sector of the free slot found by fatfs_find_free_root_slot
 var fatfs_slot_idx = 0;              # write: entry index within that sector
+var fat_vol_sectors = 0;             # 1.58.0: the volume's sectors: the BPB's, no more than its partition (fatfs_parse_bpb)
+var fatfs_find_err = 0;              # 1.58.0: 1 = the last directory search met a sector it could not read
 var fat_on_esp = 0;                  # 1 if mounted on an ESP-type GPT partition (the boot ESP) — writes refused by default (1.34.x ESP-write safety guard)
 
 # Partition-relative block read — every fatfs read goes through this, so
 # the FS works on whichever backend/partition the probe matched (NVMe /
 # AHCI / USB-MS / VirtIO), exactly like ext2_blk_read.
+# ⛔ 1.58.0 — NO SECTOR OUTSIDE THE VOLUME. Every address below is computed from numbers the DISK holds (the BPB's root
+# cluster, a directory entry's first cluster, a FAT entry), and only some of them were checked on their way here: a root
+# cluster of 0x0FFFFFF0 made `touch` look for a free slot, and write one, in whatever partition lay there. One test at
+# the one door.
+fn fat_vol_ok(sector, count) {
+    if (sector < 0) { return 0; }
+    if (sector + count > fat_vol_sectors) { return 0; }
+    return 1;
+}
 fn fat_blk_read(sector, buf) {
+    if (fat_vol_ok(sector, 1) == 0) { return 0 - 1; }
     return blk_read_on(fat_backend, fat_partition_first_lba + sector, buf);
 }
 
@@ -43,6 +55,7 @@ fn fat_blk_read(sector, buf) {
 # partition-relative sectors from `sector` into buf in ONE backend call: on NVMe a <=4 KB run is a
 # single multi-LBA command (block_read_amp), a larger run bounces per-sector (no regression).
 fn fat_blk_read_sectors(sector, count, buf) {
+    if (fat_vol_ok(sector, count) == 0) { return 0 - 1; }
     return blk_read_sectors_on(fat_backend, fat_partition_first_lba + sector, count, buf);
 }
 
@@ -51,6 +64,7 @@ fn fat_blk_read_sectors(sector, count, buf) {
 # a <=4 KB run is a single multi-LBA command, a larger run bounces per-sector (no regression).
 fn fat_blk_write_sectors(sector, count, buf) {
     if (fat_write_refused() == 1) { return 0 - 1; }      # 1.57.20: the ESP guard below covered single sectors only
+    if (fat_vol_ok(sector, count) == 0) { return 0 - 1; }
     return blk_write_sectors_on(fat_backend, fat_partition_first_lba + sector, count, buf);
 }
 
@@ -78,6 +92,7 @@ fn fat_write_refused() { if (fat_on_esp == 1) { return 1; } return 0; }
 #endif
 fn fat_blk_write(sector, buf) {
     if (fat_write_refused() == 1) { return 0 - 1; }
+    if (fat_vol_ok(sector, 1) == 0) { return 0 - 1; }
     return blk_write_on(fat_backend, fat_partition_first_lba + sector, buf);
 }
 
@@ -151,14 +166,29 @@ fn fatfs_parse_bpb() {
         fatfs_fsinfo_sector = 0;
         if (fatfs_root_entry_count == 0) { return 0 - 1; }   # FAT12/16 need a fixed root
     }
+    # 1.58.0 — what the BPB CLAIMS is cut to what is there, after the type test (which is defined on the claim). The volume
+    # ends with its partition (fat_vol_sectors was the partition's length on entry), and a cluster exists only when its
+    # data is inside the volume and its FAT entry inside the FAT (Linux fat_fill_super: total_clusters = min(total_clusters,
+    # fat_clusters - FAT_START_ENT)). Past the FAT, the "entries" are the next region's bytes, and freeing one wrote there.
+    # Not refused, as ext4 refuses a file system larger than its device: `mformat` on an image writes the image's size, so
+    # every ESP the smokes build claims more than its partition.
+    if (fat_vol_sectors > fatfs_total_sectors) { fat_vol_sectors = fatfs_total_sectors; }
+    var in_vol = (fat_vol_sectors - fatfs_data_start) / fatfs_sectors_per_cluster;
+    if (fatfs_count_of_clusters > in_vol) { fatfs_count_of_clusters = in_vol; }
+    var in_fat = fatfs_sectors_per_fat * 128;
+    if (fatfs_type == 16) { in_fat = fatfs_sectors_per_fat * 256; }
+    if (fatfs_type == 12) { in_fat = fatfs_sectors_per_fat * 1024 / 3; }
+    if (fatfs_count_of_clusters > in_fat - 2) { fatfs_count_of_clusters = in_fat - 2; }
     return 0;
 }
 
 # Try to mount a FAT on (backend, partition base LBA). Sets the mount
 # target, reads + parses the boot sector via the partition-relative path.
-# Returns 1 on a valid FAT mount candidate, 0 otherwise.
-fn fatfs_probe_backend(tag, part_lba) {
+# Returns 1 on a valid FAT mount candidate, 0 otherwise. `part_sectors` is the partition's length, 0 for a whole disk
+# (whose end the driver knows and refuses past).
+fn fatfs_probe_backend(tag, part_lba, part_sectors) {
     if (blk_is_registered(tag) == 0) { return 0; }
+    if (part_lba > 0 && part_sectors < 1) { return 0; }
     # ⛔ 1.57.12 — A 512 B-SECTOR READER, SO A 512 B-LBA BACKEND ONLY, CHECKED BEFORE THE FIRST READ. fat_blk_read moves
     # one device LBA into a 512 B buffer (fatfs_boot_buf / _dir_buf / _fat_buf / _data_buf are `var X[64]`): on a 4096 B-LBA
     # backend (an NVMe 4Kn namespace, a 4Kn USB stick — blk_lba_bytes_ok admits both) this probe wrote 3,584 bytes past
@@ -166,6 +196,8 @@ fn fatfs_probe_backend(tag, part_lba) {
     if (blk_lba_bytes_for(tag) != 512) { return 0; }
     fat_backend = tag;
     fat_partition_first_lba = part_lba;
+    fat_vol_sectors = part_sectors;                  # fatfs_parse_bpb cuts it to the volume
+    if (part_sectors == 0) { fat_vol_sectors = 0x100000000; }   # a BPB counts 2^32 - 1 at most
     fatfs_fat_buf_sector = 0 - 1;                    # invalidate FAT-sector cache
     if (fat_blk_read(0, &fatfs_boot_buf) != 0) { return 0; }
     if (fatfs_parse_bpb() != 0) { return 0; }
@@ -191,7 +223,7 @@ fn fatfs_init() {
         if (blk_is_registered(tag) == 0) { continue; }
 
         # Whole-disk FAT (no partition table) — not an ESP, so writable.
-        if (fatfs_probe_backend(tag, 0) == 1) { fat_on_esp = 0; matched = 1; break; }
+        if (fatfs_probe_backend(tag, 0, 0) == 1) { fat_on_esp = 0; matched = 1; break; }
 
         # Partition-aware: GPT is parsed only against blk_active (ext2's
         # same constraint). Gate on ESP / MSFT-Basic type GUIDs — FAT
@@ -210,6 +242,7 @@ fn fatfs_init() {
         if (gpt_present == 1) {
             if (tag == blk_active) {
                 var esp_lba = 0;
+                var esp_len = 0;
                 var esp_seen = 0;
                 for (var pi = 0; pi < gpt_partition_count; pi = pi + 1) {
                     if (gpt_used_info(pi) != 1) { continue; }   # 1.57.12: the pi-th USED entry (gpt.cyr gpt_used_dir)
@@ -224,15 +257,15 @@ fn fatfs_init() {
                     if (is_msft == 1) {
                         # Writable FAT data partition — preferred. (exFAT here
                         # fails fatfs_probe_backend and we keep scanning.)
-                        if (fatfs_probe_backend(tag, gpt_q_first_lba) == 1) { fat_on_esp = 0; matched = 1; break; }
+                        if (fatfs_probe_backend(tag, gpt_q_first_lba, gpt_q_sectors) == 1) { fat_on_esp = 0; matched = 1; break; }
                     } else {
-                        if (is_esp == 1) { if (esp_seen == 0) { esp_lba = gpt_q_first_lba; esp_seen = 1; } }
+                        if (is_esp == 1) { if (esp_seen == 0) { esp_lba = gpt_q_first_lba; esp_len = gpt_q_sectors; esp_seen = 1; } }
                     }
                 }
                 # Fallback: no non-ESP FAT data partition — mount the ESP.
                 if (matched == 0) {
                     if (esp_seen == 1) {
-                        if (fatfs_probe_backend(tag, esp_lba) == 1) { fat_on_esp = 1; matched = 1; }
+                        if (fatfs_probe_backend(tag, esp_lba, esp_len) == 1) { fat_on_esp = 1; matched = 1; }
                     }
                 }
             }
@@ -466,8 +499,11 @@ fn fatfs_ls() {
 # Build the 11-byte space-padded, upper-cased 8.3 form of `name` into
 # `out` (11 bytes). Shared by match (read) + create (write). 8.3 only —
 # LFN generation is a follow-on (audit gap 5).
+# ⛔ 1.58.0 — "." and ".." are the names of a subdirectory's own first two entries. ".." was split at its last dot into
+# ".", so "SUB/../X" was SUB/X, and rmdir "SUB/.." freed SUB's cluster under the entry that still named it.
 fn fatfs_build_83(name, namelen, out) {
     memset(out, 0x20, 11);
+    if (ext2_name_is_dot(name, namelen) == 1) { memcpy(out, name, namelen); return 0; }
     var dot_pos = 0 - 1;
     for (var i = 0; i < namelen; i = i + 1) {
         if (load8(name + i) == 46) { dot_pos = i; }
@@ -506,7 +542,7 @@ fn fatfs_match_name(entry_ptr, name, namelen) {
 
 fn fatfs_find_inner(sector, entries_per_sector, name, namelen, result_ptr) {
     var r = fat_blk_read(sector, &fatfs_dir_buf);
-    if (r != 0) { return 0; }
+    if (r != 0) { fatfs_find_err = 1; return 0; }
     for (var e = 0; e < entries_per_sector; e = e + 1) {
         var ep = &fatfs_dir_buf + e * 32;
         var first_byte = load8(ep);
@@ -664,26 +700,88 @@ fn fatfs_resolve_parent(path, pathlen) {
     return dir_clus;
 }
 
-fn fatfs_open(name, namelen) {
+# (1.58.0) vfs_sec_lookup's FAT half: 1 = a regular file, result = [first cluster (0 = empty), size, 0]; 0 = no such name;
+# -1 = an error (a directory sector that would not read is not "no such name"); -2 = a directory. Leaves the entry's
+# place in fatfs_slot_sec / fatfs_slot_idx, and its sector in fatfs_dir_buf.
+fn fatfs_lookup_file(name, namelen, result) {
     if (fatfs_active == 0) { return 0 - 1; }
-    var result[16];
     var dir_clus = fatfs_resolve_parent(name, namelen);
     if (dir_clus < 0) { return 0 - 1; }
-    if (fatfs_find_in_dir(dir_clus, name + fatfs_leaf_off, fatfs_leaf_len, &result) != 1) { return 0 - 1; }
-    var cluster = load64(&result);
-    var fsize = load64(&result + 8);
-    if (cluster < 2) { return 0 - 1; }
-    var max_cluster = fatfs_count_of_clusters + 2;
-    if (cluster >= max_cluster) { return 0 - 1; }
-    if (fsize > fatfs_total_sectors * 512) { return 0 - 1; }
-    # Read the file (multi-cluster, via the chain) into the memfile buffer,
-    # capped at one page. Files > 4 KB truncate at the cap — a streaming /
-    # bigger memfile is a follow-on bite.
-    var cap = fsize;
-    if (cap > 4096) { cap = 4096; }
-    var got = fatfs_read(cluster, &fatfs_file_buf, cap);
-    if (got < 0) { return 0 - 1; }
-    return vfs_create_memfile(&fatfs_file_buf, got);
+    fatfs_find_err = 0;
+    if (fatfs_find_in_dir(dir_clus, name + fatfs_leaf_off, fatfs_leaf_len, result) != 1) {
+        if (fatfs_find_err == 1) { return 0 - 1; }
+        return 0;
+    }
+    store64(result + 16, 0);
+    if ((load8(&fatfs_dir_buf + fatfs_slot_idx * 32 + 11) & 0x10) != 0) { return 0 - 2; }
+    var cluster = load64(result);
+    if (cluster == 1 || cluster > fatfs_count_of_clusters + 1) { return 0 - 1; }
+    if (load64(result + 8) > fat_vol_sectors * 512) { return 0 - 1; }
+    if (cluster == 0 && load64(result + 8) != 0) { return 0 - 1; }
+    return 1;
+}
+# 31 bits of the 11-byte short name at `ep`.
+fn fatfs_name_check(ep) {
+    var h = 0;
+    var i = 0;
+    while (i < 11) { h = (h * 31 + load8(ep + i)) & 0x7FFFFFFF; i = i + 1; }
+    return h;
+}
+# (1.58.0) A read fd (vfs.cyr vfs_sec_rfile_open has why it streams).
+fn fatfs_open(name, namelen) {
+    var result[24];
+    if (fatfs_lookup_file(name, namelen, &result) != 1) { return 0 - 1; }
+    var ident = load64(&result) | (fatfs_name_check(&fatfs_dir_buf + fatfs_slot_idx * 32) << 32);
+    return vfs_sec_rfile_open((fatfs_slot_sec << 9) | (fatfs_slot_idx << 1), ident);
+}
+# The entry a read fd names, found again: 1 and [first cluster, size, 0], or -1 when it is gone or another file's now. A
+# rewrite of the file moves its clusters and keeps its name; a rename keeps the clusters.
+fn fatfs_rd_entry(sec, slot, ident, result) {
+    if (fatfs_active == 0) { return 0 - 1; }
+    if (fat_blk_read(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    var ep = &fatfs_dir_buf + slot * 32;
+    var fb = load8(ep);
+    if (fb == 0 || fb == 0xE5) { return 0 - 1; }
+    if ((load8(ep + 11) & 0x18) != 0) { return 0 - 1; }              # a directory, a label, a long-name part
+    var cluster = fatfs_entry_cluster(ep);
+    if (fatfs_name_check(ep) != ident >> 32) { if (cluster == 0 || cluster != (ident & 0xFFFFFFFF)) { return 0 - 1; } }
+    store64(result, cluster);
+    store64(result + 8, fatfs_entry_size(ep));
+    store64(result + 16, 0);
+    return 1;
+}
+# Read `count` bytes at byte `off` of the file whose chain starts at `first` (the caller has bounded off + count by its
+# size), through fatfs_file_buf: `buf` is a user pointer. Bytes read, or -1 when none could be (the chain is shorter than
+# the size says, or a sector would not read).
+fn fatfs_read_at(first, off, buf, count) {
+    var bpc = fatfs_sectors_per_cluster * 512;
+    var skip = off / bpc;
+    if (first < 2 || skip > fatfs_count_of_clusters) { return 0 - 1; }
+    var c = first;
+    while (skip > 0) {
+        c = fat_next_cluster(c);
+        if (c < 2) { return 0 - 1; }
+        skip = skip - 1;
+    }
+    var within = off % bpc;
+    var done = 0;
+    while (done < count) {
+        if (c < 2 || c > fatfs_count_of_clusters + 1) { break; }
+        var so = within % 512;
+        var n = (bpc - within + so + 511) / 512;                     # sectors to the end of the cluster
+        if (n > 8) { n = 8; }
+        var need = (so + count - done + 511) / 512;
+        if (n > need) { n = need; }
+        if (fat_blk_read_sectors(fatfs_first_sector_of_cluster(c) + within / 512, n, &fatfs_file_buf) != 0) { break; }
+        var take = n * 512 - so;
+        if (take > count - done) { take = count - done; }
+        memcpy(buf + done, &fatfs_file_buf + so, take);
+        done = done + take;
+        within = within + take;
+        if (within >= bpc) { within = 0; c = fat_next_cluster(c); }
+    }
+    if (done == 0) { return 0 - 1; }
+    return done;
 }
 
 # Read a file's data by following its cluster chain into `buf`, up to
@@ -1076,10 +1174,14 @@ fn fatfs_create(name, namelen) {
 # Refuses an existing name + FAT12. Ordering: data clusters are allocated
 # + linked + written BEFORE the dirent is published, so a crash leaves at
 # worst leaked clusters (fsck-reclaimable), never a live dirent → free
-# chain. ENOSPC rollback is a follow-on (won't trigger in the smoke).
+# chain.
+# ⛔ 1.58.0 — A REPLACED FILE KEEPS ITS OLD CONTENT UNTIL THE NEW ONE IS ON THE DISK (exfat_write_file's order): the new
+# chain, then the entry, then the old chain freed. It cleared the entry and freed the old chain FIRST, so a full volume
+# or a failed write left the file empty, its old bytes gone — with AO_APPEND that is the whole log.
 fn fatfs_write_file(name, namelen, src, len) {
     if (fatfs_active == 0) { return 0 - 1; }
     if (fatfs_type == 12) { return 0 - 1; }
+    if (fat_write_refused() == 1) { return 0 - 1; }
     var dir_clus = fatfs_resolve_parent(name, namelen);
     if (dir_clus < 0) { return 0 - 1; }
     var lo = name + fatfs_leaf_off;
@@ -1093,13 +1195,12 @@ fn fatfs_write_file(name, namelen, src, len) {
     var res[16];
     var target_sec = 0;
     var target_slot = 0;
+    var old_first = 0;
+    fatfs_find_err = 0;
     if (fatfs_find_in_dir(dir_clus, lo, ll, &res) == 1) {
         target_sec = fatfs_slot_sec;
         target_slot = fatfs_slot_idx;
-        var old_first = load64(&res);
-        # Clear the dirent's cluster+size FIRST (stop referencing the old
-        # chain), THEN free it — crash leaves leaked clusters, never a live
-        # dirent → freed chain. New content is written below.
+        old_first = load64(&res);
         if (fat_blk_read(target_sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
         var oep = &fatfs_dir_buf + target_slot * 32;
         # 1.41.10: refuse to overwrite a DIRECTORY (attr bit 0x10). Without this,
@@ -1107,11 +1208,8 @@ fn fatfs_write_file(name, namelen, src, len) {
         # would clear the dir's dirent + free its cluster chain here → on-disk FS
         # corruption. Only fires on the malformed write-to-a-dir case.
         if ((load8(oep + 11) & 0x10) != 0) { return 0 - 1; }
-        store8(oep + 20, 0); store8(oep + 21, 0); store8(oep + 26, 0); store8(oep + 27, 0);
-        store8(oep + 28, 0); store8(oep + 29, 0); store8(oep + 30, 0); store8(oep + 31, 0);
-        if (fat_blk_write(target_sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
-        if (old_first >= 2) { if (fat_free_chain(old_first) != 0) { return 0 - 1; } }
     } else {
+        if (fatfs_find_err == 1) { return 0 - 1; }     # 1.58.0: not "no such name": a second entry would hide the first
         if (fatfs_find_free_slot_in_dir(dir_clus) != 0) { return 0 - 1; }
         target_sec = fatfs_slot_sec;
         target_slot = fatfs_slot_idx;
@@ -1127,7 +1225,7 @@ fn fatfs_write_file(name, namelen, src, len) {
             return 0 - 1;
         }
         if (first == 0) { first = c; }
-        else { if (fat_set_entry(prev, c) != 0) { return 0 - 1; } }   # link prev → c
+        else { if (fat_set_entry(prev, c) != 0) { fat_free_chain(first); return 0 - 1; } }   # link prev → c
         prev = c;
         var base = fatfs_first_sector_of_cluster(c);
         # 1.48.1 — cluster-write amp (the write mirror of 1.48.0). Write this cluster's FULL data
@@ -1141,13 +1239,13 @@ fn fatfs_write_file(name, namelen, src, len) {
         var full = cbytes / 512;
         var part = cbytes - full * 512;
         if (full > 0) {
-            if (fat_blk_write_sectors(base, full, src + pos) != 0) { return 0 - 1; }
+            if (fat_blk_write_sectors(base, full, src + pos) != 0) { fat_free_chain(first); return 0 - 1; }
             pos = pos + full * 512;
         }
         if (part > 0) {
             memcpy(&fatfs_data_buf, src + pos, part);
             memset(&fatfs_data_buf + part, 0, 512 - part);
-            if (fat_blk_write(base + full, &fatfs_data_buf) != 0) { return 0 - 1; }
+            if (fat_blk_write(base + full, &fatfs_data_buf) != 0) { fat_free_chain(first); return 0 - 1; }
             pos = pos + part;
         }
     }
@@ -1155,6 +1253,7 @@ fn fatfs_write_file(name, namelen, src, len) {
     # overwrote PRIOR clusters' EOC when linking the next). Publish the
     # dirent (first cluster + true size), then FSInfo.
     if (fatfs_emit_dirent(target_sec, target_slot, &name11, first, len) != 0) { return 0 - 1; }
+    if (old_first >= 2) { if (fat_free_chain(old_first) != 0) { return 0 - 1; } }   # nothing names it now
     fat_fsinfo_mark_unknown();
     return 0;
 }
@@ -1184,7 +1283,10 @@ fn fat_free_chain(first) {
 # free the cluster chain — so a crash between leaves leaked clusters
 # (fsck-reclaimable), never a live dirent → free chain (cross-link risk).
 # FAT16/32 only. Returns 0/-1.
-fn fatfs_delete(name, namelen) {
+# ⛔ 1.58.0 — A DIRECTORY IS REFUSED (unlink#30: rmdir#10's to remove, and only when empty). It was deleted like a file,
+# with everything in it.
+fn fatfs_delete(name, namelen) { return fatfs_remove(name, namelen, 0); }
+fn fatfs_remove(name, namelen, want_dir) {
     if (fatfs_active == 0) { return 0 - 1; }
     if (fatfs_type == 12) { return 0 - 1; }
     var dir_clus = fatfs_resolve_parent(name, namelen);
@@ -1196,6 +1298,7 @@ fn fatfs_delete(name, namelen) {
     var slot = fatfs_slot_idx;
     # 1. mark the dirent deleted.
     if (fat_blk_read(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    if (want_dir == 0) { if ((load8(&fatfs_dir_buf + slot * 32 + 11) & 0x10) != 0) { return 0 - 1; } }
     store8(&fatfs_dir_buf + slot * 32, 0xE5);
     if (fat_blk_write(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
     # 2. free the chain.
@@ -1280,13 +1383,14 @@ fn fatfs_mkdir(name, namelen) {
     store8(&fatfs_dir_buf + 32 + 26, dir_clus & 0xFF);
     store8(&fatfs_dir_buf + 32 + 27, (dir_clus >> 8) & 0xFF);
     var base = fatfs_first_sector_of_cluster(dc);
-    if (fat_blk_write(base, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    # 1.58.0: a failure from here on gives the cluster back: each refused mkdir (a full FAT16 root) kept one
+    if (fat_blk_write(base, &fatfs_dir_buf) != 0) { fat_free_chain(dc); return 0 - 1; }
     # Zero the remaining sectors of the cluster.
     var z = 0;
     while (z < 512) { store8(&fatfs_dir_buf + z, 0); z = z + 1; }
     var s = 1;
     while (s < fatfs_sectors_per_cluster) {
-        if (fat_blk_write(base + s, &fatfs_dir_buf) != 0) { return 0 - 1; }
+        if (fat_blk_write(base + s, &fatfs_dir_buf) != 0) { fat_free_chain(dc); return 0 - 1; }
         s = s + 1;
     }
     # Publish the DIRECTORY dirent in the parent dir (attr 0x10, cluster dc, size 0).
@@ -1363,7 +1467,7 @@ fn fatfs_rmdir(name, namelen) {
     if ((attr & 0x10) == 0) { return 0 - 1; }            # not a directory
     if (first < 2) { return 0 - 1; }
     if (fatfs_dir_is_empty(first) != 1) { return 0 - 1; } # non-empty → refuse
-    return fatfs_delete(name, namelen);                  # mark 0xE5 + free chain
+    return fatfs_remove(name, namelen, 1);               # mark 0xE5 + free chain
 }
 
 # Truncate an 8.3 file to zero length: clear the dirent's cluster pointer

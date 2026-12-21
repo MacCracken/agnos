@@ -54,6 +54,8 @@ var atom_cur_ws_ptr   = 0;    # VA of this level's workspace
 var atom_cur_ws_size  = 0;    # dwords
 var atom_cur_start    = 0;    # table code base (jump/switch targets are start-relative)
 var atom_cur_abort    = 0;
+var atom_steps        = 0;    # 1.58.0: opcodes run / microseconds delayed by one atom_execute_table, every CALLTABLE
+var atom_delay_us     = 0;    # level together (the per-table cap restarted at each level)
 
 # ---- shared cursors ----
 var atom_ip    = 0;           # instruction pointer (all operand readers advance it)
@@ -744,7 +746,12 @@ fn atom_op_setdatablock() {
 fn atom_op_delay(unit) {
     var count = atom_u8(atom_ip); atom_ip = atom_ip + 1;
     atom_n_delay = atom_n_delay + 1;
-    if (unit == 0) { gpu_udelay(count); } else { gpu_udelay(count * 1000); }
+    if (unit != 0) { count = count * 1000; }
+    # 1.58.0: the step caps bound steps, not time: `MILLISEC 255; JUMP start` ran for 35 hours. All of one command's
+    # tables together may delay for 20 s (Linux atom_op_jump aborts a stuck loop on wall time too).
+    atom_delay_us = atom_delay_us + count;
+    if (atom_delay_us > 20000000) { kprintln("atom: delay cap hit", 19); atom_cur_abort = 1; return 0; }
+    gpu_udelay(count);
     return 0;
 }
 fn atom_op_processds() {
@@ -885,8 +892,9 @@ fn atom_execute_table_locked(index, ps_off, ps_size, depth) {
     while (running != 0) {
         var op = atom_u8(atom_ip); atom_ip = atom_ip + 1;
         steps = steps + 1;
+        atom_steps = atom_steps + 1;
         var stop = 0;
-        if (steps > 1000000) { kprintln("atom: step cap hit", 18); ret = -22; running = 0; stop = 1; }
+        if (steps > 1000000 || atom_steps > 4000000) { kprintln("atom: step cap hit", 18); ret = -22; running = 0; stop = 1; }
         if (stop == 0 && atom_cur_abort != 0) { ret = -22; running = 0; stop = 1; }
         # ⚠ H4(a) — THE SILENT FALSE-PASS CHANNEL, CLOSED. Both of these used to leave `ret` at 0, so a
         # table that hit a reserved opcode or ran off the end of its code returned the SAME rc as a clean
@@ -929,6 +937,8 @@ fn atom_execute_table_locked(index, ps_off, ps_size, depth) {
 # atom.c:1302 amdgpu_atom_execute_table — reset ctx, then run. Params must
 # already be in atom_ps_buf (ps_size = dword count).
 fn atom_execute_table(index, ps_size) {
+    atom_steps = 0;
+    atom_delay_us = 0;
     atom_data_block = 0;
     atom_reg_block  = 0;
     atom_fb_base    = 0;

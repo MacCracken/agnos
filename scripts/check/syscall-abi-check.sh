@@ -4,7 +4,7 @@
 # The agnos syscall ABI is written down in THREE places that must agree, and until 2026-08-05 nothing
 # compared them:
 #
-#   1. kernel/core/syscall.cyr                 — the implementation. CANONICAL.
+#   1. kernel/core/syscall.cyr + thread.cyr    — the implementation. CANONICAL.
 #   2. docs/development/agnos-userland-abi.md  — the human contract.
 #   3. cyrius lib/syscalls_x86_64_agnos.cyr    — the `SysNrAgnos` enum every ring-3 program compiles against.
 #
@@ -111,6 +111,9 @@ if not cypeer:
 ENTRY_STUB_ONLY = {44: "sched_yield", 96: "fork"}
 
 ksrc = open("kernel/core/syscall.cyr", encoding="utf-8").read().splitlines()
+# 1.58.0: syscall_handler also dispatches #117-#120 to core/thread.cyr thread_sys, whose arms have ksyscall's shape. This
+# gate read syscall.cyr alone and said "all 116 agree" over a kernel that answered 120: a second dispatcher is a second source.
+ksrc += open("kernel/core/thread.cyr", encoding="utf-8").read().splitlines()
 kernel = {}
 kname = dict(ENTRY_STUB_ONLY)
 for i, ln in enumerate(ksrc):

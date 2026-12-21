@@ -20,6 +20,164 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [1.58.0] — 2026-12-21 — ring-3 threads, appends that append, epoll on pipes and keys, and a hardening sweep
+
+Every open file in `docs/development/issues/` (operator, 2026-12-21): four, all archived with this cut, then a P(-1) hardening
+sweep of the kernel. Operator, 2026-12-21: threads make this 1.58.0, not 1.57.21. Four numbers minted, #117–#120; the next free is
+**#121**. #112–#116 are in cyrius 6.7.24, the new pin; the `syscall ABI` gate is red by design again until cyrius carries
+#117–#120. **Built, gated, NOT burned.**
+
+### Added — ring-3 threads
+
+Issue [`2026-12-21-ring-3-has-no-threads-so-a-server-answers-one-client-at-a-time`](docs/development/issues/archived/2026-12-21-ring-3-has-no-threads-so-a-server-answers-one-client-at-a-time.md)
+(thoth, hoosh). Invariants: [`docs/architecture/threads.md`](docs/architecture/threads.md). ABI § 4.12.
+
+- **`thread_create`#117**(desc, 40): a thread in the caller's address space with its own stack, entry, argument and thread pointer, and the
+  same descriptors. **`thread_exit`#118** ends one thread and wakes its joiners. **`futex`#119** waits and wakes on a user word.
+  **`thread_self`#120** answers the thread id and sets the thread pointer (FS base).
+- `exit`#0, a fault and a kill end every thread of the process. Stop and continue reach every thread.
+- **48 process and thread slots**, were 16. Slots 16–47 have their kernel stacks in a 2 MB region taken at boot.
+- One thread of a process runs in the kernel at a time, under a per-process lock that a sleeping thread gives up. A process that never
+  makes a thread never takes it.
+- `munmap`#28 refuses a range that another thread's system call is using.
+- **No program uses them yet:** cyrius's `thread_create` still runs its body inline. Filed there
+  (`2026-12-21-agnos-sys-thread-117-120-peers.md`), placed at cyrius 6.8.1.
+
+### Added — `epoll_wait` on a pipe and on the keyboard
+
+Issue [`2026-12-21-raw-keys-and-pipes-cannot-be-waited-on`](docs/development/issues/archived/2026-12-21-raw-keys-and-pipes-cannot-be-waited-on.md) (thoth).
+
+- `epoll_ctl`#20 op 3 takes either end of a pipe, and **`EP_KEYS` (0x20000)** for the raw keys `kbscan`#42 reads. An event 50 ms into a
+  5 s wait returns at 51–62 ms (KVM, `-smp 4`).
+- The console **fd** is still refused: the reader assembles its line. For lines, watch `EP_KEYS` and use the non-blocking `read`#5.
+
+### Fixed — appends, closed connections
+
+- **`AO_APPEND` appends**, on ext2, ZFS, FAT and exFAT (issue
+  [`2026-12-21-an-append-open-writes-from-the-start-of-the-file`](docs/development/issues/archived/2026-12-21-an-append-open-writes-from-the-start-of-the-file.md),
+  thoth). The bit was accepted and ignored, so an append wrote over the start of the file and answered its full count. The end is found
+  inside the write, so two writers lose nothing. On FAT and exFAT the file and the bytes added may be 4096 together; a longer file is
+  -1 at the open.
+- **A closed connection resets a peer that goes on sending** (issue
+  [`2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s`](docs/development/issues/archived/2026-12-21-a-closed-connection-keeps-taking-its-peers-bytes-for-8-s.md),
+  thoth). A close with bytes unread sends a RST in place of the FIN, and new data after a close draws one (RFC 9293 § 3.6.1). Over
+  loopback the peer's sends accepted go from 74 (8.1 s) to 1 (0.13 s), or 0 with bytes unread.
+
+### Fixed — a ring-3 program could stop the machine
+
+Each needed no privilege, and each halted or hung 1.57.20.
+
+- **An output buffer in a read-only page:** `read(fd, address_of_my_own_code, n)`. The check asked whether the page is mapped, not whether it
+  is writable. Every system call that writes a user buffer asks now (`is_user_wr_range`).
+- **A malformed executable:** a negative `e_phoff`, or an entry point that is not a canonical address. Both loaders refuse it.
+- **A stack fault or an SSE exception:** two instructions raise #SS. #SS, #NP, #TS and #XM from ring 3 ran into the kernel's halt, and x87's #MF
+  never returned. Every exception a program can raise now ends that program, with 128 + the vector as its status.
+- **A timerfd set far enough ahead** overflowed the deadline, and `epoll_wait` spun with interrupts off.
+
+A kernel fault other than #PF and #DF also halted without a word; it prints `PANIC: kernel exception vec=…` now.
+
+### Fixed — one program could reach another's memory or devices
+
+- **Freeing a shared buffer during another process's copy** let the rest of the copy land in the page's next owner: 172 fresh mappings
+  overwritten in 3 s in the test. The page is kept until the last copy ends.
+- Two `shm_create`#71 at once could return one buffer and lose 2 MB. Two `CH_MINT` at once could return one channel, two `snd_open`#64 one stream.
+- A forked process's code was writable and executable.
+- A program run in a terminal could close the terminal under its shell (`CH_CLOSE`).
+
+### Fixed — network
+
+- **`time_unix`#46 answered wrongly when several CPUs asked at once** (1,742 of 6,000 in the test, the year 2116 included). TLS checks certificate dates
+  with it. The clock chip's ports had no lock.
+- **TCP checks that a segment is the peer's:** a RST must carry the exact sequence number, an ACK for bytes never sent is dropped (the held data was
+  lost while `sock_send`#48 reported it delivered), keepalives and window probes are answered, a SYN on a live connection draws a challenge ACK
+  (RFC 5961), and the send segment is never under 48 bytes.
+- DNS and SNTP accept only the asked server's reply to the question asked; DHCP refuses impossible addresses; a ping counts only the pinged
+  host's reply; the UDP length field is honoured; ICMP errors print at most one line a second.
+
+### Fixed — events, channels, keyboard
+
+- `close`#6 of the last fd on a channel end tells the peer. It left the peer waiting, and the channel taken, until the process ended.
+- A one-shot timerfd reads ready once, not for ever.
+- A full keyboard buffer drops the new key. It dropped the old ones, so the tail of a typed line could come back as a command.
+- `spawn`#3 marked its child ready twice; with a second CPU the second store could bring back a child that had already exited.
+
+### Fixed — drivers against hostile devices and firmware tables
+
+- **USB:** a halted endpoint is recognised and recovered (the state read was off by one endpoint); a STALL no longer kills the control endpoint, and its
+  ring wraps after 255 entries; the keyboard poll no longer swallows disk completions; I/O past 2 TiB is refused instead of landing on other
+  sectors; packet sizes from descriptors are bounded; rollover no longer retypes held keys; an empty card reader no longer hides a stick.
+- **NVMe** namespaces with metadata or blocks over 4 KiB, and **4Kn SATA** disks, are refused by name. They were read wrongly.
+- virtio devices behind a PCIe root port work.
+- A malformed SSDT cannot stall the boot, and wild ACPI pointers are skipped.
+- `syscall_init` keeps the caller's `rbx` across CPUID.
+
+### Fixed — file systems against hostile and unclean disks
+
+- **A hand-made disk image could write kernel memory, or read it.** ext2 trusted the group and inode sizes in the superblock (the first create set a
+  bit in kernel memory); ZFS trusted a dnode's extra slots (128 KiB into a 16 KiB slot or a 512-byte stack buffer), a block pointer's size
+  and an embedded block's length. All are bounded, or the disk is refused or mounted read-only.
+- **A volume longer than its partition was written past its end**, into the next partition, on ext2, FAT and exFAT.
+- **ext4 journal replay** applies the newest transactions only, all of them, and across the end of the log. It could replay old data over new, stopped
+  after 64 transactions and called the log clean, and refused a transaction that wrapped.
+- **FAT and exFAT lost writes** when a child process held the file: the parent's buffer was freed, and four such exits ended all FAT and exFAT writing
+  until a reboot.
+- FAT and exFAT files are read whole; they were cut at 4096 bytes. `unlink`#30 refuses a directory there; it removed a non-empty one.
+- exFAT: files over 4 GiB keep their length on a rename, entries that cross a sector can be changed, and large directories are searched to
+  their end. FAT resolves `SUB/../X`, and replaces a file without freeing the old one first.
+
+### Changed
+
+- **cyrius 6.7.18 → 6.7.24** (32 manifests). The kernel image is about a third smaller: cyrius 6.7.20 keeps zero-initialised globals out of the file and
+  emits shorter compares and constants. The same source went from 2,774,560 to 1,884,784 B. kashi 1.3.0, rekha 1.1.2 and klug 0.3.2 have no newer tag.
+- A single-threaded process runs the same system-call path as before, plus one load.
+
+### Breaking
+
+- **A server that answers and closes while its client is still sending can lose the reply**, as on Linux and the BSDs. **Migration:** read the request to its end
+  first.
+- **-1 where a call used to succeed or halt:** an output buffer in a read-only page; a USB transfer past 2 TiB; a 4Kn SATA disk, or an NVMe namespace with
+  metadata or blocks over 4 KiB (not registered at all).
+- `open`#7 for writing on FAT or exFAT returns **-1** for a missing file without `AO_CREAT`, and `write`#1 on ext2 returns **-1** when it can take
+  nothing (0 before, so a copy loop on a full disk never ended).
+- `sigprocmask`#17's mask and `console_mode`#110 belong to the process, not the thread. Nothing changes for a process with one thread.
+- `sysinfo`#35 `procs` is the table's high-water mark, so it counts threads and can pass 16.
+
+### Added — gates
+
+- New smokes: `thread-ring3`, `ring3-harden`, `evt-hard`, `append`, `fs-hostile`, `dev-hostile`; new phases in `epoll`, `sock-owner`, `tcp-rst`, `tcp`, `icmp`,
+  `net-csum`, `dns`, `ntp`, `dhcp-opt`, `power-source` and `zfs`. `dns`, `ntp`, `rtc` and `jbd2-replay` get a row; nothing ran them. Sweep rows 89 → **99**.
+- On 1.57.20: `ring3-harden` halts the machine in its first phase, `fs-hostile` fails 27 of 49 checks, `epoll` 39, and `append` every row of the issue's
+  table. Ten mutants of the thread code were run; two pass every phase, and `threads.md` names them.
+- `syscall-abi-check.sh` reads `core/thread.cyr` too. It said "all 116 agree" over a kernel that answered 120.
+- `esp-trial-smoke` made its second kernel by overwriting the last two characters of the version, so `1.58.0` became `1.5877` and 12 checks failed. It changes
+  the last digit only.
+- `zfs-write-smoke`'s `ashift9` lane no longer asks for a flush that only some fixture builds produce; `main` still does.
+
+### Still limited
+
+- **GPU system calls have no lock between CPUs.** Filed: [`2026-12-21-gpu-syscalls-have-no-lock-between-cpus`](docs/development/issues/2026-12-21-gpu-syscalls-have-no-lock-between-cpus.md).
+  It needs the desktop machine.
+- Two threads of one process do not run system calls in parallel.
+- **On FAT and exFAT, opening a file for writing without `AO_TRUNC` or `AO_APPEND` empties it**, even when nothing is written; `touch` on an existing file does it. Such an fd cannot read or
+  seek either. Older than 1.58.0. 1.58.1 will write in place, which fixes this and
+  removes the 4096-byte limit on written files. Filed: [`2026-12-21-fat-and-exfat-open-for-writing-empties-the-file`](docs/development/issues/2026-12-21-fat-and-exfat-open-for-writing-empties-the-file.md).
+- **ext2 lets an fd opened read-only write, and ext2 and ZFS let one opened write-only read.** 1.58.1 will refuse both (operator rulings). Filed: [`2026-12-21-ext2-write-through-a-read-only-fd`](docs/development/issues/2026-12-21-ext2-write-through-a-read-only-fd.md).
+- USB disks over 2 TiB are usable up to 2 TiB (no READ CAPACITY(16)).
+
+### Closeout
+
+- **Full sweep** on this kernel **98/99** (cyrius 6.7.24, 4 workers, 3,323 s on a loaded host; row 1 KNOWN RED on the ABI gate alone). One serial retry: the
+  trial-kernel row, red in parallel on its version arithmetic (above) and **79/79** alone with that fixed. The kernel did not change. ZFS write 21/21 lanes,
+  OpenZFS 12/12.
+- `thread-ring3-smoke` **68/68** (`-smp 1` and `4`), `append-smoke` **158/158**, `fs-hostile-smoke` **49/49**, `dev-hostile-smoke` **25/25**, `epoll-smoke` **222/222**,
+  `sock-owner-smoke` **119/119**.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116; #117–#120 were filed there on 2026-12-21, placed at 6.8.1). `test.sh --all` **8/8**; aarch64
+  compiles with 0 unresolved calls.
+- An independent review of the thread code found eight defects after its tests were green. All are fixed, and five of the new checks fail on the kernel it read.
+- Not run: real hardware, and the smokes with no sweep row. `jbd2-crash-smoke` still measures nothing on this host. The locks around the GPU calls are not in this cut.
+- `build/agnos` **1,929,376 B** (−845,184; the same 1.57.20 source under cyrius 6.7.24 is 1,884,784), **700,824 B** under the image bound. Flag builds were not re-measured.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
+
 ## [1.57.20] — 2026-12-11 — repairs: large ext2 / ext4 files, directories that grow, a UDP queue, epoll's heap, kernels installed from agnos
 
 Every open file in `docs/development/issues/` (operator, 2026-12-11): five, all archived with this cut. One number minted,
@@ -137,8 +295,8 @@ op 1 is refused.
   88/89 in 2,256 s with no retry. ZFS write 21/21 lanes, OpenZFS 12/12.
 - `ext2-bigfile-smoke` **581/581** and **107/107** (`--dirs`), `esp-trial-smoke` **82/82**, `epoll-smoke` **130/130**,
   `sock-owner-smoke` **113/113**.
-- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 116, cyrius 111; #112–#115 were filed there at 1.57.18, **#116 is
-  not filed yet**). `test.sh --all` **8/8**.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 116, cyrius 111; #112–#115 were filed there at 1.57.18, #116
+  now: `cyrius/docs/development/issues/2026-12-11-agnos-sys-boot-kernel-116-peer.md`). `test.sh --all` **8/8**.
 - `ark-install-smoke` with `ark` 1.5.4 and a 31,516,806-byte package: every file holds the package's bytes, `e2fsck -fn` clean.
 - The smokes with no sweep row: six `jbd2-*`, `ext2-multichunk`, `ext2-uninit`, `ext-extent` green. `jbd2-crash-smoke` is
   VACUOUS on this host before and after this cut: its kills land before its stress loop. With later kill times 5 of 10 landed

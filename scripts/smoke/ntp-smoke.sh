@@ -10,6 +10,8 @@
 #                        (2024-01-01 00:00:00 UTC), and a +3661 s value breaks
 #                        down to 01:01:01 UTC. Validates the 1900→1970 epoch
 #                        delta + the civil-time math. LOAD-BEARING.
+#   "ntp: reply PASS"  — 1.58.0: a reply counts only from server:123, with our nonce as its Originate Timestamp, a
+#                        synchronised clock and stratum 1-15 (ntp_reply_ok).
 #
 # The live path (a real SNTP sync) is exercised via the `ntp <server>` shell
 # verb — SLIRP has no NTP server, so it's a manual / iron check, not gated here.
@@ -129,6 +131,11 @@ if grep -qa "ntp: parse PASS" "$LOG"; then
     echo "PASS: hermetic SNTP parse (NTP→Unix epoch + UTC breakdown)"; pass=$((pass + 1))
 else
     echo "FAIL: 'ntp: parse PASS' not found — SNTP parse/epoch regression"; fail=$((fail + 1))
+fi
+if grep -qa "ntp: reply PASS" "$LOG"; then
+    echo "PASS: only the asked server's reply to this request sets the clock (1.58.0: source, nonce, LI, stratum)"; pass=$((pass + 1))
+else
+    echo "FAIL: 'ntp: reply PASS' not found — a reply nobody asked for would set the clock"; fail=$((fail + 1))
 fi
 # 1.57.7 (HAR): the shared latched-invariant deny (qemu-dwell.sh SMOKE_INVARIANT_DENY).
 if grep -qaE "$SMOKE_INVARIANT_DENY" "$LOG"; then

@@ -629,7 +629,7 @@ fn test_lifecycle() {
     test_assert_eq(lc_parent_live(3, 8, 0, 5, 5, 0), 0, "T-L6 parent_live: dead parent gone", 34);
     test_assert_eq(lc_parent_live(3, 8, 2, 5, 5, 1), 0, "T-L6 parent_live: done parent gone", 34);
     test_assert_eq(proc_get_ppid(proc_count), 0 - 1, "T-L7 proc_get_ppid(proc_count) = -1", 35);
-    if (proc_count < 16) {
+    if (proc_count < PROC_MAX) {
         var tl7_f = kbd_irq_save();
         var tl7_r = proc_count;
         var tl7_c = load64(&proc_on_cpu + tl7_r * 8);

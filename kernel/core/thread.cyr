@@ -1,0 +1,632 @@
+# ═══════════════ 1.58.0 — RING-3 THREADS (docs/architecture/threads.md; ABI rows #117-#120) ═══════════════
+# Issue: docs/development/issues/archived/2026-12-21-ring-3-has-no-threads-so-a-server-answers-one-client-at-a-time.md
+#
+# A thread is one more slot of the process table that shares its LEADER's address space (proc.cyr "THREAD GROUPS": what is
+# the process's and what is the slot's). Linux's shape: every task is a task_struct, a process is the tasks with one tgid.
+#
+# THREE THINGS KEEP A KERNEL WRITTEN FOR ONE THREAD PER PROCESS CORRECT:
+#   1. THE PROCESS LOCK (tg_klock). A syscall of a multi-threaded process holds its process's lock from entry to exit and
+#      gives it up whenever it leaves the CPU (wq_sleep, a yield, a halt, a stop). So two threads never run in the kernel
+#      for one process at once, and the only place another thread can change something under a syscall is across a sleep,
+#      where every wait already re-checks its condition. Prior art: FreeBSD's Giant and Linux 2.0's big kernel lock, both
+#      dropped by the sleeper — here one per process, so processes never contend. The calls in thr_sc_lockfree take none.
+#   2. THE USER RANGES IN USE (uref). is_user_range records every range it accepts for a thread of such a process, until
+#      the syscall ends; munmap#28 REFUSES (-1) a range a sibling's syscall has recorded. So no copy, no page-table walk and
+#      no DMA started under a check can meet a page that was unmapped or reused after it. (Linux pins pages or takes the
+#      fault; this kernel copies through plain loads and stores, under locks, so it may not fault.)
+#   3. ONE DEATH (thr_end). exit#0, a fault or a signal ends the process: every thread leaves the address space at its own
+#      boundary, and the LAST one out runs the ordinary death chain (syscall.cyr proc_death) for the leader.
+# LOCK ORDER: tg_klock (sleeping, outermost) > every spinlock; uref_lock is a leaf (nothing is taken under it).
+
+const FS_BASE_MSR = 0xC0000100;
+const THR_DESC_BYTES = 40;            # thread_create#117's descriptor: entry, stack top, argument, thread pointer, tid word
+const THR_E_AGAIN = 11;               # -11: no free slot (thread_create), or the futex word is not the expected value
+const THR_E_TIMEDOUT = 110;           # -110: futex wait ran out of time
+const FUTEX_WAIT = 0;
+const FUTEX_WAKE = 1;
+const WK_FUTEX = 0x1000000000000000;  # | leader << 48 | the word's VA: a futex is private to its address space
+const WK_TGL = 0x1100000000000000;    # | leader: waiting for the process lock
+const UREF_MAX = 8;                   # ranges recorded per slot; past it the last one grows to cover the next
+
+# ── The thread pointer: ring 3's FS base ──────────────────────────────────────────────────────────────────────────────
+# Written by kstack_install, which every path to ring 3 runs. pcpu_fsbase is what this CPU last wrote, so a system with
+# no thread pointer in it pays two loads. CR4.FSGSBASE is clear: ring 3 cannot change the base itself.
+var pcpu_fsbase[4];
+fn fsbase_install(pid, fi_c) {
+    var fi_v = 0;
+    if (pid >= 0) { if (pid < PROC_MAX) { fi_v = load64(&proc_fsbase + pid * 8); } }
+    if ((fi_v | load64(&pcpu_fsbase + fi_c * 8)) == 0) { return 0; }
+    wrmsr(FS_BASE_MSR, fi_v);
+    store64(&pcpu_fsbase + fi_c * 8, fi_v);
+    return 0;
+}
+
+# ── The process lock ──────────────────────────────────────────────────────────────────────────────────────────────────
+# tg_klock_w: 0 nobody waits · 1 somebody does: free the lock and wake them, the first to try gets it · 2 a waiter was woken
+# and lost the race: HAND the lock to the longest waiter (Linux MUTEX_FLAG_HANDOFF). Without 2, a thread that does nothing
+# but system calls takes the lock back every time before the one it woke has run, and shuts its siblings out for good.
+fn tg_klock_try(l, me) { return atomic_cas64(&tg_klock + l * 8, 0, me + 1); }
+# Give it up if slot `me` holds it. 1 = it did (the caller takes it back with tg_klock_retake), 0 = it did not.
+fn tg_klock_drop(me) {
+    if (thr_groups == 0) { return 0; }
+    if (me < 0) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
+    var kd_l = proc_tg(me);
+    if (load64(&tg_klock + kd_l * 8) != me + 1) { return 0; }
+    if (load64(&tg_klock_w + kd_l * 8) == 2) { if (tg_klock_hand(kd_l) == 1) { return 1; } }
+    store64(&tg_klock + kd_l * 8, 0);
+    arch_mfence();                                      # the free word is visible before the waiter flag is read (Dekker)
+    if (load64(&tg_klock_w + kd_l * 8) != 0) {
+        store64(&tg_klock_w + kd_l * 8, 0);
+        wq_wake(WK_TGL | kd_l);
+    }
+    return 1;
+}
+# Pass the lock, still held, to the waiter that armed first. 0 = none is asleep (the caller frees it as usual). The flag goes
+# back to 1: others may be waiting, and one more empty wake costs a scan.
+fn tg_klock_hand(l) {
+    var kh_f = kbd_irq_save();
+    sched_spin_lock();
+    var kh_b = 0 - 1;
+    var kh_s = 0x7FFFFFFFFFFFFFFF;
+    var kh_i = 0;
+    while (kh_i < proc_count) {
+        if (load64(&proc_wait_key + kh_i * 8) == (WK_TGL | l)) {
+            if (lc_st(kh_i) == 6) {
+                if (load64(&proc_wait_seq + kh_i * 8) < kh_s) { kh_s = load64(&proc_wait_seq + kh_i * 8); kh_b = kh_i; }
+            }
+        }
+        kh_i = kh_i + 1;
+    }
+    if (kh_b >= 0) {
+        store64(&tg_klock_w + l * 8, 1);
+        store64(&tg_klock + l * 8, kh_b + 1);
+        wq_wake_one_locked(kh_b, 1);
+    }
+    sched_spin_unlock();
+    if (kh_b >= 0) { sched_kick_mask(1 << kh_b, 0); }
+    kbd_irq_restore(kh_f);
+    if (kh_b < 0) { return 0; }
+    return 1;
+}
+# Take it. may_die = 1 (syscall entry): a pending kill or an aborted wait gives up, 0. may_die = 0 (after a sleep, where
+# the caller's code expects the lock): never gives up; a pending signal only means the wait cannot arm, so it yields.
+# The holder is running on another CPU or READY, and never waits for us: it drops the lock before every sleep. A waiter that
+# gives up may have been handed the lock already: thr_sc_exit drops whatever its slot holds.
+fn tg_klock_wait(me, may_die) {
+    var kw_l = proc_tg(me);
+    var kw_lost = 0;                                    # 1 = woken once and beaten to it: ask to be handed the lock
+    while (1 == 1) {
+        if (load64(&tg_klock + kw_l * 8) == me + 1) { return 1; }            # handed over
+        if (tg_klock_try(kw_l, me) == 1) { return 1; }
+        if (may_die == 1) { if (lc_kp(me) != 0) { return 0; } }
+        var kw_a = wq_arm(WK_TGL | kw_l, 0);
+        if (kw_a == 0) {
+            # ⛔ THE FLAG AFTER THE ARM. The dropper clears it and THEN looks for waiters: set before the arm, it could be
+            # cleared by a scan that did not find us yet, and the next holder's drop would wake nobody.
+            store64(&tg_klock_w + kw_l * 8, 1 + kw_lost);
+            arch_mfence();
+            var kw_v = load64(&tg_klock + kw_l * 8);
+            if (kw_v == 0 || kw_v == me + 1) { wq_cancel(); }
+            else { wq_sleep_raw(); kw_lost = 1; }
+        } else {
+            if (kw_a == 1 && may_die == 1) { if (wq_signal_point() == 1) { return 0; } }
+            else { if (sched_yield_or_halt(1, 0 - 1) == 0) { tlb_service_self(); } }   # nothing else READY: park for one interrupt, not a spin at IF=0
+        }
+    }
+    return 0;
+}
+fn tg_klock_retake(me) {
+    if (lc_st(me) == 0) { return 0; }                   # retired while it slept: it leaves at its next switch
+    return tg_klock_wait(me, 0);
+}
+
+# The syscalls that touch nothing the threads of a process share, so they never wait for a sibling's syscall: exit#0 (its
+# death is thr_end's own protocol), getpid#2, pause#14, uptime_ms#40, sleep_ms#41, sched_yield#44, getrandom#45,
+# time_unix#46, uptime_us#95, sched_yield_to#108 and the four thread calls. fork#96 is NOT one: it copies the space.
+fn thr_sc_lockfree(num) {
+    if (num >= 117) { return 1; }
+    if (num == 0 || num == 2 || num == 14) { return 1; }
+    if (num == 40 || num == 41 || num == 44 || num == 45 || num == 46) { return 1; }
+    if (num == 95 || num == 108) { return 1; }
+    return 0;
+}
+# syscall_handler's entry step, called only while some process is multi-threaded. 1 = the lock is held, 0 = none needed,
+# -1 = a kill came while waiting (skip the call; B1 ends the thread).
+fn thr_sc_enter(me, num) {
+    if (me < 0) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
+    store64(&uref_n + me * 8, 0);
+    if (tg_is_multi(proc_tg(me)) == 0) { return 0; }
+    if (thr_sc_lockfree(num) == 1) { return 0; }
+    if (tg_klock_wait(me, 1) == 0) { return 0 - 1; }
+    return 1;
+}
+fn thr_sc_exit(me) {
+    if (me < 0) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
+    store64(&uref_n + me * 8, 0);
+    tg_klock_drop(me);
+    return 0;
+}
+
+# ── The user ranges a thread's syscall is using ───────────────────────────────────────────────────────────────────────
+var uref_lo[PROC_MAX * 8];            # [slot * UREF_MAX + i], half-open
+var uref_hi[PROC_MAX * 8];
+var uref_lock = 0;                    # a leaf spinlock, IF=0 and preempt-disabled while held
+fn uref_take() {
+    var ut_f = kbd_irq_save();
+    preempt_disable();
+    while (atomic_cas64(&uref_lock, 0, 1) == 0) {
+        tlb_service_self();                             # IF=0 here: still answer a peer's shootdown
+        asm { 0xF3; 0x90; }                             # pause — no inputs, no outputs
+    }
+    return ut_f;
+}
+fn uref_give(f) {
+    store64(&uref_lock, 0);
+    preempt_enable();
+    kbd_irq_restore(f);
+    return 0;
+}
+fn uref_add_locked(me, lo, hi) {
+    var ua_n = load64(&uref_n + me * 8);
+    var ua_i = 0;
+    while (ua_i < ua_n) {
+        var ua_c = (me * UREF_MAX + ua_i) * 8;
+        if (lo <= load64(&uref_hi + ua_c) && hi >= load64(&uref_lo + ua_c)) {      # touches or overlaps: grow it
+            if (lo < load64(&uref_lo + ua_c)) { store64(&uref_lo + ua_c, lo); }
+            if (hi > load64(&uref_hi + ua_c)) { store64(&uref_hi + ua_c, hi); }
+            return 0;
+        }
+        ua_i = ua_i + 1;
+    }
+    if (ua_n >= UREF_MAX) {                                                         # full: the last one covers both
+        var ua_z = (me * UREF_MAX + UREF_MAX - 1) * 8;
+        if (lo < load64(&uref_lo + ua_z)) { store64(&uref_lo + ua_z, lo); }
+        if (hi > load64(&uref_hi + ua_z)) { store64(&uref_hi + ua_z, hi); }
+        return 0;
+    }
+    store64(&uref_lo + (me * UREF_MAX + ua_n) * 8, lo);
+    store64(&uref_hi + (me * UREF_MAX + ua_n) * 8, hi);
+    store64(&uref_n + me * 8, ua_n + 1);
+    return 0;
+}
+# is_user_range's last step while some process is multi-threaded: check and record in one hold, against thr_munmap's
+# check and unmap in one hold.
+fn uref_check(cr3, ptr, len, wr) {
+    var uc_me = proc_current_get();
+    if (uc_me < 0 || uc_me >= PROC_MAX) { return user_range_walk(cr3, ptr, len, wr); }
+    if (tg_is_multi(proc_tg(uc_me)) == 0) { return user_range_walk(cr3, ptr, len, wr); }
+    var uc_f = uref_take();
+    var uc_r = user_range_walk(cr3, ptr, len, wr);
+    if (uc_r == 1) { if (len > 0) { uref_add_locked(uc_me, ptr, ptr + len); } }
+    uref_give(uc_f);
+    return uc_r;
+}
+# 1 = a syscall of another thread of the caller's process is using part of [lo, hi). uref_lock held.
+fn uref_busy_locked(me, lo, hi) {
+    var ub_l = proc_tg(me);
+    var ub_s = 0;
+    while (ub_s < proc_count) {
+        if (ub_s != me) {
+            if (tg_member_live(ub_s, ub_l) == 1) {
+                var ub_n = load64(&uref_n + ub_s * 8);
+                var ub_i = 0;
+                while (ub_i < ub_n) {
+                    var ub_c = (ub_s * UREF_MAX + ub_i) * 8;
+                    if (lo < load64(&uref_hi + ub_c) && hi > load64(&uref_lo + ub_c)) { return 1; }
+                    ub_i = ub_i + 1;
+                }
+            }
+        }
+        ub_s = ub_s + 1;
+    }
+    return 0;
+}
+# The CPUs running another thread of leader l's process (this CPU excluded: the shootdown flushes it anyway).
+fn tg_cpu_mask(l) {
+    var gm_me = pcpu_cpu();
+    var gm_m = 0;
+    var gm_c = 0;
+    while (gm_c < 4) {
+        if (gm_c != gm_me) {
+            if (proc_tg(load64(&pcpu_curproc + gm_c * 8)) == l) { gm_m = gm_m | (1 << gm_c); }
+        }
+        gm_c = gm_c + 1;
+    }
+    return gm_m;
+}
+# munmap#28 for a multi-threaded process (sys_munmap validated the range and holds the process lock). The single-threaded
+# path frees each page right after a local invlpg; here another CPU may hold the translation, so: (1) under uref_lock,
+# refuse if a sibling's syscall uses the range, else make every entry NOT PRESENT, keeping its frame in the entry (bit 9
+# marks it ours); (2) flush the CPUs running a sibling; (3) only then free the frames. A CPU that starts running a sibling
+# after (1) loads CR3 after it, so it never sees the old entry (tlb_shootdown_mask's CR3 reload orders (1) before the
+# read of pcpu_curproc).
+const PDE_UNMAPPING = 0x200;
+fn thr_pde_ptr(cr3, va) {
+    var tp_p4 = load64(pmm_kva_for_access(cr3) + ((va >> 39) & 0x1FF) * 8);
+    if ((tp_p4 & 5) != 5) { return 0; }
+    var tp_p3 = load64(pmm_kva_for_access(tp_p4 & 0xFFFFFFFFF000) + ((va >> 30) & 0x1FF) * 8);
+    if ((tp_p3 & 5) != 5) { return 0; }
+    if ((tp_p3 & 0x80) != 0) { return 0; }
+    return pmm_kva_for_access(tp_p3 & 0xFFFFFFFFF000) + ((va >> 21) & 0x1FF) * 8;
+}
+fn thr_munmap(cr3, addr, len, npages) {
+    if (addr >= 0x2000000000) { if (addr + len > HIMMAP_CEILING) { return 0 - 1; } }
+    else {
+        if (addr < 0x10000000) { return 0 - 1; }
+        if (addr + len > 0x3FA00000) { return 0 - 1; }
+    }
+    var tm_me = proc_current_get();
+    var tm_l = proc_tg(tm_me);
+    var tm_u = 0;                                       # the KPTI user page directory (the low GB only), or 0
+    if (addr < 0x40000000) {
+        var tm_k = ptw_pd_kva(cr3);
+        if (tm_k != 0) { if (load64(tm_k + 511 * 8) != 0) { tm_u = ptw_pd_kva(load64(tm_k + 511 * 8)); } }
+    }
+    var tm_f = uref_take();
+    if (uref_busy_locked(tm_me, addr, addr + len) == 1) { uref_give(tm_f); return 0 - 1; }
+    var tm_n = 0;
+    var tm_i = 0;
+    while (tm_i < npages) {
+        var tm_p = thr_pde_ptr(cr3, addr + tm_i * 0x200000);
+        if (tm_p != 0) {
+            var tm_e = load64(tm_p);
+            if ((tm_e & 5) == 5) {
+                if (tm_u != 0) { store64(tm_u + (((addr + tm_i * 0x200000) >> 21) & 0x1FF) * 8, 0); }   # its twin (proc_unmap_page's rule)
+                store64(tm_p, (tm_e & 0x000FFFFFFFE00000) | PDE_UNMAPPING);
+                tm_n = tm_n + 1;
+            }
+        }
+        tm_i = tm_i + 1;
+    }
+    uref_give(tm_f);
+    if (tm_n == 0) { return 0; }                        # nothing was mapped: idempotent, like the other path
+    tlb_shootdown_mask(tg_cpu_mask(tm_l));
+    tm_i = 0;
+    while (tm_i < npages) {
+        var tm_q = thr_pde_ptr(cr3, addr + tm_i * 0x200000);
+        if (tm_q != 0) {
+            var tm_g = load64(tm_q);
+            if ((tm_g & (PDE_UNMAPPING | 1)) == PDE_UNMAPPING) {
+                store64(tm_q, 0);
+                pmm_free_2mb(tm_g & 0x000FFFFFFFE00000);
+            }
+        }
+        tm_i = tm_i + 1;
+    }
+    # The VA cursors, as sys_munmap rewinds them: a full unmap of the most recent map.
+    if (addr >= 0x2000000000) {
+        if (addr + len == load64(&proc_himmap_next + tm_l * 8)) { store64(&proc_himmap_next + tm_l * 8, addr); }
+    } else {
+        if (tm_n == npages) {
+            mmap_spin_lock();
+            if (addr + len == mmap_next_vaddr) { mmap_next_vaddr = addr; }
+            mmap_spin_unlock();
+        }
+    }
+    return 0;
+}
+
+# ── thread_create#117(desc, 40) ───────────────────────────────────────────────────────────────────────────────────────
+# desc: +0 entry · +8 stack top · +16 argument (the entry's first parameter, rdi) · +24 thread pointer (FS base; 0 = none)
+# · +32 the tid word, a u32 the kernel sets to the new tid and, when the thread ends by thread_exit#118, clears and wakes
+# (futex#119; Linux CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID: join waits for it to read 0); 0 = none.
+# The new tid (>= 1) · -1 a bad descriptor, or the process is ending · -11 no free slot.
+# The thread starts at `entry` with rsp = the stack top exactly, rdi = the argument and every other register 0. It has no
+# return address: it must end in thread_exit#118 (or exit#0, which ends the process).
+fn thread_create_sys(ud, ulen) {
+    var tc_d[40];                                       # function-local: 40 BYTES
+    if (sched_active != 1) { return 0 - 1; }
+    if (ulen != THR_DESC_BYTES) { return 0 - 1; }
+    if (is_user_range(ud, THR_DESC_BYTES) == 0) { return 0 - 1; }
+    var tc_i = 0;
+    while (tc_i < THR_DESC_BYTES) { store64(&tc_d + tc_i, load64(ud + tc_i)); tc_i = tc_i + 8; }   # read ONCE, then checked
+    var tc_ip = load64(&tc_d);
+    var tc_sp = load64(&tc_d + 8);
+    var tc_fs = load64(&tc_d + 24);
+    var tc_ct = load64(&tc_d + 32);
+    if (is_user_ptr(tc_ip) == 0) { return 0 - 1; }
+    if ((tc_sp & 7) != 0) { return 0 - 1; }
+    if (is_user_wr_range(tc_sp - 8, 8) == 0) { return 0 - 1; }
+    if (thr_fsbase_ok(tc_fs) == 0) { return 0 - 1; }
+    if (tc_ct != 0) {
+        if ((tc_ct & 3) != 0) { return 0 - 1; }
+        if (is_user_wr_range(tc_ct, 4) == 0) { return 0 - 1; }
+    }
+    var tc_me = proc_current_get();
+    var tc_l = proc_tg(tc_me);
+    if (proc_is_user(tc_me) == 0) { return 0 - 1; }
+    var tc_t = proc_alloc_slot();
+    if (tc_t < 0) { return 0 - THR_E_AGAIN; }
+    var tc_p = &proc_table + tc_t * 176;
+    store64(tc_p, tc_t);
+    store64(tc_p + 16, tc_sp);
+    store64(tc_p + 24, tc_ip);
+    memset(tc_p + 32, 0, 128);
+    store64(tc_p + 72, load64(&tc_d + 16));             # rdi (sched.cyr's REVERSED-LABEL SLOT MAP: p+72 -> rdi)
+    store64(tc_p + 152, 0x200);                         # RFLAGS: IF
+    store64(tc_p + 160, proc_get_cr3(tc_me));
+    store64(tc_p + 168, 0);
+    proc_set_ring3(tc_t);
+    store64(&proc_fsbase + tc_t * 8, tc_fs);
+    store64(&thr_ctid + tc_t * 8, tc_ct);
+    memcpy(proc_name_ptr(tc_t), proc_name_ptr(tc_l), 32);
+    if (tc_ct != 0) { store32(tc_ct, tc_t); }           # before it can run: the creator and the thread both read a tid
+    # JOIN THE GROUP AND BECOME READY IN ONE HOLD, so a kill, a stop or an exit of the process either came first (refused,
+    # or born with the stop pending) or finds the new thread in the group.
+    var tc_f = kbd_irq_save();
+    sched_spin_lock();
+    if ((lc_kp(tc_me) | load64(&tg_end + tc_l * 8)) != 0) {
+        sched_spin_unlock();
+        kbd_irq_restore(tc_f);
+        proc_slot_release_unborn(tc_t);
+        return 0 - 1;
+    }
+    store64(&proc_tgl + tc_t * 8, tc_l + 1);
+    store64(&thr_live + tc_l * 8, load64(&thr_live + tc_l * 8) + 1);
+    if (tg_is_multi(tc_l) == 0) { store64(&tg_multi + tc_l * 8, 1); atomic_add64(&thr_groups, 1); }
+    lc_sp_set(tc_t, lc_sp(tc_me));
+    lc_st_set(tc_t, 1);
+    sched_spin_unlock();
+    kbd_irq_restore(tc_f);
+    sched_kick_mask(1 << tc_t, 0);
+    return tc_t;
+}
+fn thr_fsbase_ok(v) {
+    if (v < 0) { return 0; }
+    if (v >= HIMMAP_CEILING) { return 0; }              # a user VA: canonical, so the wrmsr cannot fault
+    return 1;
+}
+
+# ── thread_exit#118 ───────────────────────────────────────────────────────────────────────────────────────────────────
+# Ends the CALLING thread and never returns. The last thread's exit ends the process with status 0.
+fn thread_exit_sys() {
+    var tx_me = proc_current_get();
+    var tx_l = proc_tg(tx_me);
+    if (tg_is_multi(tx_l) == 0) { return proc_exit_current(0, 0); }
+    var tx_c = load64(&thr_ctid + tx_me * 8);
+    if (tx_c != 0) {
+        store64(&thr_ctid + tx_me * 8, 0);
+        # Checked again: it may have been unmapped since create. The check, the store and the END of this syscall's claim on user
+        # memory are one uref_lock hold: a joiner on another CPU that sees the 0 may free the stack at once, and munmap#28
+        # must not find this thread still using it.
+        var tx_f = uref_take();
+        var tx_ok = user_range_walk(user_access_cr3(), tx_c, 4, 1);
+        if (tx_ok == 1) { store32(tx_c, 0); }
+        store64(&uref_n + tx_me * 8, 0);
+        uref_give(tx_f);
+        if (tx_ok == 1) { wq_wake(futex_key(tx_l, tx_c)); }   # every joiner. This thread touches no user memory from here on
+    }
+    thr_end(tx_me, 0, 0, VIA_NONE, 0);
+    sched_exit_tail();
+    return 0;                                           # unreachable
+}
+
+# ── The group death ───────────────────────────────────────────────────────────────────────────────────────────────────
+# THE ONE ENTRY of every death (exit#0, a fault, a kill at any boundary): the whole process ends.
+fn proc_end(slot, code, sig, via) {
+    if (tg_is_multi(proc_tg(slot)) == 0) { return proc_death(slot, code, sig, via); }
+    return thr_end(slot, code, sig, via, 1);
+}
+# The first death's status is the process's. sched_lock held.
+fn tg_end_mark_locked(l, code, sig) {
+    if (load64(&tg_end + l * 8) != 0) { return 0; }
+    store64(&tg_end + l * 8, 1);
+    store64(&tg_end_code + l * 8, code);
+    store64(&tg_end_sig + l * 8, sig);
+    return 1;
+}
+# What a slot owns by itself. (Everything keyed by the process waits for proc_death.)
+fn thr_slot_release(slot) {
+    kbd_line_release_slot(slot, 0);
+    spawn_arms_clear(slot);
+    lim_arm_clear(slot);
+    store64(&uref_n + slot * 8, 0);
+    icmp_slot_clear(slot);
+    atomic_and64(&ep_waiters, 0 - 1 - (1 << slot));
+    var sr_c = pcpu_cpu();
+    if (load64(&fpu_owner + sr_c * 8) == slot) { store64(&fpu_owner + sr_c * 8, 0 - 1); }
+    return 0;
+}
+# Slot `slot` of a multi-threaded process ends; group = 1: and so does the process. Called by the slot itself (exit#0,
+# thread_exit#118, B1, a fault, its own tick) or by a killer that CLAIMED it (off every CPU, saved from ring 3).
+# ORDER (docs/architecture/threads.md "The group death"): (1) every other thread is marked with the same kill, blocked ones
+# are interrupted; (2) this slot leaves the address space — its CPU is on 0x1000 before the count drops, so when the last
+# one has gone no CPU can have the shared CR3 (INV-11's rule for a group); (3) it is counted out under sched_lock. The last
+# one runs proc_death for the LEADER, whose slot has waited DYING (4: not runnable, not reusable, not a zombie to its
+# parent) since its own thread ended; proc_death is pid-keyed tables, and a claimer already runs it for another process.
+# Runs in the contexts proc_death runs in (a syscall, a fault handler, the timer tick on a CPL3 frame): no wait.
+fn thr_end(slot, code, sig, via, group) {
+    var te_lm[32];                                      # function-local: 32 BYTES (lm_zero)
+    var te_l = proc_tg(slot);
+    var te_me = proc_current_get();
+    lm_zero(&te_lm);
+    var te_f = kbd_irq_save();                          # IF=0 to the end: no tick may see this slot half out
+    if (group == 1) {
+        sched_spin_lock();
+        if (tg_end_mark_locked(te_l, code, sig) == 1) {
+            var te_i = 0;
+            while (te_i < proc_count) {
+                if (te_i != slot) { if (tg_member_live(te_i, te_l) == 1) { proc_kill_one_locked(te_i, SIG_KILL, &te_lm); } }
+                te_i = te_i + 1;
+            }
+        }
+        sched_spin_unlock();
+        lifecycle_after_unlock(&te_lm);                 # the CLAIMED ones are counted out here, never as the last: we still stand
+    }
+    thr_slot_release(slot);
+    if (slot != te_l) { proc_set_cr3(slot, 0x1000); }   # the leader's cell keeps the address space for its reaper
+    if (slot == te_me) {
+        tg_klock_drop(slot);
+        cr3_load(0x1000);
+    }
+    sched_spin_lock();
+    store64(&thr_gone + slot * 8, 1);
+    var te_n = load64(&thr_live + te_l * 8) - 1;
+    store64(&thr_live + te_l * 8, te_n);
+    if (te_n > 0) {
+        if (slot == te_l) { lc_st_set(slot, 4); }       # DYING until the last thread runs its death
+        else { thr_slot_free_locked(slot); }
+    }
+    sched_spin_unlock();
+    if (te_n == 0) {
+        if (load64(&tg_end + te_l * 8) != 0) {
+            code = load64(&tg_end_code + te_l * 8);
+            sig = load64(&tg_end_sig + te_l * 8);
+        }
+        atomic_add64(&thr_groups, 0 - 1);
+        proc_death(te_l, code, sig, via);
+        if (slot != te_l) {
+            sched_spin_lock();
+            thr_slot_free_locked(slot);
+            sched_spin_unlock();
+        }
+    }
+    kbd_irq_restore(te_f);
+    return 0;
+}
+# A thread's slot is free (ppid 0, state 0) as soon as its CPU has left it: proc_slot_reusable waits for on_cpu == -1.
+fn thr_slot_free_locked(slot) {
+    store64(&proc_tgl + slot * 8, 0);
+    store64(&proc_kill_pending + slot * 8, 0);
+    lc_sp_set(slot, 0);
+    lc_st_set(slot, 0);
+    return 0;
+}
+
+# ── futex#119(uaddr, op, val, a4 = timeout ms) ────────────────────────────────────────────────────────────────────────
+# op 0 WAIT: if the u32 at uaddr is `val`, sleep until a WAKE of it. 0 woken (re-check the word: a wake may be spurious) ·
+#            -11 the word was not val · -110 the timeout ran out · -1 a bad address / operation, or this caller cannot sleep.
+#            timeout < 0 = none, 0 = check only.
+# op 1 WAKE: up to `val` of its waiters, the longest-waiting first; the number woken.
+# LOST WAKE-UPS: the waiter publishes BLOCKED under sched_lock and only then reads the word; a waker changes the word and
+# only then takes sched_lock to look for waiters. Whichever takes the lock second sees the other's store (Linux
+# futex_wait_setup / futex_wake order it the same way under the hash-bucket lock).
+fn futex_key(l, ua) { return WK_FUTEX | (l << 48) | (ua & 0xFFFFFFFFFFFF); }
+fn futex_sys(ua, op, val, tmo) {
+    if ((ua & 3) != 0) { return 0 - 1; }
+    if (is_user_range(ua, 4) == 0) { return 0 - 1; }
+    var fx_key = futex_key(proc_self(), ua);
+    if (op == FUTEX_WAKE) {
+        if (val <= 0) { return 0; }
+        return wq_wake_n(fx_key, val);
+    }
+    if (op != FUTEX_WAIT) { return 0 - 1; }
+    var fx_v = val & 0xFFFFFFFF;
+    if ((load32(ua) & 0xFFFFFFFF) != fx_v) { return 0 - THR_E_AGAIN; }
+    if (tmo == 0) { return 0 - THR_E_TIMEDOUT; }
+    if (wq_can_block() == 0) { return 0 - 1; }
+    var fx_dl = 0;
+    if (tmo > 0) {
+        if (tmo > EP_TMO_MAX_MS) { tmo = EP_TMO_MAX_MS; }
+        fx_dl = wq_deadline_after_us(tmo * 1000);
+    }
+    while (1 == 1) {
+        var fx_a = wq_arm(fx_key, fx_dl);
+        if (fx_a == 2) { return 0 - 1; }
+        if (fx_a == 1) {
+            if (wq_signal_point() == 1) { return 0 - 1; }                 # a kill: B1 ends the thread
+        } else {
+            if ((load32(ua) & 0xFFFFFFFF) != fx_v) {                      # THE RE-CHECK after the arm
+                if (wq_cancel() == WR_EVENT) { return 0; }                # a wake landed too: it was ours
+                return 0 - THR_E_AGAIN;
+            }
+            var fx_w = wq_sleep();
+            if (fx_w == WR_TIMEOUT) { return 0 - THR_E_TIMEDOUT; }
+            if (fx_w != WR_SIGNAL) { return 0; }
+            if (wq_signal_point() == 1) { return 0 - 1; }                 # stopped and continued: wait on, same deadline
+        }
+        if ((load32(ua) & 0xFFFFFFFF) != fx_v) { return 0 - THR_E_AGAIN; }
+        if (fx_dl != 0) { if (sched_clock_us() >= fx_dl) { return 0 - THR_E_TIMEDOUT; } }
+    }
+    return 0 - 1;
+}
+# Wake at most n procs BLOCKED on exactly `key`, in the order they armed (proc_wait_seq). Lock, IRQ-save and kick rules
+# as wq_wake_m (sched.cyr).
+fn wq_wake_n(key, n) {
+    var wn_f = kbd_irq_save();
+    sched_spin_lock();
+    var wn_c = 0;
+    var wn_m = 0;
+    while (wn_c < n) {
+        var wn_b = 0 - 1;
+        var wn_s = 0x7FFFFFFFFFFFFFFF;
+        var wn_i = 0;
+        while (wn_i < proc_count) {
+            if (load64(&proc_wait_key + wn_i * 8) == key) {
+                if (load64(&proc_table + wn_i * 176 + 8) == 6) {
+                    if (load64(&proc_wait_seq + wn_i * 8) < wn_s) { wn_s = load64(&proc_wait_seq + wn_i * 8); wn_b = wn_i; }
+                }
+            }
+            wn_i = wn_i + 1;
+        }
+        if (wn_b < 0) { break; }
+        wq_wake_one_locked(wn_b, 1);                    # WR_EVENT
+        wn_m = wn_m | (1 << wn_b);
+        wn_c = wn_c + 1;
+    }
+    sched_spin_unlock();
+    sched_kick_mask(wn_m, 0);
+    kbd_irq_restore(wn_f);
+    return wn_c;
+}
+# An epoll_ctl#20 op 3 changed a watch list: every sibling asleep in epoll_wait#21 scans again (its wait key named the old
+# list). Sibling threads only — a single-threaded process cannot be asleep there while it calls epoll_ctl.
+fn ep_wake_group() {
+    if (thr_groups == 0) { return 0; }
+    var eg_me = proc_current_get();
+    var eg_l = proc_tg(eg_me);
+    if (tg_is_multi(eg_l) == 0) { return 0; }
+    var eg_f = kbd_irq_save();
+    sched_spin_lock();
+    var eg_m = 0;
+    var eg_i = 0;
+    while (eg_i < proc_count) {
+        if (eg_i != eg_me) {
+            if (tg_member_live(eg_i, eg_l) == 1) {
+                if (lc_st(eg_i) == 6) {
+                    if ((load64(&proc_wait_key + eg_i * 8) & 0xFF00000000000000) == WK_EPOLL) {
+                        wq_wake_one_locked(eg_i, 1);
+                        eg_m = eg_m | (1 << eg_i);
+                    }
+                }
+            }
+        }
+        eg_i = eg_i + 1;
+    }
+    sched_spin_unlock();
+    sched_kick_mask(eg_m, 0);
+    kbd_irq_restore(eg_f);
+    return 0;
+}
+
+# ── thread_self#120(op, val) ──────────────────────────────────────────────────────────────────────────────────────────
+# op 0: the caller's thread id (the first thread's is the pid) · op 1: set the caller's thread pointer to val, 0 / -1 (Linux
+# arch_prctl ARCH_SET_FS; the first thread has none until it asks) · op 2: read it.
+fn thread_self_sys(op, val) {
+    var ts_me = proc_current_get();
+    if (op == 0) { return ts_me; }
+    if (op == 1) {
+        if (thr_fsbase_ok(val) == 0) { return 0 - 1; }
+        if (proc_is_user(ts_me) == 0) { return 0 - 1; }
+        var ts_f = kbd_irq_save();                      # the cell and this CPU's register change together
+        store64(&proc_fsbase + ts_me * 8, val);
+        fsbase_install(ts_me, pcpu_cpu());
+        kbd_irq_restore(ts_f);
+        return 0;
+    }
+    if (op == 2) { return load64(&proc_fsbase + ts_me * 8); }
+    return 0 - 1;
+}
+
+# Dispatched from syscall_handler (as #96 is), not from ksyscall: the four calls need no process lock, and ksyscall is at
+# the compiler's jump-target cap.
+fn thread_sys(num, a1, a2, a3, a4) {
+    if (num == 117) { return thread_create_sys(a1, a2); }      # thread_create(desc, len)
+    if (num == 118) { return thread_exit_sys(); }              # thread_exit()
+    if (num == 119) { return futex_sys(a1, a2, a3, a4); }      # futex(uaddr, op, val, timeout_ms)
+    if (num == 120) { return thread_self_sys(a1, a2); }        # thread_self(op, val)
+    return 0 - 1;
+}

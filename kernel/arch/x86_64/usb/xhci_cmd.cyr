@@ -267,9 +267,8 @@ fn xhci_cmd_wait(cmd_trb_phys) {
                 # ⛔ The comment here used to read "Phase 3 consumes and discards; later phases will
                 # route" — a false comment that made the omission look intentional and survived a
                 # re-derivation that was explicitly hunting this pattern. There is no later phase.
-                if (evt_type == XHCI_TRB_TRANSFER_EVENT) {
-                    hid_reclaim_event((evt_dw3 >> 24) & 0xFF, (evt_dw3 >> 16) & 0x1F);
-                }
+                # 1.58.0: served, not only handed back - this waiter holds the ring, so the report is folded.
+                if (hid_take_events(evt_dw3) == 1) { wait = wait + 1; continue; }
                 xhci_evt_ring_idx = xhci_evt_ring_idx + 1;
                 if (xhci_evt_ring_idx == XHCI_EVT_RING_SEGMENT_SIZE) {
                     xhci_evt_ring_idx = 0;
@@ -301,9 +300,12 @@ fn xhci_cmd_wait(cmd_trb_phys) {
 # Combined submit + wait — the only entry point Phase 3 callers should
 # use. Returns 1 on Success ccode, 0 on any failure path.
 fn xhci_cmd_issue(p_lo, p_hi, status, ctrl_partial) {
+    xhci_evt_own();                      # 1.58.0: the event ring is ours from before the doorbell to the completion
     var trb_phys = xhci_cmd_submit(p_lo, p_hi, status, ctrl_partial);
-    if (trb_phys == 0) { return 0; }
-    return xhci_cmd_wait(trb_phys);
+    var ci_ok = 0;
+    if (trb_phys != 0) { ci_ok = xhci_cmd_wait(trb_phys); }
+    xhci_evt_disown();
+    return ci_ok;
 }
 
 # === Phase 2.6 — EP recovery commands (xHCI 1.2 §4.6.8 / §4.6.9 / §4.6.10) =

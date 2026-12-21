@@ -41,6 +41,9 @@ fn wq_wake(k) { return 0; }
 fn pipe_spin_lock() { return 0; }
 fn pipe_spin_unlock() { return 0; }
 fn wq_wake_m(k, m) { return 0; }
+fn ep_pipe_bit(b) { return 0; }                 # 1.58.0: vfs.cyr's pipe wakes for epoll_wait#21 (sched.cyr), x86-only
+fn ep_wake_pipe(b) { return 0; }
+fn chan_slot_close(b) { return 0; }             # 1.58.0: vfs_close_inner on a #97 fd (syscall.cyr; no channels here)
 
 # Context switch stubs (x86-specific register save/restore)
 fn proc_save_context(pid, isr_rsp) { return 0; }
@@ -99,6 +102,7 @@ fn pci_scan() { return 0; }
 fn pci_find(v, d) { return 0 - 1; }
 fn pci_write32(a, b, c, d, e) { return 0; }
 fn pci_enable_bus_master(s) { return 0; }
+fn pci_enable_bus_master_idx(i) { return 0; }
 fn virtio_net_init() { return 0 - 1; }
 fn net_init(a, b, c) { return 0; }
 fn ip4(a, b, c, d) { return 0; }
@@ -238,10 +242,20 @@ var fatfs_root_entry_count = 0;
 fn fatfs_init() { return 0 - 1; }
 fn fatfs_ls() { return 0; }
 fn fatfs_open(a, b) { return 0 - 1; }
+# 1.58.0 — vfs.cyr's FAT / exFAT append and read fds
+fn fatfs_lookup_file(name, namelen, result) { return 0 - 1; }
+fn fatfs_rd_entry(sec, slot, ident, result) { return 0 - 1; }
+fn fatfs_read_at(first, off, buf, count) { return 0 - 1; }
+var exfat_set_vdl = 0;
+fn exfat_lookup_file(name, namelen, result) { return 0 - 1; }
+fn exfat_rd_entry(sec, slot, ident, result) { return 0 - 1; }
+fn exfat_read_at(first, nfc, off, buf, count, valid) { return 0 - 1; }
+fn exfat_read_whole(first, nfc, dst, len) { return 0 - 1; }
 fn fatfs_read(a, b, c) { return 0 - 1; }
 
 # Port I/O (x86-only)
 fn outb(port, val) { return 0; }
+fn cmos_write(reg, val) { return 0; }   # net_rtc.cyr is x86 (1.58.0, #26)
 fn outw(port, val) { return 0; }
 fn outl(port, val) { return 0; }
 fn inb(port) { return 0; }
@@ -419,7 +433,9 @@ var exfat_leaf_len = 0;
 var modeset_latch_blocked = 0;
 fn ext2_get_inode(inode_num, out_buf) { return 0 - 1; }
 fn ext2_path_lookup(path, path_len) { return 0 - 1; }
-fn ext2_open(path, path_len) { return 0 - 1; }
+fn ext2_open(path, path_len, flags) { return 0 - 1; }
+fn ext2_name_is_dot(name, nl) { return 0; }
+fn ext2_fd_size(base) { return 0 - 1; }                          # 1.58.0
 fn ext2_read_at(ino, off, buf, n) { return 0 - 1; }
 fn ext2_read_at_dma(ino, off, buf, n) { return 0 - 1; }
 fn ext2_write_at(ino, off, src, n) { return 0 - 1; }

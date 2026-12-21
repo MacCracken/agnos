@@ -151,8 +151,8 @@ Only the `L + 1` bytes written are validated. A pure read — no lookup, no lock
 pid p's cwd is written only (a) by p itself (chdir, on the one CPU running it), (b) by p's creator while p is CLAIMING
 (never scheduled yet — inheritance, the seed), (c) by `proc_alloc_slot` handing the slot out. It is read only by p
 itself and by p's creator while p is CLAIMING. The READY publish orders the creator's stores before the first CPU that
-runs p reads them (x86-TSO; the picker takes `sched_lock`). agnos has no threads sharing an address space, so there is
-no `CLONE_FS` case. **No third-party reader exists**; one (a `/proc`-like enumeration) must take a seqcount, as Linux
+runs p reads them (x86-TSO; the picker takes `sched_lock`). Since 1.58.0 the threads of p share its cwd (Linux `CLONE_FS`), and
+take turns at it: `chdir` and every path resolution run under the process lock ([`threads.md`](threads.md) invariant 1). **No third-party reader exists**; one (a `/proc`-like enumeration) must take a seqcount, as Linux
 `fs_struct->seq` does, because a length and its bytes are not one atomic store.
 
 ## Limits stated

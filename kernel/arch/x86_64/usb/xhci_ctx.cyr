@@ -32,7 +32,7 @@
 #   CSZ=0  → 32-byte contexts (iron rarely; QEMU qemu-xhci default)
 #   CSZ=1  → 64-byte contexts (archaemenid AMD FCH, most physical xHCI)
 #
-# Layout of Input Context (and Device Context):
+# Layout of the INPUT Context (the Output Device Context has no control context: everything one slot lower there):
 #   Input Control Context   at offset 0
 #   Slot Context            at offset 1 * ctx_size
 #   EP0 Context             at offset 2 * ctx_size
@@ -62,7 +62,7 @@ fn xhci_ep_ctx_off(dci) {
 #
 # Sized for MaxSlots=64 (archaemenid). Index 0 left unused — slot IDs
 # returned by Enable Slot are always >= 1 per §4.6.3.
-var XHCI_MAX_SLOTS_GUARD = 64;
+var XHCI_MAX_SLOTS_GUARD = 63;   # 1.58.0: 8 tables x 64 entries = the one page (it was 64: see xhci_slot_tables_init)
 
 # Parallel arrays (Cyrius lacks struct-of-array sugar; one var per field
 # keeps allocation predictable). 65 entries = slots 0..64 with slot 0
@@ -86,9 +86,10 @@ fn xhci_slot_tables_init() {
     if (vmm_is_mapped(page) == 0) { vmm_map(page, page, 0x83); }
     xhci_zero_page(page);
 
-    # Lay out 8 arrays of 65 u64 entries within the one page (520 bytes
-    # each, 8 * 520 = 4160 bytes, fits in 4 KB with 32 bytes padding).
-    var stride = 520;  # 65 entries * 8 bytes, rounded
+    # Lay out 8 arrays of 64 u64 entries within the one page (slots 1..63; 512 bytes each).
+    # 1.58.0: it was 65 entries, 8 * 520 = 4160 bytes: slot ids 57..64 put the last table's entry in the NEXT
+    # physical page. xhci_start caps CONFIG.MaxSlotsEn at XHCI_MAX_SLOTS_GUARD, so no larger id is ever assigned.
+    var stride = 512;
     # 1.57.8: the table BASES are CPU pointers, so they are the page's direct-map alias (xhci_ring.cyr
     # header); the ctx / ring VALUES stored in them stay PHYS.
     var pk = dma_kva(page);
@@ -250,7 +251,11 @@ fn xhci_dcbaa_install(slot_id, dev_ctx_phys) {
 fn xhci_ep_state(slot_id, dci) {
     var dev_ctx = xhci_slot_get(xhci_slot_dev_ctx, slot_id);
     if (dev_ctx == 0) { return XHCI_EP_STATE_DISABLED; }
-    var ep_ctx  = dma_kva(dev_ctx) + xhci_ep_ctx_off(dci);
+    # ⛔ 1.58.0 — THE OUTPUT CONTEXT HAS NO INPUT CONTROL CONTEXT, so DCI n is at n * size there (xHCI 1.2 6.2.1), not at
+    # xhci_ep_ctx_off's (n + 1). This read the endpoint AFTER the one it was asked about, so Halted was never seen: a STALLed
+    # bulk endpoint was never reset (its Set TR Dequeue then failed, and the disk with it), and a halted keyboard's
+    # recovery always declined ("the controller reports EP state 0").
+    var ep_ctx  = dma_kva(dev_ctx) + xhci_ctx_size() * dci;
     return load32(ep_ctx + 0) & 0x7;
 }
 

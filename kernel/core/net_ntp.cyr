@@ -15,11 +15,29 @@ var net_ntp_synctick = 0;          # timer_ticks captured at sync
 var net_ntp_synced = 0;            # 1 once the wall clock is set (RTC or NTP)
 var net_clock_source = 0;          # 0=unset, 1=RTC (boot seed), 2=NTP (refined)
 
-# Transmit Timestamp (offset 40, 32-bit seconds, big-endian) → Unix seconds.
+# Transmit Timestamp (offset 40, 32-bit seconds, big-endian) → Unix seconds. The 32 bits wrap in 2036: with bit 31
+# clear the time is in the era that starts there (RFC 4330 § 3). 1.58.0: it was read as 1900, a negative clock.
 fn ntp_parse_unix(resp) {
     var ntp_secs = dhcp_load_u32_be(resp + 40);
     if (ntp_secs == 0) { return 0; }
+    if (ntp_secs < 0x80000000) { ntp_secs = ntp_secs + 0x100000000; }
     return ntp_secs - NTP_UNIX_DELTA;
+}
+
+# ⭐ 1.58.0 — is this the server's answer to THIS request? (RFC 4330 § 5: the Originate Timestamp must be the Transmit
+# Timestamp we sent, which here is 64 random bits, as chrony and OpenNTPD send.) From server:123, a server
+# reply, a synchronised clock (LI not 3) and a real stratum: 0 is a "kiss of death", which carries no time. Until
+# 1.58.0 any 48-byte datagram with mode 4 set the clock, whoever sent it.
+fn ntp_reply_ok(sip, sport, server, req, resp, n) {
+    if (sip != server || sport != 123) { return 0; }
+    if (n < 48) { return 0; }
+    if ((load8(resp) & 0x07) != 4) { return 0; }
+    if ((load8(resp) & 0xC0) == 0xC0) { return 0; }
+    if (load8(resp + 1) < 1 || load8(resp + 1) > 15) { return 0; }
+    for (var i = 0; i < 8; i = i + 1) {
+        if (load8(resp + 24 + i) != load8(req + 40 + i)) { return 0; }
+    }
+    return 1;
 }
 
 # Query server_ip:123 for the time; on success set net_unix_time + the sync
@@ -37,6 +55,7 @@ fn ntp_sync(server_ip) {
     var i = 0;
     while (i < 48) { store8(&req + i, 0); i = i + 1; }
     store8(&req, 0x1B);            # LI=0 VN=3 Mode=3 (client)
+    store64(&req + 40, rdrand_u64() ^ (timer_ticks * 64017 + 1));   # Transmit Timestamp: a nonce the reply repeats
 
     var rbuf[64];
     for (var dr = 0; dr < UDP_QDEPTH; dr = dr + 1) {   # drop what an earlier sync left queued (bounded)
@@ -44,22 +63,22 @@ fn ntp_sync(server_ip) {
     }
     udp_send_from(net_ip, server_ip, NTP_CLIENT_PORT, 123, &req, 48);
 
+    var sip = 0;
+    var sport = 0;
     var result = 0 - 1;
     for (var t = 0; t < 800; t = t + 1) {
         if (t == 400) { udp_send_from(net_ip, server_ip, NTP_CLIENT_PORT, 123, &req, 48); }
         net_poll();
-        var n = udp_recv_from(ntp_listener, &rbuf, 64, 0, 0);
-        if (n >= 48) {
-            if ((load8(&rbuf) & 0x07) == 4) {        # mode = 4 (server)
-                var u = ntp_parse_unix(&rbuf);
-                if (u != 0) {
-                    net_unix_time = u;
-                    net_ntp_synctick = timer_ticks;
-                    net_ntp_synced = 1;
-                    net_clock_source = 2;             # NTP overrides any RTC seed
-                    result = 0;
-                    t = 800;                          # break
-                }
+        var n = udp_recv_from(ntp_listener, &rbuf, 64, &sip, &sport);
+        if (n > 0 && ntp_reply_ok(sip, sport, server_ip, &req, &rbuf, n) == 1) {
+            var u = ntp_parse_unix(&rbuf);
+            if (u != 0) {
+                net_unix_time = u;
+                net_ntp_synctick = timer_ticks;
+                net_ntp_synced = 1;
+                net_clock_source = 2;             # NTP overrides any RTC seed
+                result = 0;
+                t = 800;                          # break
             }
         }
         arch_wait();

@@ -5,7 +5,7 @@ description = "the launcher of scripts/smoke/spine-turn-smoke.sh: a real agentic
 license = "GPL-3.0-only"
 language = "cyrius"
 # The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
-cyrius = "6.7.18"
+cyrius = "6.7.24"
 
 [build]
 entry = "launcher.cyr"

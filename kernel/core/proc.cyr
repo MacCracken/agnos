@@ -37,7 +37,15 @@ var PROC_ST_DYING   = 4;
 var PROC_ST_STOPPED = 5;
 var PROC_ST_BLOCKED = 6;
 
-var proc_table[2816];  # 16 processes x 176 bytes each
+# ⭐ 1.58.0 — PROC_MAX slots (16 through 1.57.20). A slot is one schedulable context: a process, a kernel thread or, since
+# this cut, one more ring-3 THREAD of a process (core/thread.cyr, docs/architecture/threads.md). Per-slot masks are one
+# u64 (`1 << pid`), so this may not pass 63. Slots 0-15 have their kernel stacks in region 7; the rest have theirs in a
+# 2 MB carve-out taken at boot (vmm.cyr kstack_ext_init), and until it exists proc_alloc_slot hands out only 16.
+const PROC_MAX = 48;
+const KSTACK_R7_SLOTS = 16;
+var proc_slot_max = 16;
+var kstack_ext_kva = 0;
+var proc_table[PROC_MAX * 22];  # PROC_MAX slots x 176 bytes each
 var proc_count = 0;
 # First-occurrence latch for the "process table is full" refusal in proc_alloc_slot(). ⚠ Scalar, not
 # an array — module-scope `var X[N]` would be N x u64 here [[cyrius-var-array-u64-units]].
@@ -106,7 +114,7 @@ var sched_active = 0;
 # ⛔ NOT RESET ON REAP. A slot is zeroed by `proc_alloc_slot` when it is handed out, which is the only
 # moment the count means nothing; clearing it at exit would race a monitor sampling between exit and
 # reap and hand it a live process with 0 ticks — indistinguishable from a process that just started.
-var proc_ticks[16];     # per-slot 100 Hz tick count — the process's accumulated CPU time
+var proc_ticks[PROC_MAX];     # per-slot 100 Hz tick count — the process's accumulated CPU time
 
 # ⭐ 1.56.60 — IS THIS CPU PARKED IN A BLOCKING WAIT RIGHT NOW? Set around the `hlt` in arch_wait()
 # (arch/x86_64/io.cyr) and read by timer_handler (arch/x86_64/pic.cyr) so a halted core does not
@@ -141,8 +149,8 @@ var cpu_in_halt[4];
 var cpu_kickable[4];
 
 
-var proc_signals[128];  # 16 processes x 8 bytes
-var proc_sigmask[128];  # 16 processes x 8 bytes
+var proc_signals[PROC_MAX];
+var proc_sigmask[PROC_MAX];
 # 1.44.3 (multi-threading): per-process saved CS/SS selectors so the scheduler can
 # resume a proc to its REAL privilege level — ring-0 (0x08/0x10) for kmain/idle/
 # kthreads, ring-3 (0x23/0x1B) for user procs — instead of proc_restore_context
@@ -154,8 +162,8 @@ var proc_sigmask[128];  # 16 processes x 8 bytes
 # round-trips byte-identically (this bite is behavior-preserving); spawn_user_proc
 # will set ring-3 in a later bite. proc_save_context persists the interrupted
 # proc's CS/SS here; proc_restore_context reads them back into the iretq frame.
-var proc_cs[16];        # saved CS per pid (default 0x08 = ring-0 kernel code)
-var proc_ss[16];        # saved SS per pid (default 0x10 = ring-0 kernel data)
+var proc_cs[PROC_MAX];        # saved CS per pid (default 0x08 = ring-0 kernel code)
+var proc_ss[PROC_MAX];        # saved SS per pid (default 0x10 = ring-0 kernel data)
 # 1.50.7: parent pid per pid (default 0 = init). Filled at proc_create_user from the
 # CREATOR pid (the single user-proc inheritance point, the same source vfs_fd_inherit
 # uses), reset to 0 for a recycled slot in proc_alloc_slot, and read back by
@@ -166,7 +174,7 @@ var proc_ss[16];        # saved SS per pid (default 0x10 = ring-0 kernel data)
 # grow into pgid/sid or kill(-pgid, …); process-group semantics WOULD be Unix projection.
 # 1.57.7 (S7, D4): child-only AUTHORITY; descendants-only REACH via KILL_TREE (operator ruling
 # 2026-09-23); still no process-group / session reach. The parent is an INCARNATION: proc_ppid_epoch.
-var proc_ppid[16];      # saved parent pid per pid (default 0 = init)
+var proc_ppid[PROC_MAX];      # saved parent pid per pid (default 0 = init)
 
 # ═══════════════ 1.57.7 (S3b) — INV-FG-2: THE FOREGROUND-WAIT CELL (docs/architecture/foreground-exec.md) ═══════════════
 # waiter pid -> its foreground child's pid + 1 while the waiter is in execwait#37 (sys_execwait) or kmain's
@@ -177,9 +185,9 @@ var proc_ppid[16];      # saved parent pid per pid (default 0 = init)
 # dead-but-unread kmain child's slot could be handed to a concurrent #43 before kmain read its exit code.
 # HERE, in shared proc.cyr, because proc_alloc_slot scrubs it: an array in an x86-only file would add an aarch64
 # undefined name.
-var proc_fgwait[16];
-fn proc_fgwait_get(w) { if (w < 0) { return 0; } if (w >= 16) { return 0; } return load64(&proc_fgwait + w * 8); }
-fn proc_fgwait_set(w, v) { if (w < 0) { return 0 - 1; } if (w >= 16) { return 0 - 1; } store64(&proc_fgwait + w * 8, v); return 0; }
+var proc_fgwait[PROC_MAX];
+fn proc_fgwait_get(w) { if (w < 0) { return 0; } if (w >= PROC_MAX) { return 0; } return load64(&proc_fgwait + w * 8); }
+fn proc_fgwait_set(w, v) { if (w < 0) { return 0 - 1; } if (w >= PROC_MAX) { return 0 - 1; } store64(&proc_fgwait + w * 8, v); return 0; }
 
 # ═══════════════ 1.57.7 (S7) — THE PROCESS LIFECYCLE STATE (docs/architecture/process-lifecycle.md) ═══════════════
 # A parent can END (SIGKILL 9), STOP (SIGSTOP 19) and CONTINUE (SIGCONT 18) its child, and — with KILL_TREE (0x100 in
@@ -216,16 +224,52 @@ var LT_KILL = 1;
 var LT_STOP = 2;
 var LT_CONT = 3;
 var LT_ORPHAN = 4;
-var proc_kill_pending[16];
-var proc_stop_pending[16];
-var proc_term_sig[16];
-var proc_ppid_epoch[16];
-var proc_death_done[16];
+var proc_kill_pending[PROC_MAX];
+var proc_stop_pending[PROC_MAX];
+var proc_term_sig[PROC_MAX];
+var proc_ppid_epoch[PROC_MAX];
+var proc_death_done[PROC_MAX];
 var proc_orphan_leak_seen = 0;    # the reuse tripwire (proc_slot_reusable): a dead slot with a live AS was recycled
 var proc_orphan_leak_said = 0;
 # Raw accessors (no bounds check — every caller has a pid in [0, 16)). They exist for IMAGE SIZE: an inline
 # `load64(&arr + t * 8)` costs ~35 bytes of this compiler's code, a call ~15, and the lifecycle code makes ~120 such
 # accesses (check.sh's 2 MB weighed-size gate). The per-syscall B1 check and the per-tick check keep raw loads.
+# ═══════════════ 1.58.0 — THREAD GROUPS (docs/architecture/threads.md) ═══════════════
+# A process is a GROUP of slots that share its address space. Its LEADER is the slot the process was born in and is the
+# pid every other process sees: descriptors, sockets, channel claims, shm / snd / flock ownership, children, cwd, limits,
+# signals and the exit status are keyed by it. A slot of its own has a kernel stack, saved registers, an FP area, a wait
+# cell, a thread pointer and its spawn arms. proc_self() is "which PROCESS am I", proc_current_get() "which SLOT".
+# Written under sched_lock except where a comment says otherwise; scrubbed in proc_alloc_slot.
+var proc_tgl[PROC_MAX];       # leader pid + 1; 0 = the slot leads itself (every process and kernel thread)
+var thr_live[PROC_MAX];       # [leader] slots of the group not yet counted out
+var tg_multi[PROC_MAX];       # [leader] 1 once it ever had a second thread (sticky until the process dies)
+var thr_gone[PROC_MAX];       # [slot] counted out: it has left the address space and only its exit tail is left
+var thr_ctid[PROC_MAX];       # [slot] user VA the kernel clears and wakes at thread_exit#118; 0 = none
+var proc_fsbase[PROC_MAX];    # [slot] ring 3's FS base (the thread pointer), installed by kstack_install
+var tg_end[PROC_MAX];         # [leader] 1 = the whole process is ending; the first death's code / signal win
+var tg_end_code[PROC_MAX];
+var tg_end_sig[PROC_MAX];
+var tg_klock[PROC_MAX];       # [leader] the process lock's holder slot + 1; 0 = free (core/thread.cyr)
+var tg_klock_w[PROC_MAX];     # [leader] 1 = somebody armed a wait for it (set after the arm, before the re-check)
+var uref_n[PROC_MAX];         # [slot] user ranges recorded by the syscall in flight (core/thread.cyr)
+var thr_groups = 0;           # live processes with tg_multi set: 0 = every thread path below is one load
+fn proc_tg(t) {
+    if (t < 0) { return t; }
+    if (t >= PROC_MAX) { return t; }
+    var tg_l = load64(&proc_tgl + t * 8);
+    if (tg_l == 0) { return t; }
+    return tg_l - 1;
+}
+fn proc_self() { return proc_tg(proc_current_get()); }
+fn proc_is_thread(t) { if (proc_tg(t) != t) { return 1; } return 0; }
+fn tg_is_multi(l) { if (l < 0) { return 0; } if (l >= PROC_MAX) { return 0; } return load64(&tg_multi + l * 8); }
+# Is slot s a thread of leader l's group that has not been counted out?
+fn tg_member_live(s, l) {
+    if (proc_tg(s) != l) { return 0; }
+    if (load64(&proc_table + s * 176 + 8) == 0) { return 0; }
+    if (load64(&thr_gone + s * 8) != 0) { return 0; }
+    return 1;
+}
 fn lc_st(t) { return load64(&proc_table + t * 176 + 8); }
 fn lc_st_set(t, v) { store64(&proc_table + t * 176 + 8, v); return 0; }
 fn lc_kp(t) { return load64(&proc_kill_pending + t * 8); }
@@ -257,15 +301,16 @@ fn lc_dying_done(t) {
 #   proc_sc_a4          the 4th syscall argument, PER PROCESS (was pcpu_ksyscall_a4 — a per-CPU cell): it must
 #                       survive a syscall that blocks and resumes on another CPU, and another process's syscall
 #                       on this CPU must not overwrite it meanwhile. syscall_handler stores it at entry.
-var proc_wait_key[16];
-var proc_wait_deadline[16];
-var proc_wake_reason[16];
-var proc_sc_a4[16];
+var proc_wait_key[PROC_MAX];
+var proc_wait_deadline[PROC_MAX];
+var proc_wake_reason[PROC_MAX];
+var proc_wait_seq[PROC_MAX];         # 1.58.0: arrival order of the wait (sched.cyr wq_arm)
+var proc_sc_a4[PROC_MAX];
 # 1.57.18 — console_mode#110 CM_NOSERIAL, PER PROCESS (unlike the console's own NOECHO): 1 = this process's console
 # writes are drawn but not mirrored to COM1 (devs.cyr serial_dev_write). Written only by the process itself
 # (console_mode_sys, its own syscall) and by this scrub — so it dies with the process and a recycled slot never
 # inherits it; a fork / spawn child starts clear (its slot is scrubbed).
-var proc_con_noser[16];
+var proc_con_noser[PROC_MAX];
 
 # Wait keys (the high byte names the class, the low bits the object) and wake reasons. Module-scope literals.
 var WK_SLEEP = 0x0100000000000000;
@@ -278,7 +323,7 @@ var WK_TCP = 0x0700000000000000;
 var WK_ICMP = 0x0800000000000000;
 var WK_PIPE = 0x0900000000000000;       # 1.57.8: | the pipe buffer (pipe_key, vfs.cyr) — a blocking pipe read#5; 1.57.9: | 1 (pipe_wkey) — a blocking write#1
 var WK_CHAN = 0x0A00000000000000;       # 1.57.8: | the reading endpoint — a blocking channel read#5
-var WK_EPOLL = 0x0B00000000000000;      # 1.57.17: a blocking epoll_wait#21; the low 8 bits = the TCP slots it watches (wq_wake_anybit)
+var WK_EPOLL = 0x0B00000000000000;      # 1.57.17: a blocking epoll_wait#21; the low 56 bits = what it watches: 0..7 TCP slots, 8..39 #97 endpoints, 40 the key ring, 41..55 pipes (wq_wake_anybit)
 var WK_TEST = 0x7F00000000000000;
 var WR_NONE = 0;
 var WR_EVENT = 1;
@@ -292,7 +337,7 @@ var WR_SIGNAL = 3;
 # set it passes whatever its own previous syscall left there.
 fn ksyscall_a4_store(pid, v) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     store64(&proc_sc_a4 + pid * 8, v);
     return 0;
 }
@@ -300,7 +345,7 @@ fn ksyscall_a4_set(v) { return ksyscall_a4_store(proc_current_get(), v); }
 fn ksyscall_a4_get() {
     var a4_p = proc_current_get();
     if (a4_p < 0) { return 0; }
-    if (a4_p >= 16) { return 0; }
+    if (a4_p >= PROC_MAX) { return 0; }
     return load64(&proc_sc_a4 + a4_p * 8);
 }
 
@@ -322,18 +367,18 @@ fn ksyscall_a4_get() {
 # helper defined only in the x86-only syscall.cyr would add an undefined name to the aarch64 build.
 # ⚠ Every accessor bounds-checks pid: a bad pid reads as "nothing armed" and writes nothing.
 var SPAWN_REDIR_MAX = 4;
-var proc_redir_n[16];       # armed redirect pairs per pid (0..SPAWN_REDIR_MAX)
-var proc_redir_src[64];     # [pid*4 + i] the CHILD fd that gets repointed
-var proc_redir_dst[64];     # [pid*4 + i] the fd whose entry it receives — read from the CHILD's table AT APPLY
-var proc_endow_end[16];     # armed endpoint + 1; 0 = unarmed (zero-init must mean "nothing armed")
-var proc_endow_fd[16];      # the child fd announced by CH_ENDOW (decided at arm time)
-var proc_endow_stdio[16];   # 1 = PTY mode: the endpoint also lands on the child's fd 0/1/2
-var proc_endow_epoch[16];   # chan_epoch[e >> 1] at CH_ENDOW — placement refuses a re-minted channel
-var proc_endow_placed[16];  # fd + 1 of the endowment placed into this creator's LATEST child; 0 = none
+var proc_redir_n[PROC_MAX];       # armed redirect pairs per pid (0..SPAWN_REDIR_MAX)
+var proc_redir_src[PROC_MAX * 4];     # [pid*4 + i] the CHILD fd that gets repointed
+var proc_redir_dst[PROC_MAX * 4];     # [pid*4 + i] the fd whose entry it receives — read from the CHILD's table AT APPLY
+var proc_endow_end[PROC_MAX];     # armed endpoint + 1; 0 = unarmed (zero-init must mean "nothing armed")
+var proc_endow_fd[PROC_MAX];      # the child fd announced by CH_ENDOW (decided at arm time)
+var proc_endow_stdio[PROC_MAX];   # 1 = PTY mode: the endpoint also lands on the child's fd 0/1/2
+var proc_endow_epoch[PROC_MAX];   # chan_epoch[e >> 1] at CH_ENDOW — placement refuses a re-minted channel
+var proc_endow_placed[PROC_MAX];  # fd + 1 of the endowment placed into this creator's LATEST child; 0 = none
 
 fn spawn_pid_ok(pid) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     return 1;
 }
 fn redir_n_get(pid) {
@@ -474,7 +519,7 @@ fn spawn_arms_clear(pid) { return spawn_arms_reset(pid); }
 # boot-context arms would otherwise survive into kybernet's runtime pid 0.
 fn spawn_arms_reset_all() {
     var ra = 0;
-    while (ra < 16) {
+    while (ra < PROC_MAX) {
         spawn_arms_reset(ra);
         lim_arm_clear(ra);    # 1.57.7 (S8): a separate call — spawn_arms_clear aliases spawn_arms_reset
         ra = ra + 1;
@@ -489,15 +534,15 @@ fn spawn_arms_reset_all() {
 # its own #107, its own syscall exit, proc_alloc_slot (slot dead) and the death chain; CAP + cursor cells only while
 # the slot is CLAIMING (alloc, proc_create_user, sys_fork). Readers: the owner's syscalls and the tick head on the
 # owner's CPU. The 176 B struct Process stride is frozen, hence parallel arrays (module-scope [16] = 16 u64).
-var proc_mem_cap[16];       # effective memory cap, 4 KiB pages (#99's RSS unit), enforced at 2 MB granularity
-var proc_cpu_cap[16];       # effective CPU cap, 100 Hz ticks (charged in timer_handler, compared by lim_cpu_tick_head)
-var proc_arm_mem[16];       # #107 a1 for the caller's next child, pages; 0 = no memory arm
-var proc_arm_cpu[16];       # #107 ceil(a2 / 10) ticks; 0 = no CPU arm
+var proc_mem_cap[PROC_MAX];       # effective memory cap, 4 KiB pages (#99's RSS unit), enforced at 2 MB granularity
+var proc_cpu_cap[PROC_MAX];       # effective CPU cap, 100 Hz ticks (charged in timer_handler, compared by lim_cpu_tick_head)
+var proc_arm_mem[PROC_MAX];       # #107 a1 for the caller's next child, pages; 0 = no memory arm
+var proc_arm_cpu[PROC_MAX];       # #107 ceil(a2 / 10) ticks; 0 = no CPU arm
 # 1.50.4 per-pid high-arena cursor (0 = uninit -> the floor). DECLARED HERE, in the shared region, since 1.57.7 (S8):
 # proc_alloc_slot scrubs it (a recycled slot starts at the floor) and sys_fork copies it (himmap_cursor_copy); an
 # x86-only declaration would add an undefined name to the aarch64 build. The users (himmap_reserve, sys_mmap,
 # sys_munmap) stay in the x86 block.
-var proc_himmap_next[16];
+var proc_himmap_next[PROC_MAX];
 
 # An arm can only LOWER: arm == 0 -> own; own == 0 -> arm; else min.
 fn lim_eff(own, arm) {
@@ -510,8 +555,8 @@ fn lim_cell(base, pid) {
     if (spawn_pid_ok(pid) == 0) { return 0; }
     return load64(base + pid * 8);
 }
-fn lim_child_mem(c) { return lim_eff(lim_cell(&proc_mem_cap, c), lim_cell(&proc_arm_mem, c)); }
-fn lim_child_cpu(c) { return lim_eff(lim_cell(&proc_cpu_cap, c), lim_cell(&proc_arm_cpu, c)); }
+fn lim_child_mem(c) { return lim_eff(lim_cell(&proc_mem_cap, proc_tg(c)), lim_cell(&proc_arm_mem, c)); }   # 1.58.0: the cap is the process's, the arm the thread's
+fn lim_child_cpu(c) { return lim_eff(lim_cell(&proc_cpu_cap, proc_tg(c)), lim_cell(&proc_arm_cpu, c)); }
 fn lim_arm_set(pid, mem_pages, cpu_ticks) {
     if (spawn_pid_ok(pid) == 0) { return 0; }
     store64(&proc_arm_mem + pid * 8, mem_pages);
@@ -547,14 +592,14 @@ fn himmap_cursor_copy(child, parent) {
 # 32 bytes = 512 bytes, so the declaration is [64], NOT [512]. Indexed by SLOT
 # (pid), byte offset pid*PROC_NAME_MAX.
 var PROC_NAME_MAX = 32;
-var proc_names[64];     # 16 processes x 32 bytes, NUL-terminated
+var proc_names[PROC_MAX * 4];     # PROC_MAX slots x 32 bytes, NUL-terminated
 
 # Record the basename of `path` for `pid`. Basename, not the full path: the table
 # column is narrow and "/bin/shu" tells a reader nothing "shu" does not. Truncates
 # at PROC_NAME_MAX-1 and always NUL-terminates.
 fn proc_set_name(pid, path, pathlen) {
     if (pid < 0) { return 0 - 1; }
-    if (pid >= 16) { return 0 - 1; }
+    if (pid >= PROC_MAX) { return 0 - 1; }
     var base = &proc_names + pid * PROC_NAME_MAX;
     # Walk to the last '/' so "/bin/agnsh" stores "agnsh".
     var st = 0;
@@ -578,7 +623,7 @@ fn proc_set_name(pid, path, pathlen) {
 # Pointer to pid's NUL-terminated name, or 0 when the pid is out of range.
 fn proc_name_ptr(pid) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     return &proc_names + pid * PROC_NAME_MAX;
 }
 
@@ -614,25 +659,25 @@ fn proc_clear_name(pid) {
 # its bytes are not one atomic store.
 var CWD_MAX = 4095;                      # bytes in a cwd and in any resolved path (Linux PATH_MAX 4096 incl. the NUL)
 var CWD_SLOT = 4096;                     # bytes per pid in proc_cwd_buf (CWD_MAX + the NUL getcwd#113 writes)
-var proc_cwd_len[16];                    # per-pid cwd length; 0 = "/" (never reads the room)
-var proc_cwd_buf = 0xFFFFA00C00000000;   # ROOM slot 12 — 16 x 4096 B, pid p at p * CWD_SLOT (core/room.cyr)
+var proc_cwd_len[PROC_MAX];                    # per-pid cwd length; 0 = "/" (never reads the room)
+var proc_cwd_buf = 0xFFFFA00C00000000;   # ROOM slot 12 — PROC_MAX x 4096 B, pid p at p * CWD_SLOT (core/room.cyr)
 fn proc_cwd_len_get(pid) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     return load64(&proc_cwd_len + pid * 8);
 }
 fn proc_cwd_ptr(pid) { return proc_cwd_buf + pid * CWD_SLOT; }
 # A slot handed out again starts at "/" (proc_alloc_slot): a recycled pid never inherits its last occupant's cwd.
 fn proc_cwd_reset(pid) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     store64(&proc_cwd_len + pid * 8, 0);
     return 0;
 }
 # Set pid's cwd to the n bytes at src — a normalized absolute path (path_clean_join's output): "/" stores length 0.
 fn proc_cwd_set(pid, src, n) {
     if (pid < 0) { return 0 - 1; }
-    if (pid >= 16) { return 0 - 1; }
+    if (pid >= PROC_MAX) { return 0 - 1; }
     if (n < 1) { return 0 - 1; }
     if (n > CWD_MAX) { return 0 - 1; }
     if (n == 1) { store64(&proc_cwd_len + pid * 8, 0); return 0; }
@@ -646,7 +691,7 @@ fn proc_cwd_set(pid, src, n) {
 # — so whatever the slot held before cannot survive into the child even if the alloc-time reset were skipped.
 fn proc_cwd_inherit(child, parent) {
     if (child < 0) { return 0; }
-    if (child >= 16) { return 0; }
+    if (child >= PROC_MAX) { return 0; }
     var ci_n = proc_cwd_len_get(parent);
     if (ci_n > 0) {
         if (child != parent) {
@@ -673,7 +718,7 @@ fn proc_cwd_inherit(child, parent) {
 # ⛔ DELIBERATELY UNREAD IN THIS BITE. Landing the write first means the counter is already correct and
 # already exercised across a full boot before anything gates on it — so if bite 4's authority check
 # ever refuses wrongly, the epoch is not one of the suspects. Never wraps in any real uptime.
-var proc_epoch[16];     # per-slot generation; (pid, epoch) = a process incarnation
+var proc_epoch[PROC_MAX];     # per-slot generation; (pid, epoch) = a process incarnation
 fn proc_epoch_get(pid) { return load64(&proc_epoch + pid * 8); }
 # 1.46.x SMP sub-bite 6: per-pid "which CPU is running / mid-switching this proc"; -1 = none.
 # The scheduler FENCE — on_cpu_set(new, mycpu) is the LAST mutation under sched_lock, then the
@@ -684,7 +729,7 @@ fn proc_epoch_get(pid) { return load64(&proc_epoch + pid * 8); }
 # proc_on_cpu_init sets all 16 at boot BEFORE sched_active=1; proc_alloc_slot resets a recycled
 # slot to -1. INERT single-core: pcpu_cpu()==0, only the running proc (state==2, already
 # excluded by the state gate) ever carries on_cpu!=-1 → sched_next byte-identical (INV-10).
-var proc_on_cpu[16];
+var proc_on_cpu[PROC_MAX];
 fn on_cpu_get(pid) { return load64(&proc_on_cpu + pid * 8); }
 fn on_cpu_set(pid, c) { store64(&proc_on_cpu + pid * 8, c); return 0; }
 # GAP-C (1.46.x SMP sub-bite 7): reap-vs-restore fence. A reaper must NOT free a proc's
@@ -722,10 +767,10 @@ fn proc_reap_off_cpu_fence(pid) {
 # when an AP registers its idle kthread; -1 for every non-idle proc. Single-core: no AP wakes, so
 # nothing sets a non-(-1) value and the skip is a no-op. Multi-core (smp_wake_enabled=1, live since
 # the sub-bite-7 flip): each woken AP sets its idle's owner here and the skip becomes load-bearing.
-var idle_owner[16];
+var idle_owner[PROC_MAX];
 fn idle_owner_get(pid) { return load64(&idle_owner + pid * 8); }
 fn idle_owner_set(pid, c) { store64(&idle_owner + pid * 8, c); return 0; }
-fn proc_on_cpu_init() { var i = 0; while (i < 16) { store64(&proc_on_cpu + i * 8, 0 - 1); store64(&idle_owner + i * 8, 0 - 1); i = i + 1; } return 0; }
+fn proc_on_cpu_init() { var i = 0; while (i < PROC_MAX) { store64(&proc_on_cpu + i * 8, 0 - 1); store64(&idle_owner + i * 8, 0 - 1); i = i + 1; } return 0; }
 # 1.46.1 (per-process kernel stacks): each proc's own TSS.RSP0 — the kernel stack
 # the CPU switches to on a CPL3->CPL0 interrupt. Foundation for IF=1 preemptive
 # agnsh (LIVE since 1.44.14, exec_preempt=1): a preempted ring-3 proc takes its
@@ -744,8 +789,13 @@ fn proc_on_cpu_init() { var i = 0; while (i < 16) { store64(&proc_on_cpu + i * 8
 # per-proc CR3, vmm.cyr pmm_setup_directmap) is at 8 GB+, far above ANY user VA (segments
 # <=256 MB, mmap/stack <=~1 GB), and is NEVER overridden by a user segment, so RSP0 is
 # always reachable. The phys stays reserved in region 7; only the VA the CPU loads moves up.
-var proc_rsp0[16];      # per-pid TSS.RSP0 top (0 = unassigned -> tss_get_cpu_stack(0), the BSP's region-7 slot; 0x400000 until 1.57.12)
+var proc_rsp0[PROC_MAX];      # per-pid TSS.RSP0 top (0 = unassigned -> tss_get_cpu_stack(0), the BSP's region-7 slot; 0x400000 until 1.57.12)
 var KSTACK_POOL_BASE = 0xE00000;   # region 7 PHYS base (14 MB) — RSP0 = DIRECTMAP_BASE + this
+# The lowest VA of slot idx's 64 KB kernel stack (its guard page): region 7 for 0-15, the boot carve-out above that.
+fn kstack_slot_lo(idx) {
+    if (idx < KSTACK_R7_SLOTS) { return DIRECTMAP_BASE + KSTACK_POOL_BASE + idx * KSTACK_SLOT; }
+    return kstack_ext_kva + (idx - KSTACK_R7_SLOTS) * KSTACK_SLOT;
+}
 var KSTACK_SLOT = 0x10000;         # 64 KB per proc; the lowest 4 KB is a not-present GUARD page (vmm.cyr)
 # ⭐ 1.57.6 (Path 2, S3.3): this slot is THE process's kernel stack now — its SYSCALLs run here as well as its
 # CPL3 interrupts (kstack_install, syscall_hw.cyr), and a syscall switched out mid-flight keeps its frames
@@ -830,11 +880,11 @@ fn bsp_stack_redzone_arm() { return 0; }
 fn bsp_stack_redzone_check(sp, tag) { return 0; }
 #endif
 #ifdef KSTACK_HW
-var kstack_painted[16];      # 1 = the slot was painted at its last hand-out (only painted slots are scanned)
+var kstack_painted[PROC_MAX];      # 1 = the slot was painted at its last hand-out (only painted slots are scanned)
 var kstack_hw_max = 0;
 #ifndef BOOTCR3_KEEP_GNOBOOT_CR3
 fn kstack_paint(idx) {
-    memset(DIRECTMAP_BASE + KSTACK_POOL_BASE + idx * KSTACK_SLOT + 4096, 0x6B, KSTACK_SLOT - 4096 - 256);
+    memset(kstack_slot_lo(idx) + 4096, 0x6B, KSTACK_SLOT - 4096 - 256);
     store64(&kstack_painted + idx * 8, 1);
     return 0;
 }
@@ -844,7 +894,7 @@ fn kstack_paint(idx) { return 0; }
 #endif
 # Depth of slot idx's stack: the first qword from the bottom that is no longer paint bounds the use.
 fn kstack_hw_of(idx) {
-    var khb = DIRECTMAP_BASE + KSTACK_POOL_BASE + idx * KSTACK_SLOT;
+    var khb = kstack_slot_lo(idx);
     var kht = khb + KSTACK_SLOT;
     var kha = khb + 4096;
     while (kha < kht - 256) {
@@ -898,7 +948,7 @@ fn kstack_hw_scan() {
     var khs_i = 0;
     var khs_best = 0;
     var khs_slot = 0;
-    while (khs_i < 16) {
+    while (khs_i < PROC_MAX) {
         if (load64(&kstack_painted + khs_i * 8) == 1) {
             var khs_d = kstack_hw_of(khs_i);
             if (khs_d > khs_best) { khs_best = khs_d; khs_slot = khs_i; }
@@ -936,7 +986,7 @@ fn kstack_hw_scan() { return 0; }
 # needs 16-byte alignment and the slot stride is 176. Module-global `var X[N]` is
 # N*u64, so [1026] = 8208 B = 16 procs * 512 + 16 align slop. fpu_area(pid) 16-aligns
 # the base (512 is a multiple of 16, so every per-pid slot stays aligned).
-var fpu_state[1026];
+var fpu_state[PROC_MAX * 64 + 2];
 # Per-CPU (NOT per-pid) live-FP owner: fpu_owner[cpu] = the pid whose XMM is live on
 # that core, -1 = kernel/none. Per-CPU like pcpu_curproc — a single global would
 # corrupt XMM across cores once APs run real procs. B3 maintains it; B2 seeds it -1.
@@ -963,7 +1013,7 @@ fn fpu_area_reset(pid): i64 {
 # set every per-CPU FP owner to -1 (none). Pure memory init — no FP instruction.
 fn fpu_area_init(): i64 {
     var pid = 0;
-    while (pid < 16) { fpu_area_reset(pid); pid = pid + 1; }
+    while (pid < PROC_MAX) { fpu_area_reset(pid); pid = pid + 1; }
     var c = 0;
     while (c < 4) { store64(&fpu_owner + c * 8, 0 - 1); c = c + 1; }
     return 0;
@@ -973,7 +1023,7 @@ fn fpu_area_init(): i64 {
 fn fpu_area_selftest(): i64 {
     var ok = 1;
     var pid = 0;
-    while (pid < 16) {
+    while (pid < PROC_MAX) {
         var area = fpu_area(pid);
         if ((area & 15) != 0) { ok = 0; }               # 16-byte aligned
         if (load32(area + 24) != 0x1F80) { ok = 0; }    # default MXCSR
@@ -1158,7 +1208,7 @@ fn proc_alloc_slot() {
         else { i = i + 1; }
     }
     if (idx < 0) {
-        if (proc_count >= 16) {
+        if (proc_count >= proc_slot_max) {
             proctab_spin_unlock();
             # ⛔⛔ SAY IT. Until now this returned -1 in SILENCE from four call sites, and the whole
             # chain above it is silent too: elf_load_from_file passes the -1 through, spawn_path #43
@@ -1203,7 +1253,7 @@ fn proc_alloc_slot() {
     proc_orphan_leak_say();                    # 1.57.7 (S7): the reuse tripwire's latched line, after the unlock
     store64(&proc_signals + idx * 8, 0);
     store64(&proc_sigmask + idx * 8, 0);
-    store64(&proc_rsp0 + idx * 8, DIRECTMAP_BASE + KSTACK_POOL_BASE + (idx + 1) * KSTACK_SLOT);  # 1.46.1 region-7 phys, 1.51.x via direct-map VA (8 GB+, clear of user segments)
+    store64(&proc_rsp0 + idx * 8, kstack_slot_lo(idx) + KSTACK_SLOT);  # 1.46.1 region-7 phys, 1.51.x via direct-map VA (8 GB+, clear of user segments)
     kstack_hw_scan();                          # 1.57.6 (S3-fix): KSTACK_HW — measure the previous occupant (and every slot) before the repaint
     kstack_paint(idx);                         # 1.57.6 (S3.3): KSTACK_HW high-water paint (a no-op twin otherwise)
     store64(&proc_on_cpu + idx * 8, 0 - 1);   # 1.46.x SMP6: recycled slot must not inherit a stale CPU id
@@ -1216,6 +1266,17 @@ fn proc_alloc_slot() {
     store64(&proc_stop_pending + idx * 8, 0);
     store64(&proc_term_sig + idx * 8, 0);
     store64(&proc_ppid_epoch + idx * 8, 0);
+    # 1.58.0: nor a thread group. The slot leads itself with one live thread until thread_create#117 says otherwise.
+    store64(&proc_tgl + idx * 8, 0);
+    store64(&thr_live + idx * 8, 1);
+    store64(&tg_multi + idx * 8, 0);
+    store64(&thr_gone + idx * 8, 0);
+    store64(&thr_ctid + idx * 8, 0);
+    store64(&proc_fsbase + idx * 8, 0);
+    store64(&tg_end + idx * 8, 0);
+    store64(&tg_klock + idx * 8, 0);
+    store64(&tg_klock_w + idx * 8, 0);
+    store64(&uref_n + idx * 8, 0);
     # 1.57.7 (S3.4): nor a stale wait (key, deadline, reason) or 4th syscall argument. The slot is CLAIMING and
     # nobody arms it. wq_ntimed is NOT adjusted: wq_tick's rescan is authoritative, so a stale deadline cleared
     # here can only leave the counter stale-HIGH (self-healing at the next rescan), never stale-low.
@@ -1407,10 +1468,11 @@ fn proc_create_user(entry, stack_top) {
     # is born, so kill#16's child-only gate sees a real parent. (proc_current_get() reads a
     # per-CPU global, NOT CR3-derived, so it is still the spawner even when the #3 path has
     # cr3_load(0x1000)'d to boot CR3 for the disk read.)
-    store64(&proc_ppid + idx * 8, proc_current_get());
+    var pc_self = proc_self();                           # 1.58.0: a child belongs to the PROCESS, whichever thread made it
+    store64(&proc_ppid + idx * 8, pc_self);
     # ⭐ 1.57.7 (S7): the parent is an INCARNATION (pid, epoch) — proc_is_child_of compares it, so a recycled parent
     # slot never inherits its predecessor's children. proc_epoch_get has no bounds check: the creator is the caller.
-    store64(&proc_ppid_epoch + idx * 8, proc_epoch_get(proc_current_get()));
+    store64(&proc_ppid_epoch + idx * 8, proc_epoch_get(pc_self));
     # ⛔ A DYING CREATOR CREATES NO CHILD, AND A TREE-STOPPED ONE CREATES A STOP-PENDING CHILD (S7 §2.9). The check
     # runs under sched_lock AFTER ppid/epoch are stored, so a KILL_TREE / tree stop walk (one sched_lock hold) either
     # saw this child (kill -> MARK, stop -> birth stop) or the check sees the creator's pending kill / tree stop. A
@@ -1418,8 +1480,8 @@ fn proc_create_user(entry, stack_top) {
     # address space they built, and the dying caller never observes the code (it ends at its syscall exit).
     if (proc_birth_check(idx, proc_current_get()) == 0) { proc_slot_release_unborn(idx); return 0 - 1; }
     lim_caps_set(idx, lc_m, lc_c);   # 1.57.7 (S8): lim_eff inheritance (an arm can only lower)
-    vfs_fd_inherit(idx, proc_current_get());
-    proc_cwd_inherit(idx, proc_current_get());   # 1.57.18: the creator's working directory (#43/#37 may then seed it from PWD=)
+    vfs_fd_inherit(idx, pc_self);
+    proc_cwd_inherit(idx, pc_self);   # 1.57.18: the creator's working directory (#43/#37 may then seed it from PWD=)
     # 1.56.40 bite 5 — place an armed channel endowment into the child (planning/ipc.md §9.6).
     # ⛔ THE HIGHEST-RISK LINE IN THE CUT: this sits on the birth path of EVERY user process, so a
     # defect here does not break the channel band, it breaks spawn. It is deliberately the LAST thing
@@ -1939,7 +2001,10 @@ fn proc_dup_address_space(src_cr3) {
                 # no unsigned type and `e & 0x8000000000000000` would be a negative literal. Losing it
                 # would silently make a W^X-protected data page EXECUTABLE in the child.
                 var mr = 0;
+                # ⛔ 1.58.0: AND READ-ONLY. A text page (0x85, proc_map_page_rx) came out of here as proc_map_page's 0x87,
+                # so every forked process had its code writable AND executable.
                 if (e < 0) { mr = proc_map_page_nx(dst_cr3, va, nphys); }
+                elif ((e & 2) == 0) { mr = proc_map_page_rx(dst_cr3, va, nphys); }
                 else       { mr = proc_map_page(dst_cr3, va, nphys); }
                 if (mr != 0) {
                     pmm_free_2mb(nphys);
@@ -2253,6 +2318,7 @@ fn proc_may_signal(caller, target) {
     if (spawn_pid_ok(caller) == 0) { return 0; }
     if (target < 0) { return 0; }
     if (target >= proc_count) { return 0; }
+    if (proc_is_thread(target) == 1) { return 0; }             # 1.58.0: a thread id is not a pid
     return sig_auth_ok(caller, target, load64(&proc_ppid + target * 8), load64(&proc_ppid_epoch + target * 8), proc_epoch_get(caller));
 }
 
@@ -2272,6 +2338,7 @@ fn proc_may_reap(caller, target) {
     if (spawn_pid_ok(caller) == 0) { return 0; }
     if (target < 0) { return 0; }
     if (target >= proc_count) { return 0; }
+    if (proc_is_thread(target) == 1) { return 0; }             # 1.58.0: a thread id is not a pid
     return reap_auth_ok(caller, load64(&proc_ppid + target * 8), load64(&proc_ppid_epoch + target * 8), proc_epoch_get(caller));
 }
 
@@ -2305,6 +2372,7 @@ fn proc_is_user(pid) {
 }
 # Is c a child of THIS incarnation of p? (ppid AND the epoch it recorded at birth.)
 fn proc_is_child_of(c, p) {
+    if (proc_is_thread(c) == 1) { return 0; }                  # 1.58.0: a thread is nobody's child (its ppid cell is 0)
     if (c < 0) { return 0; }
     if (p < 0) { return 0; }
     if (c >= proc_count) { return 0; }
@@ -2352,12 +2420,13 @@ fn lc_orphan(pp, n, pp_st, pp_ep, my_pep, pp_done) {
 fn proc_orphan_of(t) {
     if (t < 0) { return 1; }
     if (t >= proc_count) { return 1; }
+    t = proc_tg(t);                                            # 1.58.0: a thread's parent is its process's
     var pl_pp = lc_pp(t);
     var pl_st = 0;
     var pl_ep = 0;
     var pl_dn = 0;
     if (pl_pp >= 0) {
-        if (pl_pp < 16) { pl_st = lc_st(pl_pp); pl_ep = proc_epoch_get(pl_pp); pl_dn = lc_done(pl_pp); }
+        if (pl_pp < PROC_MAX) { pl_st = lc_st(pl_pp); pl_ep = proc_epoch_get(pl_pp); pl_dn = lc_done(pl_pp); }
     }
     return lc_orphan(pl_pp, proc_count, pl_st, pl_ep, lc_pep(t), pl_dn);
 }
@@ -2365,6 +2434,7 @@ fn proc_parent_live(t) { return 1 - proc_orphan_of(t); }
 # BINDING (S7): a user process whose parent waits on it in the foreground (execwait#37 / kmain's kernel_run_child —
 # proc_fgwait[ppid] == t + 1) cannot be stopped. kmain waits on /bin/agnsh, so agnsh is unstoppable.
 fn proc_stoppable(t) {
+    t = proc_tg(t);
     if (proc_is_user(t) == 0) { return 0; }
     if (proc_fgwait_get(lc_pp(t)) == t + 1) { return 0; }
     return 1;
@@ -2376,7 +2446,7 @@ fn desc_walk(q, root, pa, pea, ea, n) {
     if (q == root) { return 0; }
     var dw_x = q;
     var dw_i = 0;
-    while (dw_i < 16) {
+    while (dw_i < PROC_MAX) {
         if (dw_x < 0) { return 0; }
         if (dw_x >= n) { return 0; }
         var dw_p = load64(pa + dw_x * 8);
@@ -2400,7 +2470,7 @@ fn wstat_encode(code, sig) {
 }
 fn proc_wait_status(pid) {
     if (pid < 0) { return 0 - 1; }
-    if (pid >= 16) { return 0 - 1; }
+    if (pid >= PROC_MAX) { return 0 - 1; }
     return wstat_encode(load64(&proc_table + pid * 176 + 168), load64(&proc_term_sig + pid * 8));
 }
 # Is dead slot i an exited, UNREAPED child someone will still collect? (#99 lists it as state 7.) plive is the
@@ -2485,6 +2555,7 @@ fn proc_slot_release_unborn(idx) {
     store64(&proc_ppid + idx * 8, 0);
     store64(&proc_ppid_epoch + idx * 8, 0);
     store64(&proc_table + idx * 176 + 160, 0x1000);
+    store64(&proc_tgl + idx * 8, 0);
     lc_sp_set(idx, 0);
     store64(&proc_kill_pending + idx * 8, 0);
     lc_st_set(idx, 0);
@@ -2543,9 +2614,9 @@ fn proc_slot_of_cr3(cr3) {
     if (cr3 == 0x1000) { return 0 - 1; }
     if (cr3 == 0) { return 0 - 1; }
     var si = 0;
-    while (si < 16) {
+    while (si < PROC_MAX) {
         if (load64(&proc_table + si * 176 + 8) != 0) {
-            if (load64(&proc_table + si * 176 + 160) == cr3) { return si; }
+            if (load64(&proc_table + si * 176 + 160) == cr3) { return proc_tg(si); }
         }
         si = si + 1;
     }
@@ -2584,7 +2655,7 @@ fn proc_slot_of_cr3(cr3) {
 # kernel stacks.
 fn proc_rss_pages(pid) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     if (load64(&proc_table + pid * 176 + 8) == 0) { return 0; }   # dead slot
     return proc_user_pages_cr3(load64(&proc_table + pid * 176 + 160));
 }
@@ -3387,7 +3458,7 @@ fn himmap_floor() {
 }
 fn himmap_reserve(pid, len) {
     if (pid < 0) { return 0; }
-    if (pid >= 16) { return 0; }
+    if (pid >= PROC_MAX) { return 0; }
     var cur = load64(&proc_himmap_next + pid * 8);
     if (cur == 0) { cur = himmap_floor(); }
     if (cur < himmap_floor()) { cur = himmap_floor(); }   # a cursor seeded before the floor moved
@@ -3412,12 +3483,12 @@ fn sys_mmap(length) {
     var len = (length + 0x1FFFFF) & 0xFFFFFFFFFFE00000;   # round up to 2 MB
     if (len < 0x200000) { len = 0x200000; }
     var npages = len / 0x200000;
-    var mm_me = proc_current_get();
+    var mm_me = proc_self();                 # 1.58.0: the cap and the high cursor are the process's
     var cr3 = proc_get_cr3(mm_me);
     if (cr3 == 0) { return 0; }
     # ⭐ 1.57.7 (S8): THE MEMORY CAP (spawn_limits#107 or inherited), before the free-RAM pre-count so a cap refusal
     # never depends on free RAM. The footprint is COMPUTED (proc_user_pages_cr3), so munmap credits back by itself.
-    # npages <= 32768 (the 64 GB cap): no overflow. One address space has one thread: no interleaving mmap.
+    # npages <= 32768 (the 64 GB cap): no overflow. The threads of a process take turns here (the process lock): no interleaving mmap.
     var mm_cap = lim_cell(&proc_mem_cap, mm_me);
     if (mm_cap != 0) {
         if (proc_user_pages_cr3(cr3) + npages * 512 > mm_cap) { lim_mmap_refused_once(mm_me, mm_cap); return 0; }
@@ -3544,6 +3615,7 @@ fn sys_munmap(addr, length) {
     var cr3 = proc_get_cr3(proc_current_get());
     if (cr3 == 0) { return 0 - 1; }
     var npages = len / 0x200000;
+    if (tg_is_multi(proc_self()) == 1) { return thr_munmap(cr3, addr, len, npages); }   # 1.58.0: other threads may be using it
     # HIGH arena [128 GB, 512 GB) (1.50.3): each 2 MB page may sit in a DIFFERENT
     # PDPT[hi] entry, so unmap per-page via proc_unmap_2mb_hi (idempotent — it skips
     # already-unmapped pages). The PDs themselves are reclaimed at process exit.
@@ -3553,9 +3625,9 @@ fn sys_munmap(addr, length) {
             proc_unmap_2mb_hi(cr3, addr + hi * 0x200000);
         }
         # LIFO vaddr reclaim: rewind THIS process's high cursor if this was its most-recent map.
-        var mpid = proc_current_get();
+        var mpid = proc_self();
         if (mpid >= 0) {
-            if (mpid < 16) {
+            if (mpid < PROC_MAX) {
                 if ((addr + len) == load64(&proc_himmap_next + mpid * 8)) {
                     store64(&proc_himmap_next + mpid * 8, addr);
                 }

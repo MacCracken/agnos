@@ -229,7 +229,7 @@ fn power_reset() {
             # reboot entirely. A UC remap would be the complete answer if a box ever needs it.
             # ⚠ Unexercisable on this bench: archaemenid`s boot log prints `acpi: reset register
             # space 1 address b2` — SystemIO, the other arm entirely.
-            if (acpi_reset_addr >= 0x100000000) {
+            if (acpi_reset_addr >= 0x100000000 || acpi_reset_addr < 0) {   # 1.58.0: bit 63 set compares below 4 GB
                 kprintln("acpi: SystemMemory RESET_REG >= 4 GB is unmapped - skipping to CF9", 66);
             } else {
                 store8(acpi_reset_addr, acpi_reset_value);
@@ -612,6 +612,7 @@ var psrc_batt_absent = 0;   # ... of which ruled absent by a constant _STA
 var psrc_ac = 0;            # devices declaring an AC adapter
 var psrc_bad = 0;           # 1 = a bound check failed somewhere
 var psrc_budget = 0;        # bytes of tables accepted so far
+var psrc_work = 0;          # 1.58.0: bytes the device pass has stepped over so far (psrc_work_over)
 # Per-device scratch (psrc_scan_device) and decoder out-params (Cyrius has no out-params; acpi_aml_cursor precedent).
 var psrc_d_batt = 0;
 var psrc_d_ac = 0;
@@ -623,6 +624,18 @@ var psrc_dev_body = 0;      # psrc_dev_end: where the device's TermList starts
 var psrc_dev_over = 0;      # psrc_dev_end: 1 = a well-formed Device header whose package runs past its container
 var psrc_int_ok = 0;        # psrc_int_at: 1 = an integer constant was decoded
 var psrc_cur = 0;           # psrc_int_at: the position after it
+
+# 1.58.0 — THE DEVICE PASS'S WORK IS CAPPED, not only the bytes. A device that fits its container is skipped by the
+# one around it, so real firmware costs the pass about one step per byte. Devices that OVERLAP (each ending one byte
+# past the one before) fit nowhere: every one was walked to its end, and every _CID string in them to the package's
+# end - 1.4e10 loads for one 64 KB SSDT, minutes of boot, days for a 1 MB one. Past 8 steps per byte accepted the
+# answer is "cannot say". 1 = over: stop.
+fn psrc_work_over() {
+    psrc_work = psrc_work + 1;
+    if (psrc_work <= psrc_budget * 8 + 0x10000) { return 0; }
+    psrc_bad = 1;
+    return 1;
+}
 
 # AML PkgLength at p (ACPI 6.5 §20.2.4): lead byte bits 7-6 = how many bytes follow (0-3). With none, bits 5-0 are
 # the length; otherwise bits 3-0 are its low nibble, bits 5-4 must be 0, and each following byte adds 8 more bits.
@@ -781,6 +794,7 @@ fn psrc_obj_skip(p, end) {
     var q = p + 1;
     while (q < end) {
         if (acpi_load8(q) == 0) { return q + 1; }
+        if (psrc_work_over() == 1) { return 0 - 1; }
         q = q + 1;
     }
     return 0 - 1;
@@ -866,6 +880,7 @@ fn psrc_scan_device(body, dend) {
     psrc_d_sta_abs = 0;
     var q = body;
     while (q < dend) {
+        if (psrc_work_over() == 1) { break; }
         var b = acpi_load8(q);
         var adv = 1;
         if (b == 0x5B) {
@@ -977,6 +992,7 @@ fn psrc_clear() {
     psrc_ac = 0;
     psrc_bad = 0;
     psrc_budget = 0;
+    psrc_work = 0;
     return 0;
 }
 
@@ -1006,7 +1022,7 @@ fn psrc_scan() {
             var ta = 0;
             if (esz == 8) { ta = acpi_load64(root + 36 + i * 8); }
             else { ta = acpi_load32(root + 36 + i * 4); }
-            if (ta != 0) {
+            if (acpi_phys_ok(ta) == 1) {
                 if (acpi_sig_match(ta, 0x53, 0x53, 0x44, 0x54) == 1) {      # 'SSDT'
                     if (psrc_ssdt >= PSRC_SSDT_MAX) { psrc_bad = 1; }
                     else {

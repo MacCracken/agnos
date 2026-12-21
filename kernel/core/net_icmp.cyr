@@ -13,14 +13,14 @@ var icmp_id = 0x4147;        # "AG" — our echo identifier
 var icmp_seq = 0;            # incrementing echo sequence (icmp_lock's)
 
 # ⭐ 1.57.7 (S6) — PER-PROCESS REPLY SLOTS (issue 2026-09-23-sock-send-and-connect-hold-the-cpu). Slot = the pinging
-# pid (one thread per process; kmain is pid 0), so concurrent pingers on several CPUs each get THEIR OWN reply and a
+# slot (a thread blocks in one call at a time; kmain is pid 0), so concurrent pingers on several CPUs each get THEIR OWN reply and a
 # blocked pinger sleeps on WK_ICMP|pid. Every field below is icmp_lock's. A late reply to an expired ping matches
 # nothing (its slot was cleared or re-sequenced) — the 1.56.48 "id AND sequence" rule, per request.
 # ⚠ MODULE SCOPE: var x[16] = 16 u64 (one per pid).
-var icmp_slot_seq[16];       # 0 = idle; else 0x10000 | seq
-var icmp_slot_t0[16];        # sched_clock_us() at arm time
-var icmp_slot_rtt[16];       # -1 = no reply yet; else µs (stamped by the demux: wake latency is not counted)
-var icmp_slot_from[16];      # src ip of the matched reply
+var icmp_slot_seq[PROC_MAX];       # 0 = idle; else 0x10000 | seq
+var icmp_slot_t0[PROC_MAX];        # sched_clock_us() at arm time
+var icmp_slot_rtt[PROC_MAX];       # -1 = no reply yet; else µs (stamped by the demux: wake latency is not counted)
+var icmp_slot_from[PROC_MAX];      # 1.58.0: the address pinged, which the reply must come from (0 = anyone: a broadcast ping)
 fn icmp_begin() {
     var ib_f = kbd_irq_save();
     icmp_spin_lock();
@@ -32,8 +32,15 @@ fn icmp_end(ie_f) {
     return 0;
 }
 # Arm pid `me`'s slot for sequence `s` (BEFORE the request is sent, so a fast wire reply on another CPU matches).
-fn icmp_slot_arm(me, s) {
+# ⭐ 1.58.0: `dst` = the address pinged. A reply's source is the request's destination (RFC 1122 § 3.2.2.6), and only
+# that one counts: the id is a constant and the sequence counts up, so without this one forged echo reply from
+# anywhere made a host that does not answer look alive. A broadcast or multicast ping takes the first answer.
+fn icmp_slot_arm(me, s, dst) {
+    var sa_from = dst & 0xFFFFFFFF;
+    if (sa_from >= 0xE0000000) { sa_from = 0; }
+    if (net_netmask != 0 && sa_from == ((net_ip & net_netmask) | (0xFFFFFFFF ^ net_netmask))) { sa_from = 0; }
     var sa_f = icmp_begin();
+    store64(&icmp_slot_from + me * 8, sa_from);
     store64(&icmp_slot_seq + me * 8, 0x10000 | s);
     store64(&icmp_slot_rtt + me * 8, 0 - 1);
     store64(&icmp_slot_t0 + me * 8, sched_clock_us());
@@ -101,6 +108,11 @@ fn icmp_send_echo_reply(src_ip, icmp_msg, icmp_len) {
 # ⚠ The loopback case must stay: loopback_selftest pings net_ip through the lo queue and asserts the
 # reply, so gating on `dst_ip == net_ip` alone would break a shipped gate. 127/8 is admitted too.
 var icmp_bcast_ignored = 0;   # echo requests declined because they were not addressed to us
+# ⭐ 1.58.0 — AT MOST ONE ICMP-ERROR LINE A SECOND. The line below goes to the UART from the receive path, which is
+# interrupt context: 22 characters at 115200 baud are 2 ms with interrupts off, so a few hundred 42-byte datagrams a
+# second from anyone kept the CPU printing and nothing else ran.
+var icmp_err_said = 0;        # lines printed
+var icmp_err_tick = 0 - 100;  # timer_ticks at the last one
 fn net_handle_icmp(pkt, icmp_off, icmp_len, src_ip, dst_ip) {
     if (icmp_len < 8) { return 0; }
     var t = load8(pkt + icmp_off);
@@ -155,16 +167,16 @@ fn net_handle_icmp(pkt, icmp_off, icmp_len, src_ip, dst_ip) {
             var hm_i = 0 - 1;
             var hm_f = icmp_begin();
             var hm_k = 0;
-            while (hm_k < 16) {
-                if (load64(&icmp_slot_seq + hm_k * 8) == (0x10000 | seq)) {
+            while (hm_k < PROC_MAX) {
+                var hm_from = load64(&icmp_slot_from + hm_k * 8);
+                if (load64(&icmp_slot_seq + hm_k * 8) == (0x10000 | seq) && (hm_from == 0 || hm_from == src_ip)) {
                     if (load64(&icmp_slot_rtt + hm_k * 8) == 0 - 1) {
                         var hm_d = sched_clock_us() - load64(&icmp_slot_t0 + hm_k * 8);
                         if (hm_d < 0) { hm_d = 0; }
                         store64(&icmp_slot_rtt + hm_k * 8, hm_d);
-                        store64(&icmp_slot_from + hm_k * 8, src_ip);
                         icmp_rx = icmp_rx + 1;
                         hm_i = hm_k;
-                        hm_k = 16;
+                        hm_k = PROC_MAX;
                     }
                 }
                 hm_k = hm_k + 1;
@@ -182,6 +194,10 @@ fn net_handle_icmp(pkt, icmp_off, icmp_len, src_ip, dst_ip) {
     # Route these two diagnostics to serial_println, which is pure UART port I/O
     # (stateless, no fb cursor / ANSI parser / klug — NOT under console_lock). This
     # preserves the console_lock invariant "no ISR calls kprint" (grep-verified).
+    if (t != 3 && t != 11) { return 0; }
+    if (timer_ticks - icmp_err_tick < 100) { return 0; }
+    icmp_err_tick = timer_ticks;
+    icmp_err_said = icmp_err_said + 1;
     if (t == 3) { serial_println("icmp: dest unreachable", 22); }
     if (t == 11) { serial_println("icmp: time exceeded", 19); }
     return 0;
@@ -223,12 +239,12 @@ fn icmp_ping_us(dst_ip, timeout_us) {
     # 1.49.0 loopback bite 2: a loopback dst (our own net_ip / 127.x) needs no NIC up.
     if (nic_ready() == 0 && net_is_loopback(dst_ip) == 0) { return 0 - 1; }
     var me = proc_current_get();
-    if (me < 0 || me >= 16) { return 0 - 1; }
+    if (me < 0 || me >= PROC_MAX) { return 0 - 1; }
     var pu_f = icmp_begin();
     icmp_seq = (icmp_seq + 1) & 0xFFFF;
     var pu_s = icmp_seq;
     icmp_end(pu_f);
-    icmp_slot_arm(me, pu_s);
+    icmp_slot_arm(me, pu_s, dst_ip);
 
     var dst_mac[8];
     memset(&dst_mac, 0xFF, 6);

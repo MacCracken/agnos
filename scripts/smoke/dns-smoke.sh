@@ -158,6 +158,14 @@ else
     fail=$((fail + 1))
 fi
 
+if grep -qa "dns: reply PASS" "$LOG"; then
+    echo "PASS: only the server's reply to our question is an answer (1.58.0: source, port, question)"
+    pass=$((pass + 1))
+else
+    echo "FAIL: 'dns: reply PASS' not found — a datagram from anyone would name the address"
+    fail=$((fail + 1))
+fi
+
 if grep -qa "dns: resolver=10.0.2.3" "$LOG"; then
     echo "PASS: DHCP option 6 captured (resolver=10.0.2.3)"
     pass=$((pass + 1))

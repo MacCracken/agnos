@@ -223,6 +223,23 @@ fn net_csum_selftest() {
     if (net_udp_buf_len != 4) { ok = 0; kprintln("frag: DF was treated as a fragment - real traffic would die", 59); }
     if (net_drop_ip_frag != d2 + 2) { ok = 0; kprintln("frag: a DF packet was counted as a fragment", 43); }
 
+    # --- UDP LENGTH ARMS (1.58.0) — the frame is arm 6's: valid header sum, UDP checksum 0, length 12 = the payload.
+    # ARM 7 — the header claims more than arrived (a cut datagram): dropped and counted.
+    var d3 = net_drop_udp_len;
+    store8(f + 39, 13);
+    net_udp_buf_len = 0;
+    net_demux_frame(f, 46);
+    if (net_udp_buf_len != 0 || net_drop_udp_len != d3 + 1) { ok = 0; kprintln("csum: a cut UDP datagram was delivered", 38); }
+    # ARM 8 — a length under its own 8-byte header: dropped and counted.
+    store8(f + 39, 7);
+    net_demux_frame(f, 46);
+    if (net_udp_buf_len != 0 || net_drop_udp_len != d3 + 2) { ok = 0; kprintln("csum: a UDP length under 8 was delivered", 40); }
+    # ARM 9 — two bytes more than the datagram: delivered without them.
+    store8(f + 39, 10);
+    net_demux_frame(f, 46);
+    if (net_udp_buf_len != 2 || net_drop_udp_len != d3 + 2) { ok = 0; kprintln("csum: bytes after a UDP datagram were delivered", 47); }
+    store8(f + 39, 12);
+
     if (ok == 1) { kprintln("csum: RX verification OK (accept + IP drop + UDP drop + frag reject)", 68); }
     else { kprintln("csum: RX verification FAIL", 26); }
     return ok;
@@ -398,6 +415,16 @@ fn net_demux_frame(pkt, pkt_len) {
                     # The < 8 guard lives inside net_handle_udp; hoisted because the checksum field
                     # is a fixed-offset read at l4+6/+7 that happens before that call.
                     if (ip_payload_len < 8) { return 0; }
+                    # ⭐ 1.58.0 — THE DATAGRAM IS AS LONG AS ITS OWN HEADER SAYS (RFC 768; Linux __udp4_lib_rcv's
+                    # short-packet drop + pskb_trim_rcsum). The field was never read: a datagram cut short on the way
+                    # was handed over as if it were whole, and one with bytes after its end carried them into the
+                    # program's buffer, or, when it had a checksum, was dropped (the sum covers the UDP length only).
+                    var ulen = (load8(l4 + 4) << 8) | load8(l4 + 5);
+                    if (ulen < 8 || ulen > ip_payload_len) {
+                        net_drop_udp_len = net_drop_udp_len + 1;
+                        return 0;
+                    }
+                    ip_payload_len = ulen;
                     # ⛔ AN ALL-ZERO UDP CHECKSUM MEANS "NOT COMPUTED" (RFC 768) AND MUST BE ACCEPTED.
                     # This is MANDATORY, not an optimisation: udp_build hardcodes store16(pkt + 6, 0),
                     # so EVERY agnos-originated datagram carries zero. Without this skip the loopback

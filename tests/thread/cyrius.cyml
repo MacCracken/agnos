@@ -1,0 +1,17 @@
+[package]
+name = "thrx"
+version = "0.1.0"
+description = "agnos 1.58.0 ring-3 threads (#117 thread_create, #118 thread_exit, #119 futex, #120 thread_self): identity, concurrency, futex, thread pointers, shared descriptors, munmap refusal, slot reuse, and every way a multi-threaded process ends. Seeded as /bin/agnsh AND /bin/thrx by scripts/smoke/thread-ring3-smoke.sh."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.24"
+
+[build]
+entry = "thrx.cyr"
+output = "build/thrx"
+
+# AGNOS ONLY — build with `cyrius build --agnos thrx.cyr <out>`.
+[deps]
+# The FULL closure, transitives included: string and args -> alloc; alloc -> atomic, fnptr, poison (6.6.18+).
+stdlib = ["syscalls", "string", "args", "alloc", "atomic", "fnptr", "poison"]

@@ -597,13 +597,13 @@ fn nvme_identify_ctrl() {
     # SN/MN/FR are space-padded ASCII; kprint with explicit length emits
     # them verbatim. Trailing spaces are fine for an iron post-mortem.
     kprint("nvme: model='", 13);
-    kprint(nvme_ident_kva + 24, 40);
+    blk_print_text(nvme_ident_kva + 24, 40);
     kprintln("'", 1);
     kprint("nvme: serial='", 14);
-    kprint(nvme_ident_kva + 4, 20);
+    blk_print_text(nvme_ident_kva + 4, 20);
     kprintln("'", 1);
     kprint("nvme: firmware='", 16);
-    kprint(nvme_ident_kva + 64, 8);
+    blk_print_text(nvme_ident_kva + 64, 8);
     kprintln("'", 1);
 
     return 1;
@@ -629,9 +629,27 @@ fn nvme_identify_ns(nsid) {
     # [23:16] of the LBAF entry = log2 bytes per LBA (9 → 512B, 12 → 4KB).
     var nsze       = load64(nvme_ident_kva + 0);
     var flbas      = load8 (nvme_ident_kva + 26);
-    var lba_idx    = flbas & 0x0F;
+    var lba_idx    = (flbas & 0x0F) | ((flbas & 0x60) >> 1);   # bits 6:5 are the index's high bits (Linux nvme_lbaf_index)
     var lbaf_entry = load32(nvme_ident_kva + 128 + lba_idx * 4);
     var lbads      = (lbaf_entry >> 16) & 0xFF;
+    # 1.58.0: REFUSED HERE, before the I/O queues exist, not only at registration. (a) The boot demo reads one LBA into
+    # the 4 KB scratch page: an LBA of 8 KB or more made the controller write the pages after it - the I/O and admin
+    # queues first. (b) A format with metadata (MS, LBAF bits 15:0: a 512+8 enterprise format) moves MS more bytes per
+    # LBA than any length here counts: every multi-sector read came back sheared with status 0, every such write
+    # corrupted the disk, and the excess went through PRP2 = 0 to physical page 0. Linux refuses it too (nvme_configure_
+    # metadata: capacity 0 without a metadata-capable path).
+    if (lbads != 9) {
+        if (lbads != 12) {
+            kprint("nvme: ns1 REFUSED - LBA size is 2^", 34); kprint_num(lbads);
+            kprintln(" bytes; only 512 and 4096 are supported", 39);
+            return 0;
+        }
+    }
+    if ((lbaf_entry & 0xFFFF) != 0) {
+        kprint("nvme: ns1 REFUSED - formatted with ", 35); kprint_num(lbaf_entry & 0xFFFF);
+        kprintln(" bytes of metadata per LBA", 26);
+        return 0;
+    }
     var lba_bytes  = 1 << lbads;
 
     nvme_ns1_nsze      = nsze;
@@ -1112,7 +1130,7 @@ fn nvme_ktest_rw() {
     var nv_save_kva = dma_kva(nv_save);
 
     # --- 2. single-LBA write-then-read round-trip at nv_l1 (saved first, restored after) ---
-    if (nvme_read_lba(nv_l1, nv_save) == 0) { pmm_free(nv_save); return 0; }
+    if (nvme_read_lba(nv_l1, nv_save) == 0) { nvme_io_settle(); pmm_free(nv_save); return 0; }
     nvme_zero_page(nvme_read_scratch);
     # Pattern "CYRIUS!!" = bytes 67, 89, 82, 73, 85, 83, 33, 33.
     store8(nvme_scratch_kva + 0, 67);
@@ -1123,9 +1141,9 @@ fn nvme_ktest_rw() {
     store8(nvme_scratch_kva + 5, 83);
     store8(nvme_scratch_kva + 6, 33);
     store8(nvme_scratch_kva + 7, 33);
-    if (nvme_write_lba(nv_l1, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l1, 1, nv_save, nv_save_kva, nv_lb); pmm_free(nv_save); return 0; }
+    if (nvme_write_lba(nv_l1, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l1, 1, nv_save, nv_save_kva, nv_lb); nvme_io_settle(); pmm_free(nv_save); return 0; }
     nvme_zero_page(nvme_read_scratch);
-    if (nvme_read_lba(nv_l1, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l1, 1, nv_save, nv_save_kva, nv_lb); pmm_free(nv_save); return 0; }
+    if (nvme_read_lba(nv_l1, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l1, 1, nv_save, nv_save_kva, nv_lb); nvme_io_settle(); pmm_free(nv_save); return 0; }
     var single_ok = 1;
     if (load8(nvme_scratch_kva + 0) != 67) { single_ok = 0; }
     if (load8(nvme_scratch_kva + 1) != 89) { single_ok = 0; }
@@ -1149,14 +1167,14 @@ fn nvme_ktest_rw() {
     }
 
     # --- 3. multi-LBA at nv_l2.., one page of LBAs (saved first, restored after) ---
-    if (nvme_read_sectors(nv_l2, nv_n, nv_save) == 0) { pmm_free(nv_save); return 0; }
+    if (nvme_read_sectors(nv_l2, nv_n, nv_save) == 0) { nvme_io_settle(); pmm_free(nv_save); return 0; }
     # Fill the 4 KB scratch with a ramp: byte[i] = i & 0xFF.
     for (var j = 0; j < 4096; j = j + 1) {
         store8(nvme_scratch_kva + j, j & 0xFF);
     }
-    if (nvme_write_sectors(nv_l2, nv_n, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l2, nv_n, nv_save, nv_save_kva, 4096); pmm_free(nv_save); return 0; }
+    if (nvme_write_sectors(nv_l2, nv_n, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l2, nv_n, nv_save, nv_save_kva, 4096); nvme_io_settle(); pmm_free(nv_save); return 0; }
     nvme_zero_page(nvme_read_scratch);
-    if (nvme_read_sectors(nv_l2, nv_n, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l2, nv_n, nv_save, nv_save_kva, 4096); pmm_free(nv_save); return 0; }
+    if (nvme_read_sectors(nv_l2, nv_n, nvme_read_scratch) == 0) { nvme_ktest_restore(nv_l2, nv_n, nv_save, nv_save_kva, 4096); nvme_io_settle(); pmm_free(nv_save); return 0; }
     var multi_ok = 1;
     for (var k = 0; k < 4096; k = k + 1) {
         if (load8(nvme_scratch_kva + k) != (k & 0xFF)) {

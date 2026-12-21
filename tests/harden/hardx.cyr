@@ -1,0 +1,173 @@
+# hardx — agnos 1.58.0's ring-3 hardening probe (the P(-1) sweep): arguments and files that HALTED THE MACHINE on 1.57.20, or
+# would be a kernel fault if a check went missing. Seeded as /bin/agnsh on a PLAIN kernel by scripts/smoke/ring3-harden-smoke.sh.
+# Each phase prints `HARD-<name>-OK` or `HARD-<name>-BAD code=N`; a kernel that halts prints neither. Ends `HARD-DONE`, exit 0.
+
+var o_lb[32];
+var O_LN = 0;
+fn o_flush() { if (O_LN > 0) { syscall(1, 1, &o_lb, O_LN, 0); } O_LN = 0; return 0; }
+fn o_putc(ch) {
+    if (O_LN >= 250) { o_flush(); }
+    store8(&o_lb + O_LN, ch);
+    O_LN = O_LN + 1;
+    if (ch == 10) { o_flush(); }
+    return 0;
+}
+fn o_out(s) { var i = 0; while (load8(s + i) != 0) { o_putc(load8(s + i)); i = i + 1; } return 0; }
+fn o_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { o_putc(45); n = 0 - n; }
+    if (n == 0) { o_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; o_putc(load8(&b + i)); }
+    return 0;
+}
+fn o_kv(k, v) { o_out(" "); o_out(k); o_out("="); o_num(v); return 0; }
+fn verdict(name, code, x, y) {
+    o_out("HARD-"); o_out(name);
+    if (code == 0) { o_out("-OK"); } else { o_out("-BAD"); o_kv("code", code); }
+    o_kv("x", x); o_kv("y", y); o_out("\n");
+    return code;
+}
+fn s_eq(a, b) {
+    var i = 0;
+    while (1) {
+        if (load8(a + i) != load8(b + i)) { return 0; }
+        if (load8(a + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── WPROT: the kernel refuses to WRITE a read-only user page (it used to halt the machine: `read` into the caller's text) ──
+fn victim(a) { return a * 3 + 7; }
+fn ph_wprot() {
+    var fd = syscall(7, "/bin/agnsh", 10, 0, 0);
+    if (syscall(5, fd, &victim, 8, 0) != 0 - 1) { return verdict("WPROT", 1, 0, 0); }          # read#5
+    if (syscall(33, "/bin", 4, &victim, 0) != 0 - 1) { return verdict("WPROT", 2, 0, 0); }     # stat#33
+    if (syscall(45, &victim, 8, 0, 0) != 0 - 1) { return verdict("WPROT", 3, 0, 0); }          # getrandom#45
+    if (syscall(35, &victim, 0, 0, 0) != 0 - 1) { return verdict("WPROT", 4, 0, 0); }          # sysinfo#35
+    if (syscall(25, &victim, 0, 0, 0) != 0 - 1) { return verdict("WPROT", 5, 0, 0); }          # pipe#25
+    if (syscall(99, &victim, 1, 0, 0) != 0 - 1) { return verdict("WPROT", 6, 0, 0); }          # proclist#99
+    if (syscall(113, &victim, 64, 0, 0) != 0 - 1) { return verdict("WPROT", 7, 0, 0); }        # getcwd#113
+    if (syscall(1, 1, &victim, 0, 0) < 0) { return verdict("WPROT", 8, 0, 0); }                # reading it stays legal
+    syscall(6, fd, 0, 0, 0);
+    if (victim(5) != 22) { return verdict("WPROT", 9, victim(5), 0); }
+    return verdict("WPROT", 0, 0, 0);
+}
+
+# ── ELF: program headers and entry points no loader may follow. The files are written here and run through #43 and #3. ──
+var img[512];                      # module scope: 4096 BYTES
+fn w16(o, v) { store8(&img + o, v & 0xFF); store8(&img + o + 1, (v >> 8) & 0xFF); return 0; }
+fn mk_elf(entry, phoff, phnum, v2) {
+    var i = 0;
+    while (i < 512) { store64(&img + i * 8, 0); i = i + 1; }
+    store32(&img, 0x464C457F); store32(&img + 4, 0x00010102);
+    w16(16, 2); w16(18, 62); store32(&img + 20, 1);
+    store64(&img + 24, entry); store64(&img + 32, phoff);
+    w16(52, 64); w16(54, 56); w16(56, phnum);
+    i = 0;
+    while (i < 2) {
+        var p = &img + 64 + i * 56;
+        store32(p, 1); store32(p + 4, 5);
+        store64(p + 16, 0x400000 + i * v2); store64(p + 24, 0x400000 + i * v2);
+        store64(p + 32, 4096); store64(p + 40, 4096); store64(p + 48, 0x200000);
+        i = i + 1;
+    }
+    store32(&img + 256, 0xFF31C031); store32(&img + 260, 0xFEEB050F);    # xor eax,eax; xor edi,edi; syscall; jmp $
+    return 0;
+}
+fn run43(len) {
+    syscall(30, "/hx", 3, 0, 0);
+    var fd = syscall(7, "/hx", 3, 0x301, 0);
+    if (fd < 0) { return 0 - 900; }
+    syscall(1, fd, &img, len, 0);
+    syscall(6, fd, 0, 0, 0);
+    var p = syscall(43, "/hx", 3, 0, 0);
+    if (p > 0) { return 1000 + syscall(4, 0x100 | p, 0, 0, 0); }
+    return p;
+}
+fn run3(len) {
+    var p = syscall(3, &img, len, 0, 0);
+    if (p > 0) { return 1000 + syscall(4, 0x100 | p, 0, 0, 0); }
+    return p;
+}
+fn ph_elf() {
+    mk_elf(0x400100, 64, 1, 0);
+    if (run43(4096) != 1000) { return verdict("ELF", 1, run43(4096), 0); }                   # the honest one runs: exit 0
+    if (run3(4096) != 1000) { return verdict("ELF", 2, run3(4096), 0); }
+    var k = 0;
+    while (k < 6) {
+        if (k == 0) { mk_elf(0x400100, 0 - 0x100000000, 1, 0); }                             # e_phoff below the header
+        if (k == 1) { mk_elf(0x400100, 0x4000000000000000 * 2, 1, 0); }                      # ... and non-canonical
+        if (k == 2) { mk_elf(0x400100, 0 - 56, 1, 0); }
+        if (k == 3) { mk_elf(0x0000800000000000, 64, 1, 0); }                                # a non-canonical entry point
+        if (k == 4) { mk_elf(0x7FFFFFFFFFFFF000, 64, 1, 0); }
+        if (k == 5) { mk_elf(0x400100, 64, 2, 0x1000); }                                     # two segments in one 2 MB page
+        var r = run43(4096);
+        if (r >= 0) { return verdict("ELF", 10 + k, r, 0); }
+        r = run3(4096);
+        if (r >= 0) { return verdict("ELF", 20 + k, r, 0); }
+        k = k + 1;
+    }
+    syscall(30, "/hx", 3, 0, 0);
+    return verdict("ELF", 0, 0, 0);
+}
+
+# ── FAULTS: every CPU exception a ring-3 instruction can raise ends that process, and only it. Each child is a fork#96 that
+# raises one; its status is 128 + the vector. REGISTER CONTRACT of each block: no inputs, no outputs; it does not come back.
+fn raise(v) {
+    if (v == 0) { asm { 0x31; 0xD2; 0x31; 0xC9; 0xB8; 0x01; 0x00; 0x00; 0x00; 0xF7; 0xF1; } }        # div by 0: #DE
+    if (v == 6) { asm { 0x0F; 0x0B; } }                                                              # ud2: #UD
+    if (v == 12) { asm { 0x48; 0xBC; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x80; 0x50; } }       # rsp = 1 << 63; push rax: #SS
+    if (v == 13) { asm { 0xF4; } }                                                                   # hlt: #GP
+    if (v == 14) { store64(0x3F000000, 1); }                                                         # an unmapped page: #PF
+    # x87: fninit; fldcw with ZM clear; 1 / 0; fwait: #MF
+    if (v == 16) { asm { 0x48; 0x83; 0xEC; 0x08; 0xDB; 0xE3; 0xC7; 0x04; 0x24; 0x7B; 0x03; 0x00; 0x00; 0xD9; 0x2C; 0x24; 0xD9; 0xE8; 0xD9; 0xEE; 0xDE; 0xF9; 0x9B; } }
+    # SSE: ldmxcsr with ZM clear; 1.0 / 0.0: #XM
+    if (v == 19) { asm { 0x48; 0x83; 0xEC; 0x08; 0xC7; 0x04; 0x24; 0x80; 0x1D; 0x00; 0x00; 0x0F; 0xAE; 0x14; 0x24; 0x0F; 0x57; 0xC9; 0xB8; 0x01; 0x00; 0x00; 0x00; 0xF2; 0x0F; 0x2A; 0xC0; 0xF2; 0x0F; 0x5E; 0xC1; } }
+    return 0;
+}
+fn ph_faults() {
+    var skipped = 0;
+    var k = 0;
+    while (k < 7) {
+        var v = 0;
+        if (k == 1) { v = 6; }
+        if (k == 2) { v = 13; }
+        if (k == 3) { v = 14; }
+        if (k == 4) { v = 16; }
+        if (k == 5) { v = 19; }
+        if (k == 6) { v = 12; }
+        var p = syscall(96, 0, 0, 0, 0);
+        if (p == 0) { raise(v); die(99); }
+        if (p < 0) { return verdict("FAULTS", 1, p, v); }
+        var t = syscall(40, 0, 0, 0, 0);
+        var r = 0 - 2;
+        while (r == 0 - 2) {
+            r = syscall(4, p, 0, 0, 0);
+            if (syscall(40, 0, 0, 0, 0) - t > 3000) { syscall(16, p, 9, 0, 0); return verdict("FAULTS", 2, v, 0); }   # it neither ended nor returned
+            syscall(41, 5, 0, 0, 0);
+        }
+        # QEMU's TCG raises no SSE exception, and #GP for a non-canonical stack address. The smoke accepts either without KVM only.
+        if (v == 19 && r == 99) { skipped = 19; }
+        elif (v == 12 && r == 141) { skipped = 12; }
+        elif (r != 128 + v) { return verdict("FAULTS", 3, r, v); }
+        k = k + 1;
+    }
+    return verdict("FAULTS", 0, k, skipped);
+}
+
+var si[64];
+fn die(code) { syscall(0, code, 0, 0, 0); while (1) { } return 0; }
+fn _entry() {
+    args_init();
+    o_out("HARD-START\n");
+    ph_wprot();
+    ph_elf();
+    ph_faults();
+    o_out("HARD-DONE\n");
+    die(0);
+    return 0;
+}
+_entry();

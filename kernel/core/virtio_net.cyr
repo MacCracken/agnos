@@ -414,7 +414,7 @@ fn virtio_net_init() {
     if (idx < 0) { idx = pci_find(0x1AF4, 0x1000); }
     if (idx < 0) { return 0 - 1; }
 
-    pci_enable_bus_master(PciDev_slot(pci_devs + idx * 32));
+    pci_enable_bus_master_idx(idx);          # 1.58.0: its own bus and function - the slot-only form always wrote bus 0, function 0
 
     if (vnet_scan_caps(idx) < 0) { return 0 - 1; }
 

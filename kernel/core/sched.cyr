@@ -417,7 +417,7 @@ fn sched_fix_live_frame(isr_rsp) {
 # 1.53.x B5 migration witness — a PERSISTENT per-pid last-cpu (NOT proc_on_cpu, which
 # on_cpu_set clears to -1 on every deschedule, so it can never witness a cpuX->cpuY move).
 # Stamped at the pick site below; the -smp verify reports fpctxsw_migrations (a SOFT gate).
-var proc_last_cpu[16];
+var proc_last_cpu[PROC_MAX];
 var fpctxsw_migrations = 0;
 #endif
 
@@ -469,6 +469,7 @@ fn sched_cpl0_switch_ok(isr_rsp) {
     if (cs_cur < 0) { return 1; }
     if (cs_cur >= proc_count) { return 1; }
     if (load64(&proc_table + cs_cur * 176 + 8) == 0) { return 1; }
+    if (load64(&thr_gone + cs_cur * 8) != 0) { return 1; }      # 1.58.0: a thread that left the address space (thr_end) runs its tail on 0x1000
     if (lc_dying_done(cs_cur) == 1) { return 1; }               # 1.57.14: a fault death, its reap owed (above)
     if (sched_live_cr3_ok(cs_cur) == 0) { return 0; }
     return 1;
@@ -795,7 +796,10 @@ fn sched_yield_kernel() {
     if (ycur < 0) { return 0; }
     if (ycur >= proc_count) { return 0; }
     if (sched_live_cr3_ok(ycur) == 0) { return 0; }
-    return sched_switch_vol(1);
+    var yk_h = tg_klock_drop(ycur);                    # 1.58.0: a thread that gives up the CPU gives up its process's lock
+    var yk_s = sched_switch_vol(1);
+    if (yk_h == 1) { tg_klock_retake(ycur); }
+    return yk_s;
 }
 
 # ═══════════════ 1.57.7 (Path 2, S3.6) — THE YIELD PARK (docs/architecture/blocking-waits.md "yield and park") ═══════════════
@@ -849,10 +853,12 @@ fn sched_halt_window(hw_k, hw_t) {
     var hw_f = kbd_irq_save();                               # IF=0 (already 0 in a syscall; defensive)
     var hw_c = pcpu_cpu();
     var hw_me = proc_current_get();
+    var hw_h = tg_klock_drop(hw_me);                         # 1.58.0: a parked thread holds no process lock (dropped BEFORE the scan: it may wake a sibling for us to find)
     if (hw_c < 4) { store64(&cpu_in_halt + hw_c * 8, 1); store64(&cpu_kickable + hw_c * 8, hw_k); }
     arch_mfence();                                           # ⛔ PUBLISH "halted/kickable" BEFORE THE SCAN (Dekker)
     if (sched_ready_for_me(hw_me) != 0) {
         if (hw_c < 4) { store64(&cpu_kickable + hw_c * 8, 0); store64(&cpu_in_halt + hw_c * 8, 0); }
+        if (hw_h == 1) { tg_klock_retake(hw_me); }
         kbd_irq_restore(hw_f);
         return 0;
     }
@@ -861,6 +867,7 @@ fn sched_halt_window(hw_k, hw_t) {
     asm { 0xFA; }                                            # cli — contract: no inputs/outputs; clears IF
     var hw_c2 = pcpu_cpu();                                  # R4: RE-READ — we may have resumed on another CPU
     if (hw_c2 < 4) { store64(&cpu_kickable + hw_c2 * 8, 0); store64(&cpu_in_halt + hw_c2 * 8, 0); }
+    if (hw_h == 1) { tg_klock_retake(hw_me); }
     kbd_irq_restore(hw_f);
     return 1;
 }
@@ -918,15 +925,16 @@ fn sys_sched_yield_k() { sched_yield_or_halt(2, 0 - 1); return 0; }
 # a CPU the target itself parked "run me asap". No init override, no sibling or descendant reach.
 fn yt_auth_ok(me, t) {
     if (t < 0) { return 0; }
-    if (t >= 16) { return 0; }
+    if (t >= PROC_MAX) { return 0; }
     if (t >= proc_count) { return 0; }
     if (proc_is_user(t) == 0) { return 0; }
     var ya_st = load64(&proc_table + t * 176 + 8);
     if (ya_st == 0) { return 0; }
     if (ya_st == 3) { return 0; }
     if (ya_st == 4) { return 0; }
-    if (proc_is_child_of(t, me) == 1) { return 1; }
-    if (proc_is_child_of(me, t) == 1) { return 1; }
+    if (proc_tg(t) == proc_tg(me)) { return 1; }               # 1.58.0: a thread of the same process (Linux yield_to's own rule)
+    if (proc_is_child_of(t, proc_tg(me)) == 1) { return 1; }
+    if (proc_is_child_of(proc_tg(me), t) == 1) { return 1; }
     return 0;
 }
 
@@ -1076,7 +1084,7 @@ fn sched_kick_mask(m, from_tick) {
     if (m == 0) { return 0; }
     var km_kicked = 0;
     var km_i = 0;
-    while (km_i < 16) {
+    while (km_i < PROC_MAX) {
         if (((m >> km_i) & 1) == 1) {
             var km_go = 1;
             if (from_tick == 1) {
@@ -1114,7 +1122,7 @@ fn sched_kick_target(t, kt_me) {
     if (cpu_count < 2) { return 0; }
     if (apic_enabled == 0) { return 0; }
     if (t < 0) { return 0; }
-    if (t >= 16) { return 0; }
+    if (t >= PROC_MAX) { return 0; }
     var kt_st = load64(&proc_table + t * 176 + 8);
     if (kt_st == 1) { sched_kick_for(t, 0); return 1; }
     if (kt_st != 2) { return 0; }
@@ -1285,6 +1293,7 @@ fn wq_deadline_after_us(us) {
 # ⚠ R4/R6 PER-CPU SCRATCH (percpu_audit): pcpu_spawn_elf_buf, pcpu_spawn_path_buf, pcpu_spawn_env_buf,
 # pcpu_sc_path (1.57.18, was pcpu_sc_open_abs), pcpu_sc_gpuop, fb_scale's row buffer, gpu_texl_stage (syscall.cyr), pcpu_elf_hdr_buf,
 # pcpu_exec_env_src/len (elf.cyr) — never add a wq_* call inside one of their live spans.
+var wq_seq = 0;                             # 1.58.0: one tick per wq_arm; proc_wait_seq[p] = its value at p's last arm
 var wq_ntimed = 0;                          # procs with a deadline (stale-HIGH allowed; wq_tick recounts exactly)
 var wq_min_deadline = 0x7FFFFFFFFFFFFFFF;   # earliest deadline (stale-LOW allowed: an early rescan)
 var wq_if1_said = 0;
@@ -1367,6 +1376,8 @@ fn wq_arm(key, dl) {
     store64(&proc_wait_key + wa_p * 8, key);
     store64(&proc_wait_deadline + wa_p * 8, dl);
     store64(&proc_wake_reason + wa_p * 8, 0);
+    wq_seq = wq_seq + 1;                               # 1.58.0: arrival order, for wq_wake_n
+    store64(&proc_wait_seq + wa_p * 8, wq_seq);
     if (dl != 0) {
         wq_ntimed = wq_ntimed + 1;
         if (dl < wq_min_deadline) { wq_min_deadline = dl; }
@@ -1416,7 +1427,18 @@ fn wq_cancel() {
 # ⛔ A refusal with state 6 still published is a CALLER BUG (wq_can_block proved every pre-lock guard): it is
 # fatal and loud. A state-1 return (a pre-lock guard refused AFTER an early wake) is repaired and reported.
 # State 0 after the return is legal (a remote retire): the proc leaves at its next switch.
+# ⭐ 1.58.0: a thread of a multi-threaded process gives up its process's kernel lock for the sleep and has it again when
+# this returns (core/thread.cyr, "the process lock") — so every caller re-checks its condition exactly as before, and may
+# find that a sibling changed the descriptor, the watch list or the mapping meanwhile.
 fn wq_sleep() {
+    if (thr_groups == 0) { return wq_sleep_raw(); }    # nobody has a process lock to drop (and no LAPIC read for it)
+    var wl_p = proc_current_get();
+    var wl_h = tg_klock_drop(wl_p);
+    var wl_r = wq_sleep_raw();
+    if (wl_h == 1) { tg_klock_retake(wl_p); }
+    return wl_r;
+}
+fn wq_sleep_raw() {
     wq_assert_if0();
     var ws_p = proc_current_get();
     var ws_c0 = pcpu_cpu();
@@ -1526,15 +1548,16 @@ fn wq_wake_anybit(wb_cls, wb_bits) {
 # ⭐ 1.57.17 — THE epoll_wait#21 WAKE SOURCES (docs/architecture/blocking-waits.md § epoll_wait; the wait is ep_wait,
 # syscall.cyr). A blocking epoll_wait arms WK_EPOLL | <the TCP slots it watches> and is made READY by:
 #   a TCP event on a watched slot   ep_wake_tcp (net_handle_tcp after its unlock; tcp_retx_tick's exhaustion mask)
+#   a key, a pipe's bytes / room / last close   ep_wake_keys (hid_kb_push), ep_wake_pipe (1.58.0, below)
 #   a signal posted to the waiter   ep_sig_locked (every ordinary-signal post, under sched_lock)
 #   a timerfd it watches coming due its deadline (the earliest next_fire among the watches)
 #   a lifecycle kill / stop          wq_interrupt_locked (WR_SIGNAL, as every canonical wait)
 #   ep_waiters  pid bit set while that pid is inside a BLOCKING epoll_wait (lock or at entry, lock and at exit): the
-#               TCP gate only — a stale bit costs one empty wq_wake_anybit scan, never a missed wake.
+#               event wakes' gate — a stale bit costs one empty wq_wake_anybit scan, never a missed wake.
 #   ep_signew   per pid: the signals POSTED to it since its blocking epoll_wait began (the waiter zeroes it at entry
 #               and tests it for the EINTR answer). No scrub at proc_alloc_slot: every wait zeroes it first.
 var ep_waiters = 0;
-var ep_signew[16];
+var ep_signew[PROC_MAX];
 # TCP slots whose epoll readiness may have RISEN (data queued, a FIN or a RST, the held segment ACKed, a passive child
 # ESTABLISHED -> its LISTENER, retransmit exhaustion). Called AFTER tcp_unlock, whose xchg is a full fence: the
 # condition stores are visible before the gate load below. The waiter sets its ep_waiters bit (lock or, a full fence)
@@ -1545,15 +1568,49 @@ fn ep_wake_tcp(et_m) {
     if (ep_waiters == 0) { return 0; }
     return wq_wake_anybit(WK_EPOLL, et_m & 0xFF);
 }
+# ⭐ 1.58.0 — THE KEY RING AND PIPES (issue 2026-12-21-raw-keys-and-pipes-cannot-be-waited-on). Two more kinds of bit in
+# the WK_EPOLL key, above the channels' 8..39: bit 40 = the wait watches the raw key ring (EP_KEYS); bits 41..55 = it
+# watches a pipe whose buffer hashes there. A pipe has no small number of its own, so its page picks one of 15 bits: two
+# pipes that share a bit wake each other's waiters for one scan that finds nothing, and no wake can miss. Both follow
+# ep_wake_tcp's order: the caller has stored its condition and passed a full fence (the xchg of input_spin_unlock,
+# pipe_spin_unlock or sched_spin_unlock) before the gate load here. ep_wake_keys runs in interrupt context too
+# (hid_kb_push): wq_wake_anybit saves IF and takes sched_lock alone, as wq_wake(WK_KBD) beside it does.
+var EP_KEYS_BIT = 0x10000000000;               # 1 << 40
+var EP_PIPE_BITS = 0xFFFE0000000000;           # bits 41..55
+fn ep_pipe_bit(pb) { return 1 << (41 + ((pb >> 12) & 0xFFFFFFFFF) % 15); }
+fn ep_wake_keys() {
+    if (ep_waiters == 0) { return 0; }
+    return wq_wake_anybit(WK_EPOLL, EP_KEYS_BIT);
+}
+fn ep_wake_pipe(bits) {
+    if (ep_waiters == 0) { return 0; }
+    return wq_wake_anybit(WK_EPOLL, bits);
+}
 # Signal `sig` was just posted to `t` (its proc_signals bit is set). CALLER HOLDS sched_lock — every post site does:
 # kill#16's proc_sig_locked, SIGCONT's proc_cont_locked, console_winch_post (SIGWINCH), a terminal channel's SIGWINCH in
 # syscall.cyr chan_winch_post_locked (1.57.17 merge), SIGCHLD in proc_death_finish.
 # Records it for the EINTR test and, when t is BLOCKED in epoll_wait, makes it READY with WR_EVENT (an ordinary signal
 # is not a lifecycle interrupt: the wait re-scans — a watched signalfd now reports — and answers -4 only when nothing
 # is ready and the signal is not blocked by sigprocmask#17). 1 = woke t: the caller kicks t's CPU after its unlock.
+# 1.58.0: returns the MASK of slots it woke. The signal is the process's; each thread blocked in epoll_wait#21 re-scans.
 fn ep_sig_locked(t, sig) {
     if (t < 0) { return 0; }
-    if (t >= 16) { return 0; }
+    if (t >= PROC_MAX) { return 0; }
+    if (tg_is_multi(t) == 0) {
+        if (ep_sig_one_locked(t, sig) == 1) { return 1 << t; }
+        return 0;
+    }
+    var es_m = 0;
+    var es_i = 0;
+    while (es_i < proc_count) {
+        if (tg_member_live(es_i, t) == 1) { if (ep_sig_one_locked(es_i, sig) == 1) { es_m = es_m | (1 << es_i); } }
+        es_i = es_i + 1;
+    }
+    return es_m;
+}
+fn ep_sig_one_locked(t, sig) {
+    if (t < 0) { return 0; }
+    if (t >= PROC_MAX) { return 0; }
     atomic_or64(&ep_signew + t * 8, 1 << sig);
     if (load64(&proc_table + t * 176 + 8) != 6) { return 0; }
     if ((load64(&proc_wait_key + t * 8) & 0xFF00000000000000) != WK_EPOLL) { return 0; }
@@ -1675,8 +1732,21 @@ fn proc_kill_mark_locked(t, sig) {
 # The lifecycle mask block `lm` is a function-local `var x[32]` (32 BYTES = 4 u64): +0 claim, +8 kick, +16 stop-claimed,
 # +24 cont; each a `1 << pid` mask.
 fn lm_or(lm, off, t) { store64(lm + off, load64(lm + off) | (1 << t)); return 0; }
+fn lm_or_m(lm, off, m) { store64(lm + off, load64(lm + off) | m); return 0; }
 fn lm_zero(lm) { store64(lm, 0); store64(lm + 8, 0); store64(lm + 16, 0); store64(lm + 24, 0); return 0; }
+# ⭐ 1.58.0: 9 / 19 / 18 are the PROCESS's: each thread is ended, stopped or continued at its own boundary. The first
+# signal to end the process decides its status, and the last thread out runs the death chain (core/thread.cyr thr_end).
 fn proc_kill_locked(t, sig, lm) {
+    if (tg_is_multi(t) == 0) { return proc_kill_one_locked(t, sig, lm); }
+    tg_end_mark_locked(t, 128 + sig, sig);
+    var kg_i = 0;
+    while (kg_i < proc_count) {
+        if (tg_member_live(kg_i, t) == 1) { proc_kill_one_locked(kg_i, sig, lm); }
+        kg_i = kg_i + 1;
+    }
+    return 0;
+}
+fn proc_kill_one_locked(t, sig, lm) {
     var kl_a = lc_kill_action(lc_st(t), proc_is_user(t), proc_claimable_locked(t));
     if (kl_a == 0) { return 0; }
     if (kl_a == (0 - 1)) { return 0 - 1; }
@@ -1689,6 +1759,16 @@ fn proc_kill_locked(t, sig, lm) {
     return 0;
 }
 fn proc_stop_locked(t, lm, tree) {
+    if (tg_is_multi(t) == 0) { return proc_stop_one_locked(t, lm, tree); }
+    var sg_r = 0;
+    var sg_i = 0;
+    while (sg_i < proc_count) {
+        if (tg_member_live(sg_i, t) == 1) { if (proc_stop_one_locked(sg_i, lm, tree) != 0) { sg_r = 0 - 1; } }
+        sg_i = sg_i + 1;
+    }
+    return sg_r;
+}
+fn proc_stop_one_locked(t, lm, tree) {
     var st_a = lc_stop_action(lc_st(t), proc_is_user(t), lc_kp(t), proc_stoppable(t), proc_parent_live(t), proc_claimable_locked(t));
     if (st_a == 0) { return 0; }
     if (st_a == (0 - 1)) { return 0 - 1; }
@@ -1706,7 +1786,29 @@ fn proc_stop_locked(t, lm, tree) {
     lm_or(lm, 8, t);
     return 0;
 }
+# The threads of c's group that are STOPPED run again and no stop stays pending. The mask of slots made READY.
+fn tg_cont_threads_locked(c) {
+    var ct_m = 0;
+    var ct_i = 0;
+    while (ct_i < proc_count) {
+        if (tg_member_live(ct_i, c) == 1) {
+            lc_sp_set(ct_i, 0);
+            if (lc_st(ct_i) == 5) { lc_st_set(ct_i, 1); ct_m = ct_m | (1 << ct_i); }
+        }
+        ct_i = ct_i + 1;
+    }
+    return ct_m;
+}
 fn proc_cont_locked(t, lm) {
+    if (tg_is_multi(t) == 1) {
+        if (lc_st(t) == 0 || lc_dying_done(t) == 1) { return 0; }
+        var cg_m = tg_cont_threads_locked(t);
+        lm_or_m(lm, 8, cg_m);
+        if (cg_m != 0) { lm_or(lm, 24, t); }
+        atomic_or64(&proc_signals + t * 8, 1 << 18);
+        lm_or_m(lm, 8, ep_sig_locked(t, 18));
+        return 0;
+    }
     var co_st = lc_st(t);
     if (co_st == 0) { return 0; }
     if (co_st == 4) { return 0; }
@@ -1715,18 +1817,19 @@ fn proc_cont_locked(t, lm) {
     lc_sp_set(t, 0);
     if (co_st == 5) { lc_st_set(t, 1); lm_or(lm, 8, t); lm_or(lm, 24, t); }
     atomic_or64(&proc_signals + t * 8, 1 << 18);                        # D3: 18 still sets its signalfd bit
-    if (ep_sig_locked(t, 18) == 1) { lm_or(lm, 8, t); }                 # 1.57.17: an epoll_wait#21 waiter re-scans
+    lm_or_m(lm, 8, ep_sig_locked(t, 18));                 # 1.57.17: an epoll_wait#21 waiter re-scans
     return 0;
 }
 # A SIGKILL of a #37 waiter kills its foreground child (and that child's, while it waits too — chain <= 16).
 fn proc_fg_chain_kill_locked(t, lm) {
     var fc_x = t;
     var fc_i = 0;
-    while (fc_i < 16) {
+    while (fc_i < PROC_MAX) {
         var fc_c = proc_fgwait_get(fc_x) - 1;
         if (fc_c < 0) { return 0; }
         if (fc_c >= proc_count) { return 0; }
         if (fc_c == fc_x) { return 0; }
+        if (proc_is_child_of(fc_c, fc_x) == 0) { return 0; }                 # 1.58.0: never past a slot that is somebody else's now
         proc_kill_locked(fc_c, SIG_KILL, lm);
         fc_x = fc_c;
         fc_i = fc_i + 1;
@@ -1742,7 +1845,7 @@ fn proc_sig_locked(t, sig, lm, tree) {
     if (sig == SIG_STOP) { return proc_stop_locked(t, lm, tree); }
     if (sig == SIG_CONT) { return proc_cont_locked(t, lm); }
     atomic_or64(&proc_signals + t * 8, 1 << sig);                       # SIGTERM & co: a bit, no default action (D3)
-    if (ep_sig_locked(t, sig) == 1) { lm_or(lm, 8, t); }                # 1.57.17: ends an epoll_wait#21 (a signalfd, or -4)
+    lm_or_m(lm, 8, ep_sig_locked(t, sig));                # 1.57.17: ends an epoll_wait#21 (a signalfd, or -4)
     return 0;
 }
 
@@ -1787,11 +1890,11 @@ fn console_winch_post() {
     sched_spin_lock();
     var wp_q = 0;
     while (wp_q < proc_count) {
-        if (lc_st(wp_q) != 0 && lc_dying_done(wp_q) == 0) {   # 1.57.13 merge: a tick death waiting DYING for its owed reap is not a watcher
+        if (lc_st(wp_q) != 0 && lc_dying_done(wp_q) == 0 && proc_is_thread(wp_q) == 0) {   # 1.57.13 merge: a tick death waiting DYING for its owed reap is not a watcher
             if (proc_is_user(wp_q) == 1) {
                 if (proc_watches_sig(wp_q, SIG_WINCH) == 1) {
                     atomic_or64(&proc_signals + wp_q * 8, 1 << SIG_WINCH);
-                    if (ep_sig_locked(wp_q, SIG_WINCH) == 1) { wp_k = wp_k | (1 << wp_q); }
+                    wp_k = wp_k | ep_sig_locked(wp_q, SIG_WINCH);
                     wp_n = wp_n + 1;
                 }
             }
@@ -1844,13 +1947,13 @@ fn proc_signal_deliver(caller, t, sig, flags) {
 # deaths. k = the pending kill, not the delivered signal: the FIRST kill wins.
 fn lifecycle_after_unlock(lm) {
     var au_q = 0;
-    while (au_q < 16) {
-        if (((load64(lm + 16) >> au_q) & 1) == 1) { lifecycle_trace(LT_STOP, au_q, 0, VIA_CLAIM); }
+    while (au_q < PROC_MAX) {
+        if (((load64(lm + 16) >> au_q) & 1) == 1 && proc_is_thread(au_q) == 0) { lifecycle_trace(LT_STOP, au_q, 0, VIA_CLAIM); }
         if (((load64(lm + 24) >> au_q) & 1) == 1) { lifecycle_trace(LT_CONT, au_q, 0, VIA_SIG); }
         if (((load64(lm) >> au_q) & 1) == 1) {
             if (load64(&proc_cs + au_q * 8) != 0x23) { fg_latch(32, "lifecycle: claimed a kernel continuation", 40); }   # INV-L1 tripwire (denied)
             var au_k = lc_kp(au_q);
-            proc_death(au_q, 128 + au_k, au_k, VIA_CLAIM);
+            proc_end(au_q, 128 + au_k, au_k, VIA_CLAIM);
         }
         au_q = au_q + 1;
     }
@@ -1877,9 +1980,10 @@ fn lifecycle_after_unlock(lm) {
 # and every holder runs IF=0 (INV-5), so no holder on this CPU was interrupted. Takes no other lock, allocates nothing.
 # Per-tick cost for an uncapped proc: one load + one compare. Fires once (an earlier kill wins, proc_kill_mark_locked).
 fn lim_cpu_tick_head(p) {
-    var hc = load64(&proc_cpu_cap + p * 8);        # p bounded by the caller
+    var hl = proc_tg(p);                           # 1.58.0: the cap and the ticks are the PROCESS's (p bounded by the caller)
+    var hc = load64(&proc_cpu_cap + hl * 8);
     if (hc == 0) { return 0; }
-    if (load64(&proc_ticks + p * 8) < hc) { return 0; }
+    if (load64(&proc_ticks + hl * 8) < hc) { return 0; }
     if (load64(&proc_kill_pending + p * 8) != 0) { return 0; }
     if (sched_active != 1) { return 0; }
     if (proc_is_user(p) == 0) { return 0; }
@@ -1892,7 +1996,7 @@ fn lim_cpu_tick_head(p) {
 }
 fn proc_tick_lifecycle(isr_rsp, tl_p) {
     if (tl_p < 0) { return 0; }
-    if (tl_p >= 16) { return 0; }
+    if (tl_p >= PROC_MAX) { return 0; }
     lim_cpu_tick_head(tl_p);                                   # S8: the CPU cap (its own lock section, never nested)
     if ((load64(&proc_kill_pending + tl_p * 8) | load64(&proc_stop_pending + tl_p * 8)) == 0) { return 0; }
     if ((load64(isr_rsp + 128) & 3) != 3) { return 0; }        # ⛔ INV-L2: a CPL3 frame only (load-bearing)
@@ -1900,7 +2004,11 @@ fn proc_tick_lifecycle(isr_rsp, tl_p) {
     if (preempt_count_get() != 0) { return 0; }
     if (proc_count < 2) { return 0; }
     if (sched_idle_pid_get() < 0) { return 0; }
-    if (idle_owner_get(tl_p) != (0 - 1)) { return 0; }         # unpinned only
+    if (idle_owner_get(tl_p) != (0 - 1)) {                     # unpinned only ...
+        # ... but 1.58.0: a pinned thread of a process that is ENDING dies here like the others (a fault ends it in the same
+        # context). Spinning in ring 3 it reaches no other boundary, and its process, with kmain waiting on it, never ended.
+        if (load64(&tg_end + proc_tg(tl_p) * 8) == 0) { return 0; }
+    }
     if (proc_is_user(tl_p) == 0) { return 0; }
     preempt_disable();                                         # the chain runs as ISR body: wq_can_block() == 0 inside it
     var tl_f = kbd_irq_save();
@@ -1911,8 +2019,8 @@ fn proc_tick_lifecycle(isr_rsp, tl_p) {
     if (tl_act == 3) { lc_sp_set(tl_p, 0); }
     sched_spin_unlock();
     kbd_irq_restore(tl_f);
-    if (tl_act == 1) { proc_death(tl_p, 128 + tl_k, tl_k, VIA_TICK); }
-    if (tl_act == 2) { lifecycle_trace(LT_STOP, tl_p, 0, VIA_TICK); }
+    if (tl_act == 1) { proc_end(tl_p, 128 + tl_k, tl_k, VIA_TICK); }
+    if (tl_act == 2 && proc_is_thread(tl_p) == 0) { lifecycle_trace(LT_STOP, tl_p, 0, VIA_TICK); }
     preempt_enable();
     return tl_act;
 }
@@ -1921,7 +2029,7 @@ fn proc_tick_lifecycle(isr_rsp, tl_p) {
 # kstack_check_entry returned at entry: a per-PROCESS fact, valid across a block / migration inside the dispatch.
 fn proc_b1_check(me) {
     if (me < 0) { return 0; }
-    if (me >= 16) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
     if ((load64(&proc_kill_pending + me * 8) | load64(&proc_stop_pending + me * 8) | klug_spill_owed | zfs_wp_owed | proc_orphan_owed) == 0) { return 0; }
     return proc_b1(me);
 }
@@ -1947,7 +2055,7 @@ fn proc_b1(me) {
 # and the int is honoured by the BLOCK guard (it stays, state 2), and the loop re-decides.
 fn lifecycle_park_or_abort(me, via) {
     if (me < 0) { return 0; }
-    if (me >= 16) { return 0; }
+    if (me >= PROC_MAX) { return 0; }
     while (1 == 1) {
         var pa_f = kbd_irq_save();
         sched_spin_lock();
@@ -1968,7 +2076,8 @@ fn lifecycle_park_or_abort(me, via) {
         lc_sp_set(me, 0);                                             # PARK
         lc_st_set(me, 5);
         sched_spin_unlock();
-        lifecycle_trace(LT_STOP, me, 0, via);     # after the unlock (no klug under sched_lock)
+        if (proc_is_thread(me) == 0) { lifecycle_trace(LT_STOP, me, 0, via); }   # after the unlock (no klug under sched_lock)
+        var pa_h = tg_klock_drop(me);             # 1.58.0: a stopped thread holds no process lock
         sched_switch_vol(2);                      # BLOCK intent
         if (lc_st(me) == 5) {                                      # the switch was refused
             fg_latch(64, "lifecycle: park refused", 23);
@@ -1976,6 +2085,7 @@ fn lifecycle_park_or_abort(me, via) {
             if (lc_st(me) == 5) { lc_st_set(me, 2); }
             sched_spin_unlock();
         }
+        if (pa_h == 1) { tg_klock_retake(me); }
         kbd_irq_restore(pa_f);
     }
     return 0;
@@ -2005,7 +2115,7 @@ fn proc_fgwait_publish(me, c) {
     var fp_f = kbd_irq_save();
     sched_spin_lock();
     proc_fgwait_set(me, c + 1);
-    if (lc_kp(me) != 0) { proc_kill_locked(c, SIG_KILL, &fp_lm); }
+    if ((lc_kp(me) | lc_kp(proc_current_get())) != 0) { proc_kill_locked(c, SIG_KILL, &fp_lm); }   # 1.58.0: me = the process, the caller may be any thread of it
     sched_spin_unlock();
     kbd_irq_restore(fp_f);
     lifecycle_after_unlock(&fp_lm);
@@ -2097,7 +2207,7 @@ fn sched_exit_tail() {
 # S3c's contract: wq_signal_point never returns CONTINUE while wq_signal_pending stays set, so the `we_a == 1`
 # continue cannot spin; before S7 wq_arm never returns 1.
 fn proc_wait_child_exit(c) {
-    var we_me = proc_current_get();
+    var we_me = proc_self();                           # 1.58.0: WK_CHILD is keyed by the PROCESS (the waker posts it to the child's ppid)
     var we_f = kbd_irq_save();
     var we_r = 0;
     while (1 == 1) {
@@ -2154,7 +2264,7 @@ fn fg_note_first_entry(fp) {
 fn fg_if0_tripwire(p) {
     if (sched_active == 0) { return 0; }
     if (p < 0) { return 0; }
-    if (p >= 16) { return 0; }
+    if (p >= PROC_MAX) { return 0; }
     if ((sc_frame_get(p, SCF_RFL) & 0x200) == 0) { fg_latch(1, "fg: IF=0 ring-3 caller after sched_active -- foreground invariant broken", 72); }
     return 0;
 }
@@ -2321,7 +2431,7 @@ var kstack_top_said = 0;
 fn kstack_check_entry(kce_c) {
     var kce_p = load64(&pcpu_curproc + kce_c * 8);
     if (kce_p < 0) { return 0 - 1; }
-    if (kce_p >= 16) { return 0 - 1; }
+    if (kce_p >= PROC_MAX) { return 0 - 1; }
     if (load64(&pcpu_syscall_kstack_top + kce_c * 8) == proc_rsp0_top(kce_p)) { return kce_p; }
     if (kstack_top_said == 0) {
         kstack_top_said = 1;
@@ -2566,7 +2676,7 @@ fn test_kbd() {
     test_assert(t8e_dt < 5000, "T8e reclaim took < 5 ms", 23);
     test_assert_eq(t8e_o, tk_k + 1, "T8e the reclaimer owns the line", 31);
     test_assert_eq(t8e_o2, 0, "T8e release frees it", 20);
-    if (proc_count < 16) {
+    if (proc_count < PROC_MAX) {
         kbd_line_owner = proc_count + 1;
         kbd_line_ep = 0;
         var t8e2_t0 = sched_clock_us();
@@ -2800,7 +2910,7 @@ fn test_flock() {
 # DEAD waiter's stale cell must not pin: DEP-2). Mutations: M5 (no fgwait clause) -> B; M5b (no liveness test) -> D2;
 # M10 (no scrub in proc_alloc_slot) -> the scrub row.
 var t12_save[16];            # module scope = 16 u64: rows n..n+3 x (state, ppid, on_cpu, fgwait)
-var t12_seed[17];            # the scrub row's saved fgwait cells (index 16 = the seeded count)
+var t12_seed[PROC_MAX + 1];            # the scrub row's saved fgwait cells (index 16 = the seeded count)
 fn t12_row_save(r, k) {
     store64(&t12_save + k * 32, load64(&proc_table + r * 176 + 8));
     store64(&t12_save + k * 32 + 8, load64(&proc_ppid + r * 8));
@@ -2828,7 +2938,7 @@ fn test_fgwait() {
     var t12_rd1 = 0 - 1;
     var t12_rd2 = 0 - 1;
     var t12_void = 0;
-    if (t12_n + 4 > 16) { t12_void = 1; }
+    if (t12_n + 4 > PROC_MAX) { t12_void = 1; }
     if (t12_void == 0) {
         var t12_fw0 = load64(&proc_fgwait);                 # kmain's own cell (row B uses it)
         proctab_spin_lock();
@@ -2871,7 +2981,7 @@ fn test_fgwait() {
     }
     # The scrub row: seed fgwait = 7 into EVERY slot the allocator could hand out (each reusable dead slot below
     # proc_count, plus index proc_count), allocate, and the slot it returned must read 0.
-    if (proc_count >= 16) { serial_println("T12 scrub VOID -- table full", 28); return 0; }
+    if (proc_count >= PROC_MAX) { serial_println("T12 scrub VOID -- table full", 28); return 0; }
     var s12_f = kbd_irq_save();
     preempt_disable();
     proctab_spin_lock();
@@ -2992,7 +3102,7 @@ var kst_pp_rounds = 0;
 var kst_pp_wd = 0;           # watchdog expiries: a turn that was passed and never woke its owner
 var kst_pp_bad = 0;
 var kst_pp_refused = 0;
-var kst_in_pause[16];        # 1 while that pid is inside its mode-5 ksyscall(14) loop
+var kst_in_pause[PROC_MAX];        # 1 while that pid is inside its mode-5 ksyscall(14) loop
 var kst_pause_out = 0;       # switch-outs of a pid with kst_in_pause set (kst_note_switch_out)
 var kst_pause_calls = 0;
 var kst_pause_refused = 0;

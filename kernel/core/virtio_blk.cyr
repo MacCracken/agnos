@@ -395,7 +395,7 @@ fn virtio_blk_init() {
     if (idx < 0) { return 0 - 1; }
 
     # Enable bus-master for DMA (matches existing nvme/ahci/virtio_net pattern)
-    pci_enable_bus_master(PciDev_slot(pci_devs + idx * 32));
+    pci_enable_bus_master_idx(idx);          # 1.58.0: its own bus and function - the slot-only form always wrote bus 0, function 0
 
     # Scan capabilities → set vblk_common_cfg / vblk_notify_base / vblk_notify_mul
     # / vblk_isr_cfg / vblk_device_cfg.

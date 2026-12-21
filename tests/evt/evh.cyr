@@ -1,0 +1,426 @@
+# evh — agnos 1.58.0: the ring-3 attacker's half of the event / IPC / fd-table hardening sweep. Each phase is a program
+# with bad arguments, or two or three racing ones, against a PLAIN kernel. Seeded as /bin/agnsh (the driver, launched by
+# kybernet) and /bin/evh (the roles below). Gated by scripts/smoke/evt-hard-smoke.sh; one result line per phase.
+#
+#   ONESHOT  a one-shot timerfd fires ONCE: read#5 takes the expiry and epoll_wait#21 does not report it again.
+#   MINT     three processes mint, use and close channels at the same time: every CH_MINT that answered 0 gave two
+#            fds that work, and no channel is lost (16 can still be minted afterwards).
+#   SHM      three processes create, fill, check and free shared buffers at the same time: no two hold one buffer, and
+#            no 2 MB page is lost.
+#   SHMUAF   one process creates and frees a buffer in a loop, one writes into its id, one maps fresh memory: the fresh
+#            memory is never written by the second.
+#   TTYCLOSE a program run inside a terminal calls CH_CLOSE on it: the shell that owns the terminal keeps it.
+#   CHCLOSE  close#6 of the last fd that can use a channel end closes the end (the peer reads EOF, the channel is free
+#            again); with another fd or another holder left, or on an inert inherited copy, it closes nothing.
+#   FORKRO   a forked process stores into its own code: it dies, its code is read-only as its parent's is.
+#   TFDMAX   a timerfd set further ahead than the clock can count: an epoll_wait#21 on it sleeps (last: the kernel this
+#            was written against spun in the wait with interrupts off).
+# The driver ends `EVH-DONE` and exits 0 (a non-zero exit drops kybernet into the emergency shell).
+
+# Module-scope `var X[N]` is N u64 = 8N BYTES.
+var ev[16];             # event records
+var rxb[600];           # 4800 B
+var txb[64];            # 512 B
+var tspec[4];           # timerfd_settime's {interval_sec; _; initial_sec}
+var pair[2];            # two fds
+var fds16[32];
+var plist[128];         # #99 records (16 x 64 B)
+var sinf[5];            # sysinfo#35
+var line[64];
+
+var EPW_TIMED = 0x100000000;
+var EPOLLIN = 1;
+var EPOLLOUT = 4;
+
+var o_lb[32];
+var O_LN = 0;
+fn o_flush() { if (O_LN > 0) { syscall(1, 1, &o_lb, O_LN, 0); } O_LN = 0; return 0; }
+fn o_putc(ch) {
+    if (O_LN >= 250) { o_flush(); }
+    store8(&o_lb + O_LN, ch);
+    O_LN = O_LN + 1;
+    if (ch == 10) { o_flush(); }
+    return 0;
+}
+fn o_out(s) {
+    var l = strlen(s);
+    var i = 0;
+    while (i < l) { o_putc(load8(s + i)); i = i + 1; }
+    return 0;
+}
+fn o_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { o_putc(45); n = 0 - n; }
+    if (n == 0) { o_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; o_putc(load8(&b + i)); }
+    return 0;
+}
+fn o_kv(k, v) { o_out(" "); o_out(k); o_out("="); o_num(v); return 0; }
+fn o_nl() { o_out("\n"); return 0; }
+fn s_eq(a, b) {
+    var i = 0;
+    while (1) {
+        var ca = load8(a + i);
+        if (ca != load8(b + i)) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn us() { return syscall(95, 0, 0, 0, 0); }
+fn ms() { return syscall(40, 0, 0, 0, 0); }
+fn sleep(m) { return syscall(41, m, 0, 0, 0); }
+fn getpid() { return syscall(2, 0, 0, 0, 0); }
+fn fork() { return syscall(96, 0, 0, 0, 0); }
+fn quit(c) { syscall(0, c, 0, 0, 0); return 0; }
+fn reap(pid) { return syscall(4, 0x100 | pid, 0, 0, 0); }
+fn close(fd) { return syscall(6, fd, 0, 0, 0); }
+fn ep_new() { return syscall(19, 0, 0, 0, 0); }
+fn ep_set(ep, tg, evm) { return syscall(20, ep, 3, tg, evm); }
+fn ep_wait(ep, mx, tmo) { return syscall(21, ep, &ev, mx | EPW_TIMED, tmo); }
+fn free_ram() { if (syscall(35, &sinf, 40, 0, 0) != 0) { return 0 - 1; } return load64(&sinf + 16); }
+fn mmap(n) { return syscall(27, n, 0, 0, 0); }
+fn munmap(p, n) { return syscall(28, p, n, 0, 0); }
+fn mint() { return syscall(97, 1, &pair, 0, 0); }
+fn ch_send(fd, b, n) { return syscall(97, 2, fd, b, n); }
+fn ch_recv(fd, b, n) { return syscall(97, 3, fd, b, n); }
+fn ch_close(fd) { return syscall(97, 4, fd, 0, 0); }
+fn ch_endow(fd, mode) { return syscall(97, 5, fd, 0, mode); }
+fn rd_nb(fd, b, n) { return syscall(5, fd, b, n, 1); }
+fn pstate(pid) {
+    var n = syscall(99, &plist, 16, 0, 0);
+    var i = 0;
+    while (i < n) {
+        if (load64(&plist + i * 64) == pid) { return load64(&plist + i * 64 + 8); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn spawn_role(role) {
+    var s = "/bin/evh ";
+    var o = 0;
+    var i = 0;
+    while (load8(s + i) != 0) { store8(&line + o, load8(s + i)); o = o + 1; i = i + 1; }
+    i = 0;
+    while (load8(role + i) != 0) { store8(&line + o, load8(role + i)); o = o + 1; i = i + 1; }
+    return syscall(43, &line, o, 0, 0);
+}
+fn tfd_new(init, intv) {
+    var t = syscall(22, 0, 0, 0, 0);
+    store64(&tspec, intv); store64(&tspec + 8, 0); store64(&tspec + 16, init);
+    if (syscall(23, t, 0, &tspec, 0) != 0) { close(t); return 0 - 1; }
+    return t;
+}
+# The racers start together: every one spins until the clock passes `t`.
+fn at(t) { while (us() < t) { } return 0; }
+
+# ── ONESHOT ──
+fn ph_oneshot() {
+    var ep = ep_new();
+    var t = tfd_new(1, 0);
+    ep_set(ep, t, EPOLLIN);
+    var a = ep_wait(ep, 4, 3000);
+    var n = rd_nb(t, &rxb, 8);
+    var b = ep_wait(ep, 4, 100);                      # the expiry was taken: nothing to report
+    var n2 = rd_nb(t, &rxb, 8);
+    close(t);
+    # a periodic one goes on
+    t = tfd_new(1, 1);
+    ep_set(ep, t, EPOLLIN);
+    var c1 = ep_wait(ep, 4, 3000);
+    rd_nb(t, &rxb, 8);
+    var c2 = ep_wait(ep, 4, 3000);
+    close(t);
+    var neg = tfd_new(0 - 5, 0);                      # Linux: EINVAL
+    close(ep);
+    o_out("EVH-ONESHOT"); o_kv("fired", a); o_kv("read", n); o_kv("again", b); o_kv("read2", n2);
+    o_kv("per1", c1); o_kv("per2", c2); o_kv("neg", neg); o_nl();
+    if (a == 1 && n == 8 && b == 0 && n2 == 0 && c1 == 1 && c2 == 1 && neg == (0 - 1)) { o_out("EVH-ONESHOT-OK\n"); }
+    return 0;
+}
+
+# ── MINT ──
+fn mint_racer(me, t) {
+    var bad = 0;
+    var i = 0;
+    at(t);
+    while (i < 1500) {
+        var r = mint();
+        if (r == 0) {
+            var a = load64(&pair);
+            var b = load64(&pair + 8);
+            store64(&txb, me * 1000000 + i);
+            store64(&rxb, 0);
+            if (ch_send(a, &txb, 8) != 8) { bad = bad + 1; }
+            elif (ch_recv(b, &rxb, 64) != 8) { bad = bad + 1; }
+            elif (load64(&rxb) != me * 1000000 + i) { bad = bad + 1; }
+            ch_close(a);
+            ch_close(b);
+            close(a);                                 # a refused CH_CLOSE leaves the slot: never run out of fds here
+            close(b);
+        }
+        i = i + 1;
+    }
+    if (bad > 200) { bad = 200; }
+    return bad;
+}
+fn ph_mint() {
+    var t = us() + 60000;
+    var p0 = fork(); if (p0 == 0) { quit(mint_racer(1, t)); }
+    var p1 = fork(); if (p1 == 0) { quit(mint_racer(2, t)); }
+    var p2 = fork(); if (p2 == 0) { quit(mint_racer(3, t)); }
+    var b0 = reap(p0);
+    var b1 = reap(p1);
+    var b2 = reap(p2);
+    var n = 0;                                        # what is left of the 16 channels (15 fit: 2 fds each, fds 1-2 taken)
+    while (n < 14) {
+        if (mint() != 0) { break; }
+        store64(&fds16 + n * 16, load64(&pair));
+        store64(&fds16 + n * 16 + 8, load64(&pair + 8));
+        n = n + 1;
+    }
+    var i = 0;
+    while (i < n) { ch_close(load64(&fds16 + i * 16)); ch_close(load64(&fds16 + i * 16 + 8)); i = i + 1; }
+    o_out("EVH-MINT"); o_kv("bad", b0 + b1 + b2); o_kv("left", n); o_nl();
+    if (b0 == 0 && b1 == 0 && b2 == 0 && n == 14) { o_out("EVH-MINT-OK\n"); }
+    return 0;
+}
+
+# ── SHM ──
+fn shm_racer(me, t) {
+    var bad = 0;
+    var i = 0;
+    at(t);
+    while (i < 150) {
+        var id = syscall(71, 4096, 0, 0, 0);
+        if (id > 0) {
+            store64(&txb, me * 1000000 + i);
+            if (syscall(72, id, &txb, 8, 0) != 0) { bad = bad + 1; }
+            var k = 0;
+            while (k < 40) { getpid(); k = k + 1; }
+            store64(&rxb, 0);
+            if (syscall(73, id, &rxb, 8, 0) != 0) { bad = bad + 1; }
+            elif (load64(&rxb) != me * 1000000 + i) { bad = bad + 1; }
+            if (syscall(74, id, 0, 0, 0) != 0) { bad = bad + 1; }
+        } else { bad = bad + 1; }
+        i = i + 1;
+    }
+    if (bad > 200) { bad = 200; }
+    return bad;
+}
+fn ph_shm() {
+    var f0 = free_ram();
+    var t = us() + 60000;
+    var p0 = fork(); if (p0 == 0) { quit(shm_racer(1, t)); }
+    var p1 = fork(); if (p1 == 0) { quit(shm_racer(2, t)); }
+    var p2 = fork(); if (p2 == 0) { quit(shm_racer(3, t)); }
+    var b0 = reap(p0);
+    var b1 = reap(p1);
+    var b2 = reap(p2);
+    var lost = f0 - free_ram();
+    o_out("EVH-SHM"); o_kv("bad", b0 + b1 + b2); o_kv("lost", lost); o_nl();
+    if (b0 == 0 && b1 == 0 && b2 == 0 && lost < 0x200000) { o_out("EVH-SHM-OK\n"); }
+    return 0;
+}
+var UAF_US = 3000000;
+fn uaf_owner(t) {
+    store64(&txb, 7);
+    at(t);
+    var n = 0;
+    while (us() < t + UAF_US) {
+        var id = syscall(71, 0x200000, 0, 0, 0);
+        if (id > 0) { syscall(74, id, 0, 0, 0); n = n + 1; }
+    }
+    if (n == 0) { return 1; }
+    return 0;
+}
+fn uaf_writer(t) {
+    var p = mmap(0x200000);
+    var i = 0;
+    while (i < 0x200000) { store64(p + i, 0xEEEEEEEEEEEE); i = i + 8; }
+    at(t);
+    while (us() < t + UAF_US) { syscall(72, 1, p, 0x200000, 0); }
+    return 0;
+}
+fn uaf_victim(t) {
+    var hits = 0;
+    at(t);
+    while (us() < t + UAF_US) {
+        var p = mmap(0x200000);                       # zero-filled, and nobody else's
+        if (p != 0) {
+            var pass = 0;
+            while (pass < 2) {
+                var i = 0;
+                var dirty = 0;
+                while (i < 0x200000) { if (load64(p + i) != 0) { dirty = 1; } i = i + 4096; }
+                if (dirty == 1) { hits = hits + 1; pass = 2; }
+                pass = pass + 1;
+            }
+            munmap(p, 0x200000);
+        }
+    }
+    if (hits > 200) { hits = 200; }
+    return hits;
+}
+fn ph_uaf() {
+    var t = us() + 100000;
+    var p0 = fork(); if (p0 == 0) { quit(uaf_owner(t)); }
+    var p1 = fork(); if (p1 == 0) { quit(uaf_writer(t)); }
+    var p2 = fork(); if (p2 == 0) { quit(uaf_victim(t)); }
+    var r0 = reap(p0);
+    var r1 = reap(p1);
+    var r2 = reap(p2);
+    o_out("EVH-SHMUAF"); o_kv("owner", r0); o_kv("writer", r1); o_kv("dirty", r2); o_nl();
+    if (r0 == 0 && r1 == 0 && r2 == 0) { o_out("EVH-SHMUAF-OK\n"); }
+    return 0;
+}
+
+# ── TTYCLOSE / CHCLOSE ──
+# Spawn `role` inside a terminal of ours; everything it writes until EOF lands in rxb. Returns the byte count. `early`:
+# our own fd of the endowed end is closed BEFORE the spawn (the end is promised to the child, so it stays open).
+fn run_in_tty(role, early) {
+    if (mint() != 0) { return 0 - 1; }
+    var a = load64(&pair);
+    var b = load64(&pair + 8);
+    if (ch_endow(b, 1000) < 0) { return 0 - 2; }
+    if (early == 1) { close(b); }
+    var pid = spawn_role(role);
+    if (pid < 0) { return 0 - 3; }
+    var n = 0;
+    while (n < 4000) {
+        var r = syscall(5, a, &rxb + n, 64, 0);
+        if (r <= 0) { break; }
+        n = n + r;
+    }
+    store8(&rxb + n, 0);
+    reap(pid);
+    ch_close(a);
+    if (early == 0) { close(b); }
+    return n;
+}
+fn has(s) {
+    var l = strlen(s);
+    var i = 0;
+    while (load8(&rxb + i) != 0) {
+        var j = 0;
+        while (j < l) { if (load8(&rxb + i + j) != load8(s + j)) { break; } j = j + 1; }
+        if (j == l) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn role_shell() {                                     # the terminal's owner: runs a program, then goes on using it
+    var p = spawn_role("hangup");
+    var r = reap(p);
+    syscall(1, 1, "ALIVE\n", 6, 0);
+    return 0;
+}
+fn role_hangup() { ch_close(1); return 0; }           # the program: closes "its" terminal
+fn role_dup() {                                       # an owner that closes two of the terminal's fds
+    close(0);
+    close(2);
+    syscall(1, 1, "STILL\n", 6, 0);
+    return 0;
+}
+fn ph_chan() {
+    var n = run_in_tty("shell", 0);
+    var alive = has("ALIVE");
+    o_out("EVH-TTYCLOSE"); o_kv("bytes", n); o_kv("alive", alive); o_nl();
+    if (alive == 1) { o_out("EVH-TTYCLOSE-OK\n"); }
+
+    mint();
+    var a = load64(&pair);
+    var b = load64(&pair + 8);
+    var p = fork();                                   # an inert copy: its close (and its death) closes nothing
+    if (p == 0) { close(a); close(b); quit(0); }
+    reap(p);
+    var keep = rd_nb(a, &rxb, 64);                    # -2: open, nothing there
+    ch_send(b, "xy", 2);
+    close(b);
+    var last = rd_nb(a, &rxb, 64);                    # the queued record still arrives ...
+    var eof = rd_nb(a, &rxb, 64);                     # ... then EOF
+    close(a);
+    var made = 0;
+    var i = 0;
+    while (i < 40) {
+        if (mint() == 0) { made = made + 1; close(load64(&pair)); close(load64(&pair + 8)); }
+        i = i + 1;
+    }
+    n = run_in_tty("dup", 0);
+    var still = has("STILL");
+    n = run_in_tty("dup", 1);
+    var early = has("STILL");
+    o_out("EVH-CHCLOSE"); o_kv("keep", keep); o_kv("last", last); o_kv("eof", eof); o_kv("made", made);
+    o_kv("still", still); o_kv("early", early); o_nl();
+    if (keep == (0 - 2) && last == 2 && eof == 0 && made == 40 && still == 1 && early == 1) { o_out("EVH-CHCLOSE-OK\n"); }
+    return 0;
+}
+
+# ── FORKRO ──
+fn ph_forkro() {
+    var p = fork();
+    if (p == 0) { store8(&ph_forkro, load8(&ph_forkro)); quit(0); }
+    var st = reap(p);                                 # 142: the store faulted, in ring 3
+    o_out("EVH-FORKRO"); o_kv("status", st); o_nl();
+    if (st == 142) { o_out("EVH-FORKRO-OK\n"); }
+    return 0;
+}
+
+# ── TFDMAX ──
+fn ph_tfdmax() {
+    var p = fork();
+    if (p == 0) {
+        var ep = ep_new();
+        var t = tfd_new(10000000000000, 0);
+        ep_set(ep, t, EPOLLIN);
+        ep_wait(ep, 4, 0 - 1);
+        quit(7);
+    }
+    var t0 = ms();
+    var st = 0;
+    while (ms() - t0 < 3000) {
+        st = pstate(p);
+        if (st == 6) { break; }
+        sleep(5);
+    }
+    syscall(16, p, 9, 0, 0);
+    var r = 0 - 2;
+    t0 = ms();
+    while (ms() - t0 < 3000) {
+        r = syscall(4, p, 0, 0, 0);
+        if (r != (0 - 2)) { break; }
+        sleep(5);
+    }
+    o_out("EVH-TFDMAX"); o_kv("blocked", st == 6); o_kv("status", r); o_nl();
+    if (st == 6 && r == 265) { o_out("EVH-TFDMAX-OK\n"); }
+    return 0;
+}
+
+fn driver() {
+    o_out("EVH-START\n");
+    ph_oneshot();
+    ph_mint();
+    ph_shm();
+    ph_uaf();
+    ph_chan();
+    ph_forkro();
+    ph_tfdmax();
+    o_out("EVH-DONE\n");
+    return 0;
+}
+fn main(): i64 {
+    if (argc() >= 2) {
+        var role = argv(1);
+        if (s_eq(role, "shell") == 1) { return role_shell(); }
+        if (s_eq(role, "hangup") == 1) { return role_hangup(); }
+        if (s_eq(role, "dup") == 1) { return role_dup(); }
+        o_out("EVH-BAD-ROLE\n");
+        return 98;
+    }
+    if (s_eq(argv(0), "/bin/agnsh") == 0) { o_out("EVH-NO-ROLE\n"); return 99; }
+    return driver();
+}
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

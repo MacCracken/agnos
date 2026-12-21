@@ -640,6 +640,11 @@ fn hda_ring_init() {
     hda_zero_page(rirb_kva);
     store64(&hda_corb_kva + hda_active_ctl * 8, corb_kva);
     store64(&hda_rirb_kva + hda_active_ctl * 8, rirb_kva);
+    return hda_ring_start(corb, rirb);
+}
+
+# Program both rings from empty and run them. 1.58.0: hda_verb runs it again after a timed-out verb.
+fn hda_ring_start(corb, rirb) {
 
     # Stop both rings before reprogramming their bases.
     hda_write8(HDA_CORBCTL, 0);
@@ -686,6 +691,9 @@ fn hda_ring_init() {
 # Send one verb to (codec,nid), return the 32-bit response or -1 on timeout.
 # cmd = (codec<<28)|(nid<<20)|verb20. No phase bit: a response is ready when
 # RIRBWP has advanced past our software rp (manual 256-wrap).
+#ifdef DEVHARD_SELFTEST
+var dh_hda_late = 0;         # 1 = the next verb gives up before looking for its response (selftests.cyr)
+#endif
 fn hda_verb(codec, nid, verb20) {
     var ci = hda_active_ctl;
     var cmd = (codec << 28) | (nid << 20) | (verb20 & 0xFFFFF);
@@ -697,6 +705,9 @@ fn hda_verb(codec, nid, verb20) {
     # QEMU's intel-hda drains it from a periodic timer, so the poll must span a
     # tick. Generous cap keeps consecutive verbs (the B2b graph walk) reliable.
     var i = 0;
+    #ifdef DEVHARD_SELFTEST
+    if (dh_hda_late != 0) { i = 100000; dh_hda_late = 0; }      # give up on this verb before looking: its answer is late
+    #endif
     while (i < 100000) {
         var wp = hda_read16(HDA_RIRBWP) & 0xFF;
         if (wp != load64(&hda_rirb_rp + ci * 8)) {
@@ -711,6 +722,11 @@ fn hda_verb(codec, nid, verb20) {
         hda_udelay(1);
         i = i + 1;
     }
+    # 1.58.0: the response to THIS verb may still come. The rings carry no tag, so it would be taken as the next
+    # verb's, that one's as the one after, for the rest of the boot (the late completion NVMe, AHCI and virtio-blk each
+    # had). Stop both engines and start from empty rings (Linux azx_rirb_get_response's bus-reset fallback).
+    hda_ring_start(hda_read32(HDA_CORBLBASE) | (hda_read32(HDA_CORBUBASE) << 32),
+        hda_read32(HDA_RIRBLBASE) | (hda_read32(HDA_RIRBUBASE) << 32));
     return 0 - 1;
 }
 

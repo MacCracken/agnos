@@ -13745,7 +13745,12 @@ fn gpu_vbios_acquire() {
     if (acpi_xsdt_addr != 0) { vfct = acpi_xsdt_find(acpi_xsdt_addr, 0x56, 0x46, 0x43, 0x54); }
     if (vfct == 0 && acpi_rsdt_addr != 0) { vfct = acpi_rsdt_find(acpi_rsdt_addr, 0x56, 0x46, 0x43, 0x54); }
     if (vfct == 0) { kprintln("gpu: vbios VFCT not found", 25); return 0; }
-    var vbase = vfct + acpi_load32(vfct + 52);
+    # 1.58.0: both the image offset and its length are the table's own words; neither was held to the table.
+    var vtl   = acpi_load32(vfct + 4);
+    if (vtl < 56) { kprintln("gpu: vbios VFCT too short", 25); return 0; }
+    var voff  = acpi_load32(vfct + 52);
+    if (voff + 28 > vtl) { kprintln("gpu: vbios VFCT image offset outside the table", 46); return 0; }
+    var vbase = vfct + voff;
     var vendor = acpi_load16(vbase + 12);
     var device = acpi_load16(vbase + 14);
     var len    = acpi_load32(vbase + 24);
@@ -13754,6 +13759,7 @@ fn gpu_vbios_acquire() {
     kprint(" len=", 5); kprint_num(len); kprintln("", 0);
     if (vendor != 0x1002) { kprintln("gpu: vbios vendor mismatch", 26); return 0; }
     if (len < 512 || len > 0x100000) { kprintln("gpu: vbios length insane", 24); return 0; }
+    if (voff + 28 + len > vtl) { kprintln("gpu: vbios VFCT image runs past the table", 41); return 0; }
     var buf = pmm_alloc_2mb();
     if (buf == 0) { kprintln("gpu: vbios buf alloc failed", 27); return 0; }
     var bva = DIRECTMAP_BASE + buf;

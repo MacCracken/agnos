@@ -289,6 +289,29 @@ fn atomic_or64(addr, v) {
     }
     return 0;
 }
+fn atomic_add64(addr, v) {
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
+        0x48; 0x8B; 0x4D; 0xF0;      # mov rcx, [rbp-0x10] (v)
+        0xF0; 0x48; 0x01; 0x08;      # lock add [rax], rcx
+    }
+    return 0;
+}
+# 1.58.0 — compare-and-swap: 1 = [addr] was `want` and is now `v`; 0 = it was not, and nothing changed.
+# REGISTER CONTRACT: in — addr @ [rbp-0x08], want @ [rbp-0x10], v @ [rbp-0x18]; out — v's slot holds 0 / 1; clobbers
+# rax, rcx, rdx, flags.
+fn atomic_cas64(addr, want, v) {
+    asm {
+        0x48; 0x8B; 0x4D; 0xF8;              # mov rcx, [rbp-0x08] (addr)
+        0x48; 0x8B; 0x45; 0xF0;              # mov rax, [rbp-0x10] (want)
+        0x48; 0x8B; 0x55; 0xE8;              # mov rdx, [rbp-0x18] (v)
+        0xF0; 0x48; 0x0F; 0xB1; 0x11;        # lock cmpxchg [rcx], rdx
+        0x0F; 0x94; 0xC0;                    # sete al
+        0x0F; 0xB6; 0xC0;                    # movzx eax, al
+        0x48; 0x89; 0x45; 0xE8;              # mov [rbp-0x18], rax
+    }
+    return v;
+}
 fn atomic_and64(addr, v) {
     asm {
         0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
@@ -569,12 +592,15 @@ fn icmp_spin_unlock() {
 #   any of them. User memory under a net lock: only a range that passed is_user_range in the same syscall (no
 #   unmapper can shrink a live address space). Worst-case hold: tcp_tab_lock across 8 frame builds (retx tick,
 #   a LISTEN close's RSTs) or one 2 KB ring copy (tcp_recv).
+#   1.58.0: msc_lock < hid_poll_lock (the xHCI event ring's owner) < input_lock, console_lock, sched_lock. A command or
+#   transfer spins on it (xhci_evt_own, hid.cyr) from thread context with no lock but msc_lock; interrupt bodies only try it.
 #   net_rx_lock, hid_poll_lock and lo_drain_lock are TRY-locks: they never spin, so they sit outside the order (a
 #   failed try simply means another context is draining; a drain holds one across a demux that takes the chain).
 #   net_tick_lock (1.57.7 S6) is a TRY-lock too: net_tick's body holds it across tcp_retx_tick + net_lo_drain; only
 #   net_tick_pause spins on it, from kmain holding nothing. icmp_lock (1.57.7 S6) is an IRQ-SAVED SIBLING LEAF at the
 #   udp rank: never held with a net chain lock, nothing taken under it, wq_wake after its release.
-#   pipe_lock (1.57.9) and chan_lock (1.57.18, the #97 channel inboxes) are SIBLING LEAVES below sched_lock: nothing
+#   pipe_lock (1.57.9), chan_lock (1.57.18, the #97 channel inboxes) and slot_lock (1.58.0, the shm / sound slot
+#   tables; the tick death path on a CPL3 frame may take it) are SIBLING LEAVES below sched_lock: nothing
 #   is taken under either, their wakes run after the unlock, never held across a wait, never in an interrupt body.
 #   sched_lock is the INNERMOST LEAF: taken only with IF=0, any lock above may be held while taking it, nothing is
 #   taken under it (see its banner).
@@ -775,6 +801,37 @@ fn chan_spin_lock() {
 }
 fn chan_spin_unlock() {
     var addr = &chan_lock;
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
+        0x48; 0x31; 0xC9;              # xor rcx, rcx
+        0x48; 0x87; 0x08;              # xchg [rax], rcx
+    }
+    preempt_enable();                                   # pairs the preempt_disable in the lock
+    return 0;
+}
+# ⭐ 1.58.0 — slot_lock: the claim and release of a slot in a small syscall table (syscall.cyr: the shm slots #71 / #86 /
+# #74 and their copies' user counts, the one sound stream #64). Both tables were searched and claimed with no lock, so two
+# processes on two CPUs took the same slot. A LEAF: a few loads and stores, nothing acquired under it, never held across a
+# copy, an allocation or a wait. The tick-path death chain takes it (shm_release_pid): that path runs only on a CPL3 frame
+# (INV-L2), where this CPU holds no lock. A byte-for-byte copy of chan_spin_lock / chan_spin_unlock with the global
+# renamed; the same register contract (in: addr from its slot; out: `old` into [rbp-0x08]; clobbers rax, rcx).
+var slot_lock = 0;
+fn slot_spin_lock() {
+    preempt_disable();                                  # a held plain spinlock is NON-PREEMPTIBLE (see the lock banner)
+    var old = 1;
+    while (old == 1) {
+        var addr = &slot_lock;
+        asm {
+            0x48; 0x8B; 0x45; 0xF0;                      # mov rax, [rbp-0x10] (addr)
+            0x48; 0xC7; 0xC1; 0x01; 0x00; 0x00; 0x00;    # mov rcx, 1
+            0x48; 0x87; 0x08;                            # xchg [rax], rcx
+            0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
+        }
+    }
+    return 0;
+}
+fn slot_spin_unlock() {
+    var addr = &slot_lock;
     asm {
         0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
         0x48; 0x31; 0xC9;              # xor rcx, rcx

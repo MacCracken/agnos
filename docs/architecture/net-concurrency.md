@@ -37,6 +37,14 @@ lo_q rank, never held with another net lock. `net_rx_lock` and `lo_drain_lock` a
 - `tcp_slot_claim_locked` is the **only 0→nonzero state transition**: every field initialised, pool buffers bound,
   `tcp_conn_gen[id]` bumped, the state published LAST. `tcp_slot_claim` (the locking form) is only for callers that
   hold no net lock; inside the demux it would self-deadlock.
+- **1.58.0 — a segment must be the peer's before it changes anything** (`tcp_seg_refused`, called once per segment for
+  a matched slot; RFC 9293 § 3.10.7.3 / .4, RFC 5961). A RST resets only at exactly RCV.NXT (in SYN_SENT: only when it
+  ACKs our SYN); elsewhere in the window it draws one challenge ACK, which a real peer answers with an exact RST;
+  outside, nothing. A SYN on a synchronised slot draws a challenge ACK (a re-sent SYN-ACK whose ACK was lost, or a
+  peer that restarted on its old port). An ACK past SND.NXT is dropped unanswered. A SYN_SENT slot answers a segment
+  with the wrong ACK `<SEQ=SEG.ACK><CTL=RST>`. A segment with no data and a sequence below RCV.NXT (a keepalive, a
+  zero-window probe) is ACKed; one past the window is not, or two ends stuck on each other's shut windows would answer
+  one another for ever. ⚠ A test that injects a RST must give it the right numbers.
 - Release (`tcp_slot_release_locked`): disarm → unbind the rx ring → CLOSED last, nothing after; cb+136 stays bound.
   RST / retransmit exhaustion: disarm → CLOSED, **no unbind** (a dead conn's queued bytes stay readable).
 - **The generation**: a waiter snapshots `gen` and asks `tcp_conn_check(id, g0)` (both reads in one hold): −1 means
@@ -71,7 +79,8 @@ children and drops SYN_RCVD ones, atomically with its own release; a state-6 cla
 
 A FIN before accept keeps the child (CLOSE_WAIT); `tcp_accept` returns 2|4 children. CLOSE_WAIT is a SENDING state.
 EOF = `{dead} ∪ {CLOSE_WAIT with an empty ring}` (`tcp_conn_eof`, `tcp_readable`, `sock_recv`#49 → −1); data always
-drains before EOF. `tcp_close` from 2 or 4 sends our FIN|ACK **once** and releases in the same hold. CLOSE_WAIT has
+drains before EOF. `tcp_close` from 2 or 4 sends our FIN|ACK and holds the slot until it is done, or sends a RST and
+releases when bytes are unread (1.58.0; both §11). CLOSE_WAIT has
 its own demux arm: RST closes it, a re-sent FIN is re-ACKed.
 
 ## 7. The loopback drain
@@ -93,8 +102,10 @@ model: built, gated by build + regressions, NOT burned).
 
 ## 9. User memory under a net lock
 
-Only a range that passed `is_user_range` in the same syscall (mapped): agnos has no address-space-sharing unmapper,
-demand paging or CoW, so it cannot vanish mid-copy (`tcp_recv`'s copy-out and `tcp_send`'s arm copy-in).
+Only a range that passed `is_user_range` in the same syscall (mapped). There is no demand paging or CoW, and since 1.58.0,
+when a process may have several threads, `munmap`#28 refuses a range that a sibling's syscall has checked and not finished
+with ([`threads.md`](threads.md) invariant 2), so it cannot vanish mid-copy (`tcp_recv`'s copy-out and `tcp_send`'s arm copy-in).
+`tcp_send_ex` also checks each chunk again in the hold that copies it, because it sleeps between chunks.
 
 ## 10. Not modelled / residual
 
@@ -115,8 +126,17 @@ demand paging or CoW, so it cannot vanish mid-copy (`tcp_recv`'s copy-out and `t
 - **`icmp_lock`** is an IRQ-saved SIBLING LEAF (udp rank): the per-pid reply slots and the ICMP counters. Never held
   with a chain lock; the echo reply's `net_tx` hold ends before the counter update.
 - **Graceful close:** `tcp_close_locked` turns ESTABLISHED/CLOSE_WAIT into a KERNEL-HELD FIN slot (state 3, tag 0,
-  ring unbound, FIN armed); the timer scan retransmits it; the state-3 demux arm consumes and discards data, ACKs the
-  peer's FIN and releases on (FIN ACKed ∧ peer FIN); RST, exhaustion and an 8 s FIN_WAIT_2 also release it.
+  ring unbound, FIN armed); the timer scan retransmits it; the state-3 demux arm ACKs the peer's FIN and releases on
+  (FIN ACKed ∧ peer FIN); RST, exhaustion and an 8 s FIN_WAIT_2 also release it.
+  ⭐ **1.58.0 — data nobody will read is answered with a RST** (RFC 9293 § 3.6.1 SHLD-3; Linux `tcp_close`'s
+  `data_was_unread` and `tcp_rcv_state_process`'s FIN-WAIT arm, FreeBSD `tcp_do_segment`'s data-after-close arm).
+  (1) A close with bytes in the receive ring sends RST|ACK and releases at once: no state 3, and a held data segment is
+  dropped. A RST is never resent, so when it could not be sent at all (full lo queue or TX ring) the close stays a held
+  FIN. (2) New data in state 3 (it starts inside the window and ends past RCV.NXT) draws `<SEQ=SEG.ACK><CTL=RST>` and
+  releases. Bytes ACKed before the close and data outside the window are ACKed, the peer's FIN keeps its path, and
+  after that FIN nothing is new. The FIN advertises the ring's whole room, not 0: a peer told 0 stops sending, and
+  would wait out the 8 s before anything drew the reset. Until 1.58.0 the slot took, dropped and ACKed that data. The
+  price is the usual one: a program that answers and closes while its client still sends can lose its answer.
   **Orphan reclaim:** `tcp_alloc_conn_slot` releases a state-3 tag-0 slot when nothing else is free, and
   `tcp_free_slots_locked` counts it, so the passive reserve stays true; a state-1 claim supersedes an orphan on the
   same 4-tuple.
