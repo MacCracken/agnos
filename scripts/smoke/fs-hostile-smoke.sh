@@ -9,7 +9,8 @@
 # PLAIN kernel, tests/append seeded as /bin/agnsh with a file /hostile, which makes it try to create a file and a directory on every
 # mount and end. One boot per lane:
 #   short     ext2, FAT and exFAT each made longer than its partition, every block inside the partition in use; behind each, a
-#             partition of zeros. Creates are refused, and the zeros are still zeros.
+#             partition of zeros. Creates and writes are refused (1.58.1: a FAT / exFAT write at the write, as ext2's), and the
+#             zeros are still zeros.
 #   fatroot   a FAT whose root directory starts past its partition's end (the same check).
 #   bpg       ext2 with 2^31 - 8 blocks per group: read-only, and the box is up after the refused creates.
 #   isize     ext2 with 200-byte inodes; desc: 8-byte group descriptors: not mounted.
@@ -122,8 +123,10 @@ for L in ${FSH_LANES:-short fatroot bpg isize desc stale many wrap gdtcsum}; do
         image "$WORK/e.vol" 47 "$WORK/f.vol" 40 "$WORK/x.vol" 40 || { echo "  ERROR: image"; exit 1; }
         boot "APPX-HOSTILE-DONE" || continue
         want "ext2: the file system is larger than its partition" "[$L] ext2 says it is cut short"
-        want "APPX-HOSTILE FAT open=[^ ]* write=[0-9-]* close=-1 mkdir=-1" "[$L] FAT: the write fails at the close, the mkdir too"
-        want "APPX-HOSTILE EXFAT open=[^ ]* write=[0-9-]* close=-1 mkdir=-1" "[$L] exFAT: the same"
+        # 1.58.1: FAT and exFAT write in place, so the write itself is refused, as ext2's is, and the close has nothing left
+        # to write (0). At 1.58.0 the bytes went out at the close: the write answered its count and the close -1.
+        want "APPX-HOSTILE FAT open=ok write=-1 close=0 mkdir=-1" "[$L] FAT: the write is refused, the mkdir too"
+        want "APPX-HOSTILE EXFAT open=ok write=-1 close=0 mkdir=-1" "[$L] exFAT: the same"
         want "APPX-HOSTILE EXT2 open=ok write=-1" "[$L] ext2: the write is refused"
         alive; zeros ;;
     fatroot)

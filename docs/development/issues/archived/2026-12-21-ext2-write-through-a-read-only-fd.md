@@ -1,7 +1,11 @@
 # 2026-12-21 — A file's access mode is not enforced: ext2 writes through a read-only fd, ext2 and ZFS read through a write-only one
 
-**Status:** 🔴 OPEN, slotted for **1.58.1**. Operator rulings 2026-12-21: refuse the write through a read-only fd, and refuse the
-read through a write-only one. Callers that relied on either get fixed.
+**Status:** ✅ RESOLVED in agnos **1.58.1** (2026-12-21), as the operator ruled the same day. ext2 keeps the access mode in the fd (`XF_W`, `XF_NR`), ZFS got a no-read bit (`ZK_FDNR`), and
+FAT and exFAT follow the same rule in `secfile.cyr`. `append-smoke.sh` checks every mode on all four, through an inherited fd too.
+⚠ **The search below missed two callers:** the boot self-test `Wstatfs` (`ext2.cyr`) wrote through an fd it had opened `AO_CREAT | AO_EXCL`, and `tests/waits`
+(`stress`, `hand-w`, `hand-h`) wrote through plain read-only opens, the shape the last paragraph says the search cannot see; the full sweep found it (the
+blocking-waits row). Both open with a write mode now. A later scan of every program under `tests/` and `kernel/user/` for a read-only open written in the same
+function, or a write-only one read, found no other.
 **Checked against:** agnos 1.58.0 and 1.57.20, on QEMU. Both behave the same, so it is not a 1.58.0 regression.
 **Severity:** medium. The access mode a program asks for is ignored on ext2, so a bug or a confused program can change a file it meant only to read.
 The read half is low: the program could have asked for read access.

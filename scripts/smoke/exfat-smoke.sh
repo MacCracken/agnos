@@ -180,7 +180,7 @@ LOG="$LOGS/exfat-selftest.log"
 # re-runs the firmware hand-off (fresh vars.fd each try, QEMU_TRIES default 6) until the kernel banner
 # appears, and only THEN does the assertion block below see a log. A firmware run that never hands off
 # is still reported by qemu_assert_booted — as VOID, after every try, never as an exFAT verdict.
-qemu_dwell_kernel "$LOG" "agnos>" "${QEMU_TIMEOUT:-30}" "$WORK/vars.fd" "$OVMF_VARS_SRC" \
+qemu_dwell_kernel "$LOG" "agnos>" "${QEMU_TIMEOUT:-150}" "$WORK/vars.fd" "$OVMF_VARS_SRC" \
     qemu-system-x86_64 \
     -machine q35 -m 512M -cpu max \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \

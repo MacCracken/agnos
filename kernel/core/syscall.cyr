@@ -197,8 +197,8 @@ var SPAWN_E_LIMIT  = 7;
 #   3. Clear the creator's redirect set.
 # ⛔⛔ THE SCRUB IS ktag_clear, NEVER vfs_close. The child's slots are COPIES of the parent's: vfs_close_inner
 # would tcp_close a kernel-owned (tag 0) connection for a VFS_SOCK (an owned conn's inherited copy is inert
-# since 1.57.7 S5 — tcp_fd_owner refuses a non-owner) and flush + release the PARENT's pool block for a
-# VFS_SEC_WFILE. A raw zero drops only this copy; the parent's entries are untouched and still hold every
+# since 1.57.7 S5 — tcp_fd_owner refuses a non-owner) and commit a ZFS
+# file's pending txg. A raw zero drops only this copy; the parent's entries are untouched and still hold every
 # reference (so no pipe buffer can lose its last reference here — see pipe_buf_referenced's banner).
 # ⛔ REFUSES WHEN THE CHILD IS ON THE GLOBAL vfs_table (vfs_fd_inherit's kmalloc fallback, or proc 0's
 # explicit base): a redirect there would repoint fd N for proc 0 and every global-table user, forever, and
@@ -2170,8 +2170,7 @@ fn fd_kind_sys(fd) {
     if (fk_t == VFS_DEVICE) { return FDK_DEVICE; }
     if (fk_t == VFS_MEMFILE) { return FDK_FILE; }
     if (fk_t == VFS_EXT2_FILE) { return FDK_FILE; }
-    if (fk_t == VFS_SEC_WFILE) { return FDK_FILE; }
-    if (fk_t == VFS_SEC_RFILE) { return FDK_FILE; }
+    if (fk_t == VFS_SEC_FILE) { return FDK_FILE; }
     if (fk_t == VFS_ZFS_FILE) { return FDK_FILE; }
     if (fk_t == VFS_EXT2_DIR) { return FDK_DIR; }
     if (fk_t == VFS_ZFS_DIR) { return FDK_DIR; }
@@ -2315,19 +2314,13 @@ fn sys_open_sec(be7, roff, rlen, arg3) {
         var cr7 = vfs_create_on(be7, roff, rlen);
         if ((arg3 & 0x2000) != 0) { if (cr7 < 0) { return 0 - 1; } }
     }
-    # 1.41.7: write-access (AO_WRONLY/AO_RDWR, low 2 bits) → a write-back
-    # fd that buffers content + flushes the whole file via vfs_write_on at
-    # close, so agnsh can write a FAT/exFAT data partition. Else a read fd
-    # (vfs_sec_rfile_open). AO_TRUNC is implicit (whole-file replace) unless
-    # AO_APPEND is there too: then the file keeps its bytes (1.58.0).
-    if ((arg3 & 0x3) != 0) {
-        var ap7 = 0;
-        var tr7 = 0;
-        if ((arg3 & AO_APPEND) != 0) { ap7 = 1; }
-        if ((arg3 & 0x200) != 0) { tr7 = 1; }
-        return vfs_sec_wfile_open(be7, roff, rlen, ap7, tr7);
-    }
-    return vfs_open_on(be7, roff, rlen);
+    # 1.58.1: one fd for reading and writing, in place (secfile.cyr). Only AO_TRUNC with write access empties the file, and
+    # it does so here; every open for writing used to, at the close.
+    if (vfs_sec_name_ok(rlen) == 0) { return 0 - 1; }
+    fs_spin_lock();
+    var sf7 = sec_fd_open(be7, roff, rlen, arg3);
+    fs_spin_unlock();
+    return sf7;
 }
 
 # ═══════════════ 1.57.18 — open#7's CREATE MODE (AO_MODE) and a per-file sync (fsync#115) ═══════════════
@@ -2381,12 +2374,11 @@ fn sc_open_mode(flags) {
 #     COMMITS it (two device flushes inside the commit: durable on return); of any other ZFS fd it commits NOTHING — the
 #     file has no dirty data, every earlier commit already flushed — save the age bound every ZFS entry applies
 #     (zfs_wp_obs: a pending txg past ZWP_AGE, 5 s, is committed by whoever meets it; agnos has no sync thread).
-#   · FAT / exFAT write-back fd (VFS_SEC_WFILE): its buffered content written now (the whole file, vfs_write_on — what
-#     close#6 does, the slot kept), then the device flush: Linux fat_file_fsync = generic_file_fsync + sync_mapping_buffers.
+#   · FAT / exFAT are WRITE-THROUGH as well since 1.58.1 (secfile.cyr): the device FLUSH, as ext2.
 # A READ-ONLY fd syncs its file as well (POSIX fsync needs no write access; Linux and FreeBSD fsync an O_RDONLY fd — and
 # on ZFS it commits a pending txg another fd's writes left). A directory fd (AO_DIRECTORY) is 0: ext2 flushes the device
 # (the dirents went out at the op), and every ZFS directory op is its own committed txg (policy A). A memory file (the
-# initrd, a FAT / exFAT read fd, /fonts) holds nothing to sync: 0. Any other fd — the console, a pipe, a socket, a
+# initrd, /fonts) holds nothing to sync: 0. Any other fd — the console, a pipe, a socket, a
 # channel, a signalfd / epoll / timerfd — is -1 (Linux EINVAL), as is a closed or out-of-range one (EBADF). -1 also
 # when the device flush fails, when the fd's ZFS object is gone or is another one now (D11, as read / write), and once
 # for a ZFS file whose pending commit failed (zfs_wp_eref: the writes are lost — POSIX's deferred EIO).
@@ -2404,13 +2396,10 @@ fn sys_fsync_fd(fd) {
         if (ext2_active != 0 && ext2_write_ok != 0) { dev = ext2_backend; }
     } elif (t == VFS_ZFS_FILE || t == VFS_ZFS_DIR) {
         r = zfs_wp_fsync(base);
-    } elif (t == VFS_SEC_WFILE) {
-        r = vfs_sec_wfile_sync(kpayload(base, 2));
-        if (r != 0) { r = 0 - 1; }
-        var sbe = load64(&sec_wfile_be + sec_wfile_slot(kpayload(base, 2)) * 8);
-        if (sbe == FS_FAT && fatfs_active != 0) { dev = fat_backend; }
-        if (sbe == FS_EXFAT && exfat_active != 0) { dev = exfat_backend; }
-    } elif (t == VFS_MEMFILE || t == VFS_SEC_RFILE) {
+    } elif (t == VFS_SEC_FILE) {
+        r = 0;
+        dev = sec_fd_dev(base);
+    } elif (t == VFS_MEMFILE) {
         r = 0;
     }
     fs_spin_unlock();
@@ -13581,7 +13570,8 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # 1.57.11 — a VFS_ZFS_FILE seeks the same way. 1.57.12 B5: its SEEK_END reads the object's SIZE from the SA
         # under fs_lock (zfs_fd_size — the generation checked, design § f.4; never a cached size, which a write through
         # another fd would leave stale), and a position past the end is legal: the next write leaves holes.
-        if (ktag(lk_base) != VFS_EXT2_FILE && ktag(lk_base) != VFS_ZFS_FILE) { stack_canary_check(canary); return 0 - 1; }
+        # 1.58.1: FAT and exFAT files too (secfile.cyr); there, a write past the end fills the gap with zeros.
+        if (ktag(lk_base) != VFS_EXT2_FILE && ktag(lk_base) != VFS_ZFS_FILE && ktag(lk_base) != VFS_SEC_FILE) { stack_canary_check(canary); return 0 - 1; }
         var lk_new = arg2;                                          # SEEK_SET (whence 0)
         if (arg3 == 1) { lk_new = kpayload(lk_base, 0) + arg2; }    # SEEK_CUR
         if (arg3 == 2) {                                            # SEEK_END
@@ -13596,7 +13586,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
                 # 1.58.0: ext2's too, from the inode: the size the fd cached at its open missed every other fd's writes,
                 # and a seek to that "end" before a write is how two writers of one log overwrote each other.
                 fs_spin_lock();
-                var lk_xs = ext2_fd_size(lk_base);
+                var lk_xs = 0;
+                if (ktag(lk_base) == VFS_SEC_FILE) { lk_xs = sec_fd_size(lk_base); }
+                else { lk_xs = ext2_fd_size(lk_base); }
                 fs_spin_unlock();
                 if (lk_xs < 0) { stack_canary_check(canary); return 0 - 1; }
                 lk_new = lk_xs + arg2;

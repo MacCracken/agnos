@@ -147,7 +147,7 @@ the moved arrays too) places the room at its **identity VA** (QEMU: `0xec00000`)
 these arrays: the image (PD[0..1]) is mapped the same way under every CR3, while the room's identity VA is
 `proc_create_address_space`'s supervisor identity entry (`(hi * 0x200000) | 0x83`, PD[8..127]) only until the process's
 own PT_LOADs override that slot (`elf.cyr` `proc_map_page`; the ELF loaders admit PT_LOADs up to `0x10000000`). The
-moved arrays include syscall-path buffers — spawn's ELF staging, `gpu_op`'s staging, the FAT write-fd pool, and
+moved arrays include syscall-path buffers — spawn's ELF staging, `gpu_op`'s staging, and
 `klug_buf`, which every `kprint` from a syscall and `fault_kill_current` write under the CALLER's CR3 — so a ring-3 image
 with a PT_LOAD at the room's 2 MB slot would turn those accesses into accesses to the process's own page. `fb_shadow` has
 the same shape there; the room raises the stakes because its arrays are on the syscall path. This is the hazard
@@ -177,7 +177,7 @@ Moved — 11 arrays, 300,064 B; every one first touched after `room_init`, CPU-o
 | 4 | `pci_devs` | 32,768 | pci.cyr | `pci_scan` |
 | 5 | `pci_class` | 8,192 | pci.cyr | `pci_scan` |
 | 6 | `pci_busfunc` | 8,192 | pci.cyr | `pci_scan` |
-| 7 | `sec_wfile_buf` | 17,440 | vfs.cyr | a FAT/exFAT write fd |
+| 7 | — | — | — | free since 1.58.1: `sec_wfile_buf` (17,440 B), the FAT/exFAT write buffers, is gone ([`fat-exfat-files.md`](fat-exfat-files.md)) |
 | 8 | `pcpu_elf_hdr_buf` | 16,384 | elf.cyr | the first ELF load |
 | 9 | `pcpu_sc_gpuop` | 16,384 | syscall.cyr | gpu_op#92 |
 | 10 | `lo_ring` | 12,288 | net.cyr | the first loopback frame |
@@ -240,8 +240,8 @@ Only an array first touched after `room_init`, CPU-only (never a DMA address), a
    carve-out line, whose counts it checks against `room_take`) and the smoke that owns the array. The region has
    ~1.7 MB free; `room_init` halts by name past 2 MB.
 
-`aarch64`: `room.cyr` is in `agnos.cyr`'s x86_64 block only; the shared files' pointers (`klug_buf`, `sec_wfile_buf`)
-stay their poison there and klug stays in its early ring. The aarch64 build did not link when the room landed (32
+`aarch64`: `room.cyr` is in `agnos.cyr`'s x86_64 block only; the shared files' pointer (`klug_buf`)
+stays its poison there and klug stays in its early ring. The aarch64 build did not link when the room landed (32
 undefined functions, 17 undefined variables — unchanged by the room); it compiles and links since 1.57.13
 (`arch/aarch64/stubs.cyr`), still with no `room_init` — nothing boots it — so the poison note stands. An aarch64
 `room_init` belongs to the 1.6x port.

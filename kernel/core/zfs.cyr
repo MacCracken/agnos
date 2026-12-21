@@ -1865,6 +1865,7 @@ fn zfs_readlink(path, len, buf, cap) {
 # AO_NOFOLLOW (0x1000): the final component is not followed. Every -1 is named in zfs_wr_* (B6 review: open#7's arm logs a refused write-intent open,
 # zfs_wr_say).
 enum ZfsFd {
+    ZK_FDNR  = 0x8000000000000000;       # payload[1] bit 63: opened AO_WRONLY, not for reading (1.58.1)
     ZK_FDW   = 0x4000000000000000;       # payload[1] bit 62: the fd was opened for writing
     ZK_FDAP  = 0x2000000000000000;       # payload[1] bit 61: opened with AO_APPEND (1.58.0, zfs_write.cyr zfs_fd_write)
     ZK_FDGEN = 0x1FFFFFFFFFFFFFFF;       # payload[1] bits 0-60: ZPL_GEN at open (a txg: < 2^61)
@@ -1944,6 +1945,7 @@ fn zfs_open(path, len, flags) {
         }
     }
     if (acc != 0) { gen = gen | ZK_FDW; }
+    if (acc == 1) { gen = gen | ZK_FDNR; }
     if ((flags & AO_APPEND) != 0) { gen = gen | ZK_FDAP; }
     ktag_set(base, VFS_ZFS_FILE);
     kpayload_set(base, 0, 0);
@@ -1987,6 +1989,7 @@ fn zfs_fd_size(base) {
 # (zfs_wp_obs) — a reader through ANY fd sees what a write through another one put there; another file's pending txg
 # stays open (a cp from ZFS to ZFS is still one txg per file).
 fn zfs_fd_read(base, buf, count) {
+    if ((kpayload(base, 1) & ZK_FDNR) != 0) { return 0 - 1; }
     if (zfs_wp_obs(kpayload(base, 2)) != 0) { return 0 - 1; }
     var pos = kpayload(base, 0);
     var size = zfs_fd_size(base);

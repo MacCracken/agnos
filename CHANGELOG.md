@@ -20,6 +20,69 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [1.58.1] — 2026-12-21 — FAT and exFAT files written in place; an fd does what it was opened for
+
+Two of the three issues 1.58.0 left open (operator, 2026-12-21), both archived with this cut. No number minted; the next free is **#121**. The
+`syscall ABI` gate stays red by design until cyrius carries #117–#120. **Built, gated, NOT burned.**
+
+### Fixed — FAT and exFAT lost files
+
+Issue [`2026-12-21-fat-and-exfat-open-for-writing-empties-the-file`](docs/development/issues/archived/2026-12-21-fat-and-exfat-open-for-writing-empties-the-file.md).
+Invariants: [`docs/architecture/fat-exfat-files.md`](docs/architecture/fat-exfat-files.md).
+
+- **An open for writing without `AO_TRUNC` emptied the file** when it was closed, with no error, even when nothing had been written. `touch` on an existing file did it. The file keeps its bytes.
+- **A write goes at the fd's position and keeps the other bytes.** It replaced the whole file.
+- **`read`#5 and `lseek`#58 work on an `AO_RDWR` fd**, and `lseek` on a read-only one. Both were -1.
+- **No 4096-byte limit** on a written file, `AO_APPEND` included. A FAT file ends at 4 GiB - 1.
+- `write`#1 is with the device when it returns, and an error is that write's. The four 4 KB write buffers the whole machine shared are gone, and so is the write-back at `close`#6, exec and process death.
+- **An fd whose file has been removed is dead**, and one whose file has been renamed follows it. The next file created can get the removed one's directory entry and first cluster.
+- **A power cut could cost an exFAT file.** `fsck.exfat` deletes a file whose entry set is half written, and about one set in five lies across two sectors, which took two writes. It is one
+  disk command now, a new set never lies across the edge of a cluster, and a create puts the whole set down before the directory shows it.
+- An exFAT rename to a name of the same number of entries is one write. In between, the file had two names.
+- In a contiguous exFAT directory an entry set at the end of a cluster is looked for where it is, not where a stale FAT entry points.
+- An exFAT sector write had no check against the volume's end when it was a single sector.
+
+### Fixed — the access mode of an fd
+
+Issue [`2026-12-21-ext2-write-through-a-read-only-fd`](docs/development/issues/archived/2026-12-21-ext2-write-through-a-read-only-fd.md).
+
+- **`write`#1 through an fd opened without a write mode is -1 on ext2.** It wrote. ZFS, FAT and exFAT refused already.
+- **`read`#5 through an fd opened `AO_WRONLY` is -1 on ext2 and ZFS.** It read.
+
+### Changed — for callers
+
+- `AO_CREAT`, `AO_TRUNC` or `AO_APPEND` alone does not make an fd writable on ext2: pass `AO_WRONLY` or `AO_RDWR`. No caller in the sibling repos relied on it.
+- On FAT and exFAT a program that rewrites a file with something shorter passes `AO_TRUNC`, as on ext2; without it the old tail stays. `AO_TRUNC` empties the file at the open, not at the close.
+- An open for writing on FAT12, which is read-only here, is -1. It was accepted and the close failed.
+- A FAT or exFAT write the volume cannot take is -1 at the write, and `close`#6 is 0. At 1.58.0 the write answered its count and the close was -1. `fs-hostile-smoke`'s short-volume lane checks the new answers.
+- Two programs in this repo wrote through fds opened without a write mode and now pass one: the ext2 boot self-test, and `tests/waits` (its `stress` and `handoff` roles).
+
+### Performance
+
+- FAT and exFAT look for free clusters from where the last search ended, write a FAT or bitmap sector's worth at once, and remember where a chain's walk got to. A 64 MiB file in 64 KiB pieces costs 114 ms a MiB on
+  FAT16, beside 584 ms on ext2 on the same disk (QEMU, KVM, a loaded host).
+- Removing a 90 MB exFAT file in pieces: 1,229 → 40 ms.
+
+### Added — gates
+
+- `fat-rw-smoke` (sweep rows 99 → **100**): 26 checks each on FAT16, FAT32 and exFAT with two cluster sizes, the files compared byte for byte by a reader of its own; and the disk replayed write by write, a
+  cut after each, with `fsck`. On 1.58.0 the cut lane fails 6 of its 10 checks. Nine broken builds were run: seven fail, and the other two change nothing a file can show.
+- `append-smoke` runs every phase on all four filesystems and checks what each access mode refuses.
+- An independent review of the new code found eleven defects after its tests were green. All are fixed; four of them have a check now.
+- The FAT and exFAT boot smokes wait 150 s for a boot, not 30.
+
+### Closeout
+
+- **Full sweep** on this kernel **97/100** (cyrius 6.7.24, 4 workers, 4,272 s, most of it on a loaded host; row 1 KNOWN RED on the ABI gate alone). The other two reds were
+  tests, fixed above: `tests/waits` wrote through read-only opens (the blocking-waits row: `stress` final 0 of 600, `handoff` 0 pairs), and `fs-hostile-smoke` asked for
+  the 1.58.0 write-at-close error. On the same kernel, alone: blocking waits **60/60** (`stress` 600, `handoff` 49 pairs, median 80 µs), keyboard line **46/46**, console
+  mode **108/108**, a disk that lies **49/49**. One serial retry: the keyboard line row. ZFS write 21/21 lanes, OpenZFS 12/12.
+- `fat-rw-smoke` **136/136**, `append-smoke` **230/230**, `dev-hostile-smoke` **25/25**.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**; aarch64 compiles with 0 unresolved calls.
+- Not run: real hardware, FAT and exFAT on a real card or stick, and the smokes with no sweep row. The locks around the GPU calls are not in this cut.
+- `build/agnos` **1,943,688 B** (+14,312), **686,440 B** under the image bound. Flag builds were not re-measured.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
+
 ## [1.58.0] — 2026-12-21 — ring-3 threads, appends that append, epoll on pipes and keys, and a hardening sweep
 
 Every open file in `docs/development/issues/` (operator, 2026-12-21): four, all archived with this cut, then a P(-1) hardening
@@ -160,8 +223,8 @@ A kernel fault other than #PF and #DF also halted without a word; it prints `PAN
 - Two threads of one process do not run system calls in parallel.
 - **On FAT and exFAT, opening a file for writing without `AO_TRUNC` or `AO_APPEND` empties it**, even when nothing is written; `touch` on an existing file does it. Such an fd cannot read or
   seek either. Older than 1.58.0. 1.58.1 will write in place, which fixes this and
-  removes the 4096-byte limit on written files. Filed: [`2026-12-21-fat-and-exfat-open-for-writing-empties-the-file`](docs/development/issues/2026-12-21-fat-and-exfat-open-for-writing-empties-the-file.md).
-- **ext2 lets an fd opened read-only write, and ext2 and ZFS let one opened write-only read.** 1.58.1 will refuse both (operator rulings). Filed: [`2026-12-21-ext2-write-through-a-read-only-fd`](docs/development/issues/2026-12-21-ext2-write-through-a-read-only-fd.md).
+  removes the 4096-byte limit on written files. Filed: [`2026-12-21-fat-and-exfat-open-for-writing-empties-the-file`](docs/development/issues/archived/2026-12-21-fat-and-exfat-open-for-writing-empties-the-file.md).
+- **ext2 lets an fd opened read-only write, and ext2 and ZFS let one opened write-only read.** 1.58.1 will refuse both (operator rulings). Filed: [`2026-12-21-ext2-write-through-a-read-only-fd`](docs/development/issues/archived/2026-12-21-ext2-write-through-a-read-only-fd.md).
 - USB disks over 2 TiB are usable up to 2 TiB (no READ CAPACITY(16)).
 
 ### Closeout

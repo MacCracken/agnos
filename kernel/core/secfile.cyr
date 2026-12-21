@@ -1,0 +1,779 @@
+# === FAT / exFAT: a file's bytes, in place — agnos 1.58.1 ===
+#
+# Issue 2026-12-21-fat-and-exfat-open-for-writing-empties-the-file. Until 1.58.1 an open for writing on FAT or exFAT got a
+# 4096-byte buffer, empty and marked changed, that replaced the whole file at the close: `touch` of an existing file, or an
+# open that was closed again with nothing written, emptied it; a read-write fd could neither read nor seek; no file grew
+# past 4096 bytes; and four such buffers served the machine.
+#
+# An fd names the file's DIRECTORY ENTRY now, for reading and for writing (the read fd did since 1.58.0). Every call finds
+# the entry again under fs_lock, takes the first cluster and the size from it, and reads or writes the file's own clusters.
+# Nothing is held back: when write#1 returns, the bytes and the size are with the device, and close#6 has nothing to do.
+#
+# PRIOR ART. Linux vfat: fat_add_cluster / fat_chain_add (the new cluster is put at the end of the chain, then the size
+# moves), fat_alloc_clusters (search from the last one handed out, `prev_free`), fat_cont_expand (a write past the end
+# writes the zeros between), fat_cache_* (where a chain's walk got to). Linux exfat: exfat_alloc_cluster with a hint,
+# exfat_map_cluster -> exfat_chain_cont_cluster (a contiguous file that cannot go on is written into the FAT),
+# exfat_extend_valid_size (zeros up to the write). FreeBSD msdosfs: extendfile / pcbmap with its fat cache.
+#
+# THE ORDER ON THE DISK, for a write that grows the file: the new clusters are marked and joined to the chain, the data is
+# written, then the directory entry gets the new size. A cut before the entry leaves a chain longer than the size, or
+# clusters nothing names: fsck cuts or frees them, and no reader ever sees them. An entry never names a free cluster.
+#
+# LOCK: fs_lock, held by the caller of everything here but sec_fd_write, which takes it itself (a long gap gives it up).
+# `ex` is 0 for FAT, 1 for exFAT, all through.
+
+enum SecFd {
+    SF_LOC  = 0x03FFFFFFFFFFFFFF;        # payload[1] bits 0-57: the entry's sector << 9 | slot in it << 1 | ex
+    SF_DEAD = 0x0800000000000000;        # bit 59: the file was removed; every op is -1
+    SF_NR   = 0x1000000000000000;        # bit 60: opened AO_WRONLY, not for reading
+    SF_W    = 0x2000000000000000;        # bit 61: opened for writing
+    SF_AP   = 0x4000000000000000;        # bit 62: AO_APPEND
+}
+var SF_GAP = 1048576;                    # zeros written per fs_lock hold when a write starts past the end
+var sec_rd_ident = 0;                    # what fatfs_rd_entry / exfat_rd_entry last found: first cluster | name check << 32
+
+# ── the two filesystems' geometry, behind one door ──
+fn sec_next(ex, c)   { if (ex == 0) { return fat_next_cluster(c); } return exfat_next_cluster(c); }
+fn sec_count(ex)     { if (ex == 0) { return fatfs_count_of_clusters; } return exfat_cluster_count; }
+fn sec_spc(ex)       { if (ex == 0) { return fatfs_sectors_per_cluster; } return exfat_sectors_per_cluster; }
+fn sec_lba(ex, c)    { if (ex == 0) { return fatfs_first_sector_of_cluster(c); } return exfat_cluster_sector(c); }
+fn sec_read(ex, s, n, b)  { if (ex == 0) { return fat_blk_read_sectors(s, n, b); } return exfat_blk_read_sectors(s, n, b); }
+fn sec_write(ex, s, n, b) { if (ex == 0) { return fat_blk_write_sectors(s, n, b); } return exfat_blk_write_sectors(s, n, b); }
+
+# ── where a chain's walk got to ──
+# A chain is walked from its start, so the k-th 4 KB of a file cost k steps to find and a large file cost the square. The
+# last four chains' positions are kept: cluster number `idx` of the chain that starts at `first`. Growing a chain leaves
+# them true; FREEING one does not (its first cluster can become another file's), so every free empties the lot.
+var sec_pc_key[4];                       # first | ex << 32, 0 = unused
+var sec_pc_idx[4];
+var sec_pc_clus[4];
+var sec_pc_next = 0;
+fn sec_pc_flush() { memset(&sec_pc_key, 0, 32); return 0; }
+fn sec_pc_put(ex, first, idx, clus) {
+    var key = first | (ex << 32);
+    var i = 0;
+    while (i < 4) {
+        if (load64(&sec_pc_key + i * 8) == key) { break; }
+        i = i + 1;
+    }
+    if (i == 4) { i = sec_pc_next; sec_pc_next = (i + 1) & 3; }
+    store64(&sec_pc_key + i * 8, key);
+    store64(&sec_pc_idx + i * 8, idx);
+    store64(&sec_pc_clus + i * 8, clus);
+    return 0;
+}
+# Cluster number `idx` (0 = the first) of a file, or 0 when it has no such cluster. The walk is at most as long as the
+# volume has clusters, so a chain that loops ends here (fatfs.cyr fat_chain_overrun has the why).
+fn sec_at(ex, first, nfc, idx) {
+    var top = sec_count(ex) + 1;                                 # the highest cluster number
+    if (first < 2 || first > top || idx < 0 || idx >= top) { return 0; }
+    if (nfc == 1) { if (first + idx > top) { return 0; } return first + idx; }
+    var c = first;
+    var at = 0;
+    var i = 0;
+    while (i < 4) {
+        if (load64(&sec_pc_key + i * 8) == (first | (ex << 32)) && load64(&sec_pc_idx + i * 8) <= idx) {
+            at = load64(&sec_pc_idx + i * 8);
+            c = load64(&sec_pc_clus + i * 8);
+        }
+        i = i + 1;
+    }
+    while (at < idx) {
+        c = sec_next(ex, c);
+        if (c < 2) { return 0; }
+        at = at + 1;
+    }
+    sec_pc_put(ex, first, at, c);
+    return c;
+}
+
+# ── the bytes ──
+# `count` bytes at byte `off` of the file whose clusters start at `first`: read to `buf` (wr 0), or written from it (wr 1);
+# buf 0 with wr 1 writes zeros. The clusters must be there. `fresh` (wr 1): from this byte on the disk holds nothing of the
+# file, so a sector that starts there is filled with zeros around the bytes instead of being read. Goes through
+# fatfs_file_buf, 4 KB at a time: `buf` is a user pointer, which no device is ever given. The bytes done, or -1 for none.
+fn sec_rw(ex, first, nfc, off, buf, count, wr, fresh) {
+    var spc = sec_spc(ex);
+    var bpc = spc * 512;
+    var idx = off / bpc;
+    var within = off % bpc;
+    var c = sec_at(ex, first, nfc, idx);
+    var done = 0;
+    var top = sec_count(ex) + 1;
+    while (done < count && c >= 2) {
+        var so = within % 512;
+        var need = (so + count - done + 511) / 512;
+        if (need > 8) { need = 8; }
+        var n = (bpc - within + so) / 512;                       # sectors to the end of the cluster ...
+        var last = c;
+        while (n < need) {                                       # ... and of the ones that follow it on the disk
+            var nc = last + 1;
+            if (nfc != 1) { nc = sec_next(ex, last); }
+            if (nc != last + 1 || nc > top) { break; }
+            last = nc;
+            n = n + spc;
+        }
+        if (n > need) { n = need; }
+        var take = n * 512 - so;
+        if (take > count - done) { take = count - done; }
+        var s = sec_lba(ex, c) + within / 512;
+        var fb = &fatfs_file_buf;
+        if (wr == 0) {
+            if (sec_read(ex, s, n, fb) != 0) { break; }
+            memcpy(buf + done, fb + so, take);
+        } else {
+            var base = off + done - so;                          # the file offset of the first of the n sectors
+            var part = (so + take) % 512;
+            if (so != 0 || (n == 1 && part != 0)) {
+                if (base >= fresh) { memset(fb, 0, 512); }
+                elif (sec_read(ex, s, 1, fb) != 0) { break; }
+            }
+            if (n > 1 && part != 0) {
+                var lo = (n - 1) * 512;
+                if (base + lo >= fresh) { memset(fb + lo, 0, 512); }
+                elif (sec_read(ex, s + n - 1, 1, fb + lo) != 0) { break; }
+            }
+            if (buf == 0) { memset(fb + so, 0, take); }
+            else { memcpy(fb + so, buf + done, take); }
+            if (sec_write(ex, s, n, fb) != 0) { break; }
+        }
+        done = done + take;
+        within = within + take;
+        while (within >= bpc && done < count && c >= 2) {
+            within = within - bpc;
+            if (nfc == 1) { c = c + 1; if (c > top) { c = 0; } }
+            else { c = sec_next(ex, c); }
+            idx = idx + 1;
+        }
+    }
+    if (nfc != 1 && c >= 2) { sec_pc_put(ex, first, idx, c); }   # the next call goes on from here
+    if (done == 0) { return 0 - 1; }
+    return done;
+}
+
+# ═══════════════ FAT: grow, cut, write ═══════════════
+# FAT sector `rel` of the first copy, in fatfs_fat_buf. 0 / -1.
+fn fat_sector_get(rel) {
+    if (rel < 0 || rel >= fatfs_sectors_per_fat) { return 0 - 1; }
+    if (fatfs_fat_buf_sector == fatfs_fat_start + rel) { return 0; }
+    fatfs_fat_buf_sector = 0 - 1;
+    if (fat_blk_read(fatfs_fat_start + rel, &fatfs_fat_buf) != 0) { return 0 - 1; }
+    fatfs_fat_buf_sector = fatfs_fat_start + rel;
+    return 0;
+}
+# ... and back, to every copy.
+fn fat_sector_put(rel) {
+    var i = 0;
+    while (i < fatfs_num_fats) {
+        if (fat_blk_write(fatfs_fat_start + i * fatfs_sectors_per_fat + rel, &fatfs_fat_buf) != 0) { fatfs_fat_buf_sector = 0 - 1; return 0 - 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn fat_buf_ent(i) {
+    if (fatfs_type == 16) { return load16(&fatfs_fat_buf + i * 2); }
+    return load32(&fatfs_fat_buf + i * 4) & 0x0FFFFFFF;
+}
+fn fat_buf_set(i, v) {                                           # FAT32: the top four bits stay as they are
+    if (fatfs_type == 16) { store16(&fatfs_fat_buf + i * 2, v); return 0; }
+    store32(&fatfs_fat_buf + i * 4, (load32(&fatfs_fat_buf + i * 4) & 0xF0000000) | v);
+    return 0;
+}
+fn fat_eps() { if (fatfs_type == 16) { return 256; } return 128; }     # entries per FAT sector
+
+# Join up to `n` free clusters to the chain whose last cluster is `tail` (0: they are a chain of their own), taking them
+# in order from where the last search ended (fat_free_hint; the search used to start at cluster 2 every time). A FAT
+# sector's worth is one write per copy, the end marker included. Returns how many: fewer than `n` when the volume has no
+# more. fat_x_first = the first of them. -1 on an error, with the chain as it was.
+var fat_x_first = 0;
+fn fat_extend(tail, n) {
+    fat_x_first = 0;
+    if (fatfs_type == 12) { return 0 - 1; }
+    var eps = fat_eps();
+    var top = fatfs_count_of_clusters + 2;
+    var c = fat_free_hint;
+    if (c < 2 || c >= top) { c = 2; }
+    var prev = tail;
+    var got = 0;
+    var seen = 0;
+    var bad = 0;
+    while (got < n && seen < fatfs_count_of_clusters && bad == 0) {
+        var rel = c / eps;
+        if (fat_sector_get(rel) != 0) { bad = 1; break; }
+        var lim = (rel + 1) * eps;
+        if (lim > top) { lim = top; }
+        var dirty = 0;
+        var lp = 0;                                              # a link from another FAT sector into this one
+        var lc = 0;
+        while (c < lim && got < n) {
+            if (fat_buf_ent(c % eps) == 0) {
+                if (prev != 0) {
+                    if (prev / eps == rel) { fat_buf_set(prev % eps, c); }
+                    else { lp = prev; lc = c; }
+                }
+                fat_buf_set(c % eps, fat_eoc());
+                if (fat_x_first == 0) { fat_x_first = c; }
+                prev = c;
+                got = got + 1;
+                dirty = 1;
+            }
+            c = c + 1;
+            seen = seen + 1;
+        }
+        if (dirty == 1) {
+            if (fat_sector_put(rel) != 0) { bad = 1; }
+            elif (lp != 0) { if (fat_set_entry(lp, lc) != 0) { bad = 1; } }
+        }
+        if (c >= top) { c = 2; }
+    }
+    fat_free_hint = c;
+    if (bad == 1) { fat_retract(tail, fat_x_first); return 0 - 1; }
+    if (got > 0) { fat_fsinfo_mark_unknown(); }
+    return got;
+}
+# Take back what fat_extend joined: `tail` is the last cluster again, the chain from `first` is free.
+fn fat_retract(tail, first) {
+    if (first < 2) { return 0; }
+    if (tail >= 2) { if (fat_set_entry(tail, fat_eoc()) != 0) { return 0 - 1; } }
+    return fat_free_chain(first);
+}
+# The entry's first cluster and size, and its ARCHIVE bit (the file has changed). The rest of the entry stays.
+fn fatfs_entry_put(sec, slot, first, size) {
+    if (fat_blk_read(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    var ep = &fatfs_dir_buf + slot * 32;
+    store8(ep + 11, load8(ep + 11) | 0x20);
+    store16(ep + 20, (first >> 16) & 0xFFFF);
+    store16(ep + 26, first & 0xFFFF);
+    store32(ep + 28, size);
+    return fat_blk_write(sec, &fatfs_dir_buf);
+}
+# Write `count` bytes at byte `pos`, which is not past the end, of the file whose entry is (sec, slot) and says `res` =
+# [first cluster, size]. Grows it as far as the volume and FAT's 4 GiB - 1 allow. The bytes written, or -1 for none.
+fn fatfs_write_at(sec, slot, res, pos, buf, count) {
+    var first = load64(res);
+    var size = load64(res + 8);
+    if (fatfs_type == 12 || pos < 0 || pos > size || pos >= 0xFFFFFFFF) { return 0 - 1; }
+    if (first < 2 && size != 0) { return 0 - 1; }
+    if (count > 0xFFFFFFFF - pos) { count = 0xFFFFFFFF - pos; }
+    var bpc = fatfs_sectors_per_cluster * 512;
+    var need = (pos + count + bpc - 1) / bpc;
+    var have = (size + bpc - 1) / bpc;
+    var tail = 0;
+    if (first >= 2) {
+        if (have == 0) { have = 1; }
+        if (need > have) {
+            tail = sec_at(0, first, 0, have - 1);
+            if (tail == 0) { return 0 - 1; }                     # the chain is shorter than the size
+            while (need > have) {                                # clusters past the size (a cut, or another system's): ours
+                var nc = fat_next_cluster(tail);
+                if (nc < 2) { break; }
+                tail = nc;
+                have = have + 1;
+            }
+        }
+    }
+    var nfirst = first;
+    var xf = 0;
+    if (need > have) {
+        var got = fat_extend(tail, need - have);
+        if (got < 0) { return 0 - 1; }
+        xf = fat_x_first;
+        if (got < need - have) {                                 # the volume is full: what fits
+            count = (have + got) * bpc - pos;
+            if (count < 1) { return 0 - 1; }
+        }
+        if (first < 2) { nfirst = xf; }
+    }
+    var n = sec_rw(0, nfirst, 0, pos, buf, count, 1, size);
+    var end = pos + count;
+    if (n == count && (end > size || nfirst != first)) {
+        if (end < size) { end = size; }
+        # a write that failed may have landed all the same: the clusters stay taken, for fsck to find, rather than free
+        # under an entry that names them
+        if (fatfs_entry_put(sec, slot, nfirst, end) != 0) { return 0 - 1; }
+        store64(res, nfirst);
+        store64(res + 8, end);
+        return n;
+    }
+    if (n == count) { return n; }
+    fat_retract(tail, xf);                                       # an I/O error: the size has not moved
+    if (n > size - pos) { n = size - pos; }                      # what landed inside the old size is there
+    if (n < 1) { return 0 - 1; }
+    return n;
+}
+# Cut the file to `len` bytes, no more than it has: the entry, then the chain's new end, then the rest is free.
+fn fatfs_cut_at(sec, slot, res, len) {
+    var first = load64(res);
+    if (fatfs_type == 12) { return 0 - 1; }
+    if (first < 2) { return 0; }
+    var bpc = fatfs_sectors_per_cluster * 512;
+    var keep = (len + bpc - 1) / bpc;
+    var cut = 0;
+    var rest = first;
+    if (keep > 0) {
+        cut = sec_at(0, first, 0, keep - 1);
+        if (cut == 0) { return 0 - 1; }
+        rest = fat_next_cluster(cut);
+    } else { first = 0; }
+    if (fatfs_entry_put(sec, slot, first, len) != 0) { return 0 - 1; }
+    store64(res, first);
+    store64(res + 8, len);
+    if (fat_retract(cut, rest) != 0) { return 0 - 1; }
+    fat_fsinfo_mark_unknown();
+    return 0;
+}
+
+# ═══════════════ exFAT: grow, cut, write ═══════════════
+# Set (val 1) or clear the bits of `n` clusters from `start`, a bitmap sector per write. 0 / -1.
+fn exfat_bitmap_run(start, n, val) {
+    if (n < 1) { return 0; }
+    if (start < 2 || start + n > exfat_cluster_count + 2) { return 0 - 1; }
+    if (val == 0) { sec_pc_flush(); }
+    var idx = start - 2;
+    var end = idx + n;
+    while (idx < end) {
+        var o = exfat_bitmap_load_byte(idx / 8);
+        if (o < 0) { return 0 - 1; }
+        while (idx < end && o < 512) {
+            var b = load8(&exfat_bmp_buf + o);
+            var bit = idx & 7;
+            while (bit < 8 && idx < end) {
+                if (((b >> bit) & 1) != val) {
+                    b = b ^ (1 << bit);
+                    if (exfat_used >= 0) { exfat_used = exfat_used - 1 + val * 2; }
+                }
+                bit = bit + 1;
+                idx = idx + 1;
+            }
+            store8(&exfat_bmp_buf + o, b);
+            o = o + 1;
+        }
+        if (exfat_blk_write(exfat_bmp_buf_sec, &exfat_bmp_buf) != 0) { exfat_bmp_buf_sec = 0 - 1; return 0 - 1; }
+    }
+    return 0;
+}
+# The first run of `want` free clusters from where the last search ended, or the longest there is: its start, its length
+# (no more than `want`) in exfat_run_len, 0 = the volume is full.
+var exfat_run_len = 0;
+fn exfat_free_run(want) {
+    var top = exfat_cluster_count + 2;
+    var c = exfat_free_hint;
+    if (c < 2 || c >= top) { c = 2; }
+    var seen = 0;
+    var run = 0;
+    var start = 0;
+    var best = 0;
+    exfat_run_len = 0;
+    while (seen < exfat_cluster_count && exfat_run_len < want) {
+        var step = 1;
+        var used = 1;
+        if (((c - 2) & 7) == 0 && c + 8 <= top) {                # eight that are all taken are one step
+            var o = exfat_bitmap_load_byte((c - 2) / 8);
+            if (o < 0) { return best; }
+            if (load8(&exfat_bmp_buf + o) == 0xFF) { step = 8; }
+        }
+        if (step == 1) { used = exfat_bitmap_get(c); }
+        if (used == 0) {
+            if (run == 0) { start = c; }
+            run = run + 1;
+            if (run > exfat_run_len) { exfat_run_len = run; best = start; }
+        } else { run = 0; }
+        c = c + step;
+        seen = seen + step;
+        if (c >= top) { c = 2; run = 0; }
+    }
+    return best;
+}
+# FAT entries for the `n` contiguous clusters from `start`: each names the next, the last ends the chain. 0 / -1.
+fn exfat_fat_run(start, n) {
+    var c = start;
+    var end = start + n;
+    if (start < 2 || end > exfat_cluster_count + 2) { return 0 - 1; }
+    while (c < end) {
+        var sec = exfat_fat_offset + c / 128;
+        if (exfat_fat_buf_sec != sec) {
+            exfat_fat_buf_sec = 0 - 1;
+            if (exfat_blk_read(sec, &exfat_fat_buf) != 0) { return 0 - 1; }
+            exfat_fat_buf_sec = sec;
+        }
+        var i = c % 128;
+        while (i < 128 && c < end) {
+            c = c + 1;
+            if (c == end) { store32(&exfat_fat_buf + i * 4, 0xFFFFFFFF); }
+            else { store32(&exfat_fat_buf + i * 4, c); }
+            i = i + 1;
+        }
+        if (exfat_blk_write(sec, &exfat_fat_buf) != 0) { exfat_fat_buf_sec = 0 - 1; return 0 - 1; }
+    }
+    return 0;
+}
+# Up to `k` more clusters for a file that has `have`. They are the ones after its last while those are free, so a
+# contiguous file (NoFatChain) stays one; when they are not, its clusters are written into the FAT and it goes on as a
+# chain. Returns how many, fewer when the volume has no more; exfat_x_first / exfat_x_nfc say how the file starts now. -1
+# on an error, with the file as its entry has it.
+var exfat_x_first = 0;
+var exfat_x_nfc = 0;
+fn exfat_extend(first, have, nfc, k) {
+    exfat_x_first = first;
+    exfat_x_nfc = nfc;
+    var last = 0;
+    if (have > 0) {
+        last = sec_at(1, first, nfc, have - 1);
+        if (last == 0) { return 0 - 1; }
+    }
+    var got = 0;
+    var bad = 0;
+    while (got < k && bad == 0) {
+        var start = last + 1;
+        var m = 0;
+        if (last != 0) { while (got + m < k && exfat_bitmap_get(start + m) == 0) { m = m + 1; } }
+        if (m == 0) { start = exfat_free_run(k - got); m = exfat_run_len; }
+        if (m == 0) { break; }
+        if (exfat_bitmap_run(start, m, 1) != 0) { bad = 1; }
+        elif (last == 0) { exfat_x_first = start; exfat_x_nfc = 1; }
+        elif (exfat_x_nfc != 1 || start != last + 1) {
+            if (exfat_x_nfc == 1) {
+                if (exfat_fat_run(exfat_x_first, have + got) != 0) { bad = 1; }
+                else { exfat_x_nfc = 0; }                        # a chain only once its entries are there: exfat_retract walks it
+            }
+            if (bad == 0) { if (exfat_fat_run(start, m) != 0) { bad = 1; } }
+            if (bad == 0) { if (exfat_fat_set(last, start) != 0) { bad = 1; } }
+        }
+        if (bad == 1) { exfat_bitmap_run(start, m, 0); break; }
+        last = start + m - 1;
+        got = got + m;
+        exfat_free_hint = last + 1;
+    }
+    if (bad == 1) { exfat_retract(have, got); return 0 - 1; }
+    return got;
+}
+# Take back the last `got` clusters exfat_extend gave a file that had `have`.
+fn exfat_retract(have, got) {
+    if (got < 1) { return 0; }
+    var last = 0;
+    var c = exfat_x_first;
+    if (have > 0) {
+        last = sec_at(1, exfat_x_first, exfat_x_nfc, have - 1);
+        if (last == 0) { return 0 - 1; }
+        c = last + 1;
+        if (exfat_x_nfc != 1) { c = exfat_next_cluster(last); }
+    }
+    if (exfat_x_nfc == 1) { return exfat_bitmap_run(c, got, 0); }
+    if (last != 0) { if (exfat_fat_set(last, 0xFFFFFFFF) != 0) { return 0 - 1; } }
+    while (got > 0 && c >= 2) {
+        var nx = exfat_next_cluster(c);
+        if (exfat_bitmap_set(c, 0) != 0) { return 0 - 1; }
+        c = nx;
+        got = got - 1;
+    }
+    return 0;
+}
+# The whole entry set whose primary entry is (sec, slot), in exfat_set_buf, its sectors in `secs`: how many entries, or -1.
+# A set about to be written over is never one put together from the wrong sectors: its SetChecksum holds, or (a power cut
+# between the two writes of a set that lies across two sectors) its names still hash to its NameHash, and the next write
+# of it makes the checksum good again.
+fn exfat_set_at(sec, slot, secs) {
+    if (exfat_blk_read(sec, &exfat_dir_buf) != 0) { return 0 - 1; }
+    var n = load8(&exfat_dir_buf + slot * 32 + 1) + 1;
+    if (n < 3 || n > 19) { return 0 - 1; }
+    var more = (slot + n - 1) / 16;
+    var need = 2;                                                # the checksum first, either way; then the hash
+    while (need >= 1) {
+        store64(secs, sec);
+        var i = 1;
+        while (i <= more) { store64(secs + i * 8, exfat_rd_next(load64(secs + (i - 1) * 8))); i = i + 1; }
+        if (exfat_set_load(secs, slot, n) == 0) { if (exfat_set_good(n) >= need) { return n; } }
+        if (more > 0) {                                          # a contiguous directory: its FAT entries mean nothing
+            i = 1;
+            while (i <= more) { store64(secs + i * 8, sec + i); i = i + 1; }
+            if (exfat_set_load(secs, slot, n) == 0) { if (exfat_set_good(n) >= need) { return n; } }
+        }
+        need = need - 1;
+    }
+    return 0 - 1;
+}
+# 2 = the set in exfat_set_buf has its checksum; 1 = it has a stream entry and as many names as that says, with its hash; 0.
+fn exfat_set_good(n) {
+    var st = &exfat_set_buf + 32;
+    if (load8(&exfat_set_buf) != 0x85 || load8(st) != 0xC0) { return 0; }
+    if (exfat_set_sum(n) == load16(&exfat_set_buf + 2)) { return 2; }
+    var len = load8(st + 3);
+    if (len < 1 || (len + 14) / 15 > n - 2) { return 0; }
+    var h = 0;
+    var i = 0;
+    while (i < len) {
+        var e = st + 32 + (i / 15) * 32;
+        if (load8(e) != 0xC1) { return 0; }
+        var u = exfat_upcase(load16(e + 2 + (i % 15) * 2));
+        h = exfat_csum16(exfat_csum16(h, u & 0xFF), (u >> 8) & 0xFF);
+        i = i + 1;
+    }
+    if (h != load16(st + 4)) { return 0; }
+    return 1;
+}
+# Write `count` bytes at byte `pos` of the file whose set is at (sec, slot) and says `res` = [first cluster, DataLength,
+# NoFatChain, ValidDataLength]; `pos` is not past ValidDataLength. The bytes written, or -1 for none.
+fn exfat_write_at(sec, slot, res, pos, buf, count) {
+    var first = load64(res);
+    var len = load64(res + 8);
+    var valid = load64(res + 24);
+    var bpc = exfat_bytes_per_cluster;
+    var most = exfat_cluster_count * bpc;
+    if (exfat_bitmap_cluster < 2 || pos < 0 || pos > valid || valid > len || pos >= most) { return 0 - 1; }
+    if (count > most - pos) { count = most - pos; }
+    var secs[24];
+    var n = exfat_set_at(sec, slot, &secs);
+    if (n < 0) { return 0 - 1; }
+    var need = (pos + count + bpc - 1) / bpc;
+    var have = (len + bpc - 1) / bpc;
+    exfat_x_first = first;
+    exfat_x_nfc = load64(res + 16);
+    var got = 0;
+    if (need > have) {
+        got = exfat_extend(first, have, exfat_x_nfc, need - have);
+        if (got < 0) { return 0 - 1; }
+        if (got < need - have) {                                 # the volume is full: what fits
+            count = (have + got) * bpc - pos;
+            if (count < 1) { return 0 - 1; }
+        }
+    }
+    var xf = exfat_x_first;
+    var xn = exfat_x_nfc;
+    var w = sec_rw(1, xf, xn, pos, buf, count, 1, valid);
+    var end = pos + count;
+    if (w == count && end > valid) {
+        if (end > len) { len = end; }
+        if (exfat_set_put(&secs, slot, n, xf, end, len, 1 | (xn << 1)) != 0) { return 0 - 1; }     # as fatfs_write_at: no retract
+        store64(res, xf);
+        store64(res + 8, len);
+        store64(res + 16, xn);
+        store64(res + 24, end);
+        if (got > 0) { exfat_update_percent_in_use(); }
+        return w;
+    }
+    if (w == count) { return w; }
+    exfat_x_first = xf;
+    exfat_x_nfc = xn;
+    exfat_retract(have, got);
+    if (w > valid - pos) { w = valid - pos; }
+    if (w < 1) { return 0 - 1; }
+    return w;
+}
+fn exfat_cut_at(sec, slot, res, len) {
+    var first = load64(res);
+    var old = load64(res + 8);
+    var nfc = load64(res + 16);
+    var valid = load64(res + 24);
+    if (first < 2) { return 0; }
+    var secs[24];
+    var n = exfat_set_at(sec, slot, &secs);
+    if (n < 0) { return 0 - 1; }
+    var bpc = exfat_bytes_per_cluster;
+    var keep = (len + bpc - 1) / bpc;
+    var had = (old + bpc - 1) / bpc;
+    var cut = 0;
+    var rest = first;
+    var flags = 1 | (nfc << 1);
+    if (keep > 0) {
+        cut = sec_at(1, first, nfc, keep - 1);
+        if (cut == 0) { return 0 - 1; }
+        if (nfc != 1) { rest = exfat_next_cluster(cut); }
+    } else { first = 0; flags = 0; }
+    if (valid > len) { valid = len; }
+    if (exfat_set_put(&secs, slot, n, first, valid, len, flags) != 0) { return 0 - 1; }
+    store64(res, first);
+    store64(res + 8, len);
+    store64(res + 24, valid);
+    var r = 0;
+    if (nfc == 1) { r = exfat_bitmap_run(rest + keep, had - keep, 0); }
+    else {
+        if (cut != 0 && rest >= 2) { r = exfat_fat_set(cut, 0xFFFFFFFF); }
+        if (r == 0) { r = exfat_free_clusters(rest, 1, 0); }
+    }
+    if (keep == 0) { store64(res + 16, 0); }
+    exfat_update_percent_in_use();
+    return r;
+}
+
+# ═══════════════ the fd ═══════════════
+# VFS_SEC_FILE: payload[0] = the position, [1] = SecFd, [2] = the entry's identity (sec_rd_ident) when last seen. A child's
+# copy of the fd has its own position, as an ext2 fd's has.
+
+# The entry an fd names, as it is now: 1 and res = [first cluster, size, NoFatChain, ValidDataLength] (FAT: 0, the size),
+# or -1 when the file is gone.
+fn sec_fd_entry(base, res) {
+    var w = kpayload(base, 1);
+    if ((w & SF_DEAD) != 0) { return 0 - 1; }
+    var ok = 0;
+    if ((w & 1) == 0) { ok = fatfs_rd_entry((w & SF_LOC) >> 9, (w >> 1) & 0xF, kpayload(base, 2), res); }
+    else              { ok = exfat_rd_entry((w & SF_LOC) >> 9, (w >> 1) & 0xF, kpayload(base, 2), res); }
+    if (ok != 1) { return 0 - 1; }
+    if ((w & 1) == 0) { store64(res + 24, load64(res + 8)); }
+    else              { store64(res + 24, exfat_set_vdl); }
+    kpayload_set(base, 2, sec_rd_ident);
+    return 1;
+}
+fn sec_fd_make(w, ident) {
+    var fd = vfs_alloc();
+    if (fd < 0) { return 0 - 1; }
+    var base = vfs_fd_table() + fd * 32;
+    ktag_set(base, VFS_SEC_FILE);
+    kpayload_set(base, 0, 0);
+    kpayload_set(base, 1, w);
+    kpayload_set(base, 2, ident);
+    return fd;
+}
+# open#7 of a file that is there, `name` relative to the mount: AO_CREAT has been done by the caller. AO_TRUNC with write
+# access empties it here; without it nothing on the disk changes. The fd / -1.
+fn sec_fd_open(be, name, namelen, flags) {
+    var res[32];
+    if (vfs_sec_lookup(be, name, namelen, &res) != 1) { return 0 - 1; }
+    var w = 0;
+    var ident = 0 - 1;                                           # FAT: whatever file is in the slot just found
+    if (be == FS_FAT) { w = (fatfs_slot_sec << 9) | (fatfs_slot_idx << 1); }
+    else {
+        w = (exfat_set_sec << 9) | (exfat_set_slot << 1) | 1;
+        ident = load64(&res) | (exfat_name_hash(name + exfat_leaf_off, exfat_leaf_len) << 32);
+    }
+    var acc = flags & 3;
+    if (acc != 0) {
+        if (be == FS_FAT && fatfs_type == 12) { return 0 - 1; }  # read-only here (fat_set_entry)
+        w = w | SF_W;
+        if (acc == 1) { w = w | SF_NR; }
+        if ((flags & AO_APPEND) != 0) { w = w | SF_AP; }
+    }
+    var fd = sec_fd_make(w, ident);
+    if (fd < 0) { return 0 - 1; }
+    var base = vfs_fd_table() + fd * 32;
+    if (sec_fd_entry(base, &res) != 1) { ktag_clear(base, 32); return 0 - 1; }
+    if (acc != 0 && (flags & 0x200) != 0) {
+        if (sec_fd_cut(base, &res, 0) != 0) { ktag_clear(base, 32); return 0 - 1; }
+    }
+    return fd;
+}
+fn sec_fd_cut(base, res, len) {
+    var w = kpayload(base, 1);
+    if ((w & 1) == 0) { return fatfs_cut_at((w & SF_LOC) >> 9, (w >> 1) & 0xF, res, len); }
+    return exfat_cut_at((w & SF_LOC) >> 9, (w >> 1) & 0xF, res, len);
+}
+# read#5: the bytes at the position, which moves; 0 at the end; -1 for an fd not opened for reading. Caller holds fs_lock.
+fn sec_fd_read(base, buf, count) {
+    var res[32];
+    if ((kpayload(base, 1) & SF_NR) != 0) { return 0 - 1; }
+    if (sec_fd_entry(base, &res) != 1) { return 0 - 1; }
+    var pos = kpayload(base, 0);
+    var size = load64(&res + 8);
+    var valid = load64(&res + 24);
+    if (pos >= size) { return 0; }
+    if (count > size - pos) { count = size - pos; }
+    if (count < 1) { return 0; }
+    var n = count;
+    if (pos >= valid) { memset(buf, 0, count); }                 # exFAT: past ValidDataLength the disk holds something else
+    else {
+        if (count > valid - pos) { count = valid - pos; }
+        n = sec_rw(kpayload(base, 1) & 1, load64(&res), load64(&res + 16), pos, buf, count, 0, 0);
+    }
+    if (n > 0) { kpayload_set(base, 0, pos + n); }
+    return n;
+}
+# The file's size now, for lseek#58 SEEK_END. Caller holds fs_lock.
+fn sec_fd_size(base) {
+    var res[32];
+    if (sec_fd_entry(base, &res) != 1) { return 0 - 1; }
+    return load64(&res + 8);
+}
+# write#1. TAKES fs_lock. At the position, or for an AO_APPEND fd at the end of the file, found in the same hold, so two
+# writers' bytes never share a place. A position past the end first gets zeros up to it, SF_GAP a hold, and between two
+# holds the CPU is given up with interrupts open (sched_yield_or_halt: at most a tick when nobody wants it): another CPU's
+# file op, a TLB shootdown and a kill get their turn. The bytes written, or -1.
+#
+# ⚠ WHAT CAN HAPPEN BETWEEN TWO HOLDS. The fd can be closed by another thread, and its slot opened as something else; its
+# position moved: -1, as zfs_wf_write. Another process can write the file: `left` is the size this call last left, and
+# when it is not that any more, the file is no longer this call's to cut back past what it finds.
+fn sec_fd_write(base, buf, count) {
+    var res[32];
+    var me = kpayload(base, 1);
+    var at = kpayload(base, 0);
+    var from = 0 - 1;                                            # the size to go back to if this fails; -1 = no zeros yet
+    var left = 0 - 1;
+    while (1 == 1) {
+        fs_spin_lock();
+        if (ktag(base) != VFS_SEC_FILE || kpayload(base, 1) != me || (me & SF_W) == 0) { fs_spin_unlock(); return 0 - 1; }
+        if (sec_fd_entry(base, &res) != 1) { fs_spin_unlock(); return 0 - 1; }
+        if (count < 1) { fs_spin_unlock(); return 0; }
+        var size = load64(&res + 8);
+        var valid = load64(&res + 24);
+        var pos = at;
+        if ((me & SF_AP) != 0) { pos = size; }
+        if (from >= 0 && size != left) { from = size; }
+        var n = 0 - 1;
+        var stop = 0;
+        if (from >= 0 && kpayload(base, 0) != at) { stop = 1; }
+        if (stop == 0 && pos <= valid) {
+            n = sec_fd_put(me, &res, pos, buf, count);
+            if (n > 0) { kpayload_set(base, 0, pos + n); }
+        } elif (stop == 0 && pos < sec_fd_most(me)) {
+            if (from < 0) { from = size; }
+            var g = pos - valid;
+            if (g > SF_GAP) { g = SF_GAP; }
+            var z = sec_fd_put(me, &res, valid, 0, g);
+            left = load64(&res + 8);
+            if (z == g) {
+                fs_spin_unlock();
+                if (sched_active == 1) {
+                    if (wq_signal_point() == 1) { stop = 1; }
+                    elif (sched_yield_or_halt(1, 0 - 1) == 0) { tlb_service_self(); }
+                }
+                if (stop == 0) { continue; }
+                fs_spin_lock();                                  # killed: only the cut below is left to do
+                if (ktag(base) != VFS_SEC_FILE || kpayload(base, 1) != me) { fs_spin_unlock(); return 0 - 1; }
+                if (sec_fd_entry(base, &res) != 1) { fs_spin_unlock(); return 0 - 1; }
+                if (load64(&res + 8) != left) { from = 0 - 1; }
+            }
+        }
+        # the zeros led nowhere (the volume filled up, a kill, a moved position): the file goes back to what it was
+        if (n < 0 && from >= 0 && load64(&res + 8) > from) { sec_fd_cut(base, &res, from); }
+        fs_spin_unlock();
+        return n;
+    }
+    return 0 - 1;
+}
+fn sec_fd_put(w, res, pos, buf, count) {
+    if ((w & 1) == 0) { return fatfs_write_at((w & SF_LOC) >> 9, (w >> 1) & 0xF, res, pos, buf, count); }
+    return exfat_write_at((w & SF_LOC) >> 9, (w >> 1) & 0xF, res, pos, buf, count);
+}
+# No file here can be longer than this: a write past it is refused before any zeros.
+fn sec_fd_most(w) {
+    var most = sec_count(w & 1) * sec_spc(w & 1) * 512;
+    if ((w & 1) == 0) { if (most > 0xFFFFFFFF) { most = 0xFFFFFFFF; } }
+    return most;
+}
+# fsync#115: the bytes went out with the write, so what is left is the device's own cache. Which device.
+fn sec_fd_dev(base) {
+    if ((kpayload(base, 1) & 1) == 0) { return fat_backend; }
+    return exfat_backend;
+}
+# A file's entry has gone (now -1) or moved: every open fd of it, in any process, says so. An entry's place is used again
+# by the next create, and a new file's first cluster can be the old one's: an fd left pointing there would have written
+# into a stranger's file. Caller holds fs_lock.
+fn sec_fds_move(old, now, ident) {
+    var p = 0 - 1;
+    while (p < PROC_MAX) {
+        var t = &vfs_table;
+        if (p >= 0) { t = proc_fd_base_get(p); if (t == &vfs_table) { t = 0; } }
+        var i = 0;
+        while (i < 32 && t != 0) {
+            var b = t + i * 32;
+            if (ktag(b) == VFS_SEC_FILE) {
+                var w = kpayload(b, 1);
+                if ((w & (SF_LOC | SF_DEAD)) == old) {
+                    if (now < 0) { kpayload_set(b, 1, w | SF_DEAD); }
+                    else { kpayload_set(b, 1, w - old + now); kpayload_set(b, 2, ident); }
+                }
+            }
+            i = i + 1;
+        }
+        p = p + 1;
+    }
+    return 0;
+}

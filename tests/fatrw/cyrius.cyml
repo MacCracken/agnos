@@ -1,0 +1,17 @@
+[package]
+name = "fatrw"
+version = "0.1.0"
+description = "agnos 1.58.1 ring-3 exerciser — FAT and exFAT files written in place (issue 2026-12-21-fat-and-exfat-open-for-writing-empties-the-file): an open that keeps the file, read-write fds, lseek, files of 64 MiB, gaps, fragmentation, a full volume, removal and rename under an open fd, and the op list a power cut is replayed over. Seeded as /bin/agnsh by scripts/smoke/fat-rw-smoke.sh."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.24"
+
+[build]
+src = "fatrw.cyr"
+output = "build/fatrw"
+
+# AGNOS ONLY — build with `cyrius build --agnos fatrw.cyr build/fatrw`.
+[deps]
+# The FULL closure, transitives included (the tests/spawn closure: string and args -> alloc -> atomic, fnptr, poison).
+stdlib = ["syscalls", "string", "alloc", "args", "atomic", "fnptr", "poison"]

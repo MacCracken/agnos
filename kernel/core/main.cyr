@@ -2570,7 +2570,7 @@ if (exfat_active == 1) {
     else { kprintln("exfatw: unicode find+read FAIL", 30); }
     # 1.40.13 mount-namespace: drive the real shell write verbs against the
     # exFAT mount at /mnt/exfat. sh_cmd_touch/echo -> vfs_resolve_mount ->
-    # FS_EXFAT -> vfs_create_on/vfs_write_on -> exfat_create / exfat_write_file.
+    # FS_EXFAT -> vfs_create_on -> exfat_create, then the fd (secfile.cyr).
     # Files land at the exFAT root (=/mnt/exfat), so the find-back verifications
     # below and exfat-write-smoke.sh's fsck.exfat -n are unchanged.
     kprintln("vfsw: shell touch+echo over exFAT ->", 36);
@@ -2645,8 +2645,7 @@ if (exfat_active == 1) {
     sh_exec("rm /mnt/exfat/SHEXDIR/SUBRM.TXT", 31);
     sc_mkdir("/mnt/exfat/SHEXDIR/SUBD1");
     sh_exec("mv /mnt/exfat/SHEXDIR/SUBD1 /mnt/exfat/SHEXDIR/SUBD2", 52);
-    # 1.41.7 — SYSCALL-driven exFAT write (same VFS_SEC_WFILE path → vfs_write_on
-    # → exfat_write_file). Proves agnsh's write reaches exFAT via the syscall ABI.
+    # 1.41.7 — SYSCALL-driven exFAT write (1.58.1: in place, secfile.cyr). Proves agnsh's write reaches exFAT via the syscall ABI.
     var xu = pmm_alloc_2mb();
     if (xu != 0) {
         memcpy(xu + 0,  "/mnt/exfat/SYSWR.TXT", 20);
@@ -2655,7 +2654,7 @@ if (exfat_active == 1) {
         if (xwfd < 0) { kprintln("syswr: exFAT open-w FAIL", 24); }
         else {
             var xwn = ksyscall(1, xwfd, xu + 64, 16);
-            ksyscall(6, xwfd, 0, 0);                          # close -> flush
+            ksyscall(6, xwfd, 0, 0);                          # close
             if (xwn != 16) { kprintln("syswr: exFAT write-len FAIL", 27); }
             else {
                 var xrfd = ksyscall(7, xu + 0, 20, 0);      # read-back
@@ -2670,9 +2669,8 @@ if (exfat_active == 1) {
                 }
             }
         }
-        # ⭐ 1.57.18 — fsync#115 on a FAT / exFAT WRITE-BACK fd (VFS_SEC_WFILE) writes its buffer through NOW and keeps
-        # the fd (Linux fat_file_fsync): a read through another fd BEFORE the close sees the 16 bytes (only the close wrote
-        # them until 1.57.18), and 4 more bytes written after it land at the close (20).
+        # ⭐ 1.57.18 — a read through another fd BEFORE the close sees the 16 bytes (only the close wrote them until 1.57.18;
+        # since 1.58.1 the write does), and 4 more bytes written after the fsync#115 make 20.
         memcpy(xu + 256, "/mnt/exfat/SYSFS.TXT", 20);
         var xsfd = ksyscall(7, xu + 256, 20, 0x301);         # AO_WRONLY|AO_CREAT|AO_TRUNC
         if (xsfd < 0) { kprintln("syswr: exFAT fsync open FAIL", 28); }

@@ -108,6 +108,9 @@ fn wx_yield() { syscall(44, 0, 0, 0, 0); return 0; }             # sched_yield#4
 fn wx_close(fd) { return syscall(6, fd, 0, 0, 0); }
 fn wx_pipe(fds) { return syscall(25, fds, 0, 0, 0); }            # fds: [0] read end, [8] write end
 fn wx_open(p) { return syscall(7, p, strlen(p), 0, 0); }
+# AO_RDWR (0x2): an fd this program WRITES. Since 1.58.1 a read-only open does not write (-1) on ext2 either; until then
+# stress / hand-w / hand-h wrote through wx_open's read-only fds and ext2 took the bytes.
+fn wx_open_rw(p) { return syscall(7, p, strlen(p), 2, 0); }
 fn wx_flock(fd, op) { return syscall(59, fd, op, 0, 0); }        # SH 1, EX 2, NB 4, UN 8
 fn wx_spinto(t) { while (wx_us() < t) { } return 0; }
 fn wx_poll(pid) { return syscall(4, pid, 0, 0, 0); }             # the non-blocking poll (-2 = alive)
@@ -342,7 +345,7 @@ fn role_sh2ex(wfd) {
 # Exit code = the number of unexpected results (capped 255).
 fn role_stress(n) {
     var lf = wx_open("/wx/ctr.lock");
-    var cf = wx_open("/wx/ctr");
+    var cf = wx_open_rw("/wx/ctr");
     if (lf < 0 || cf < 0) { return 250; }
     var bad = 0;
     var i = 0;
@@ -549,7 +552,7 @@ fn wx_seq_get(fd) { var sg[8]; store64(&sg, 0 - 1); syscall(58, fd, 0, 0, 0); sy
 # spin 30 ms in ring 3 (state 2 — never sleep_ms, so its only state-6 wait is the flock) }; writes (r, t_got) to /wx/hand.w.
 fn role_hand_w(nr) {
     var lf = wx_open("/wx/hand.lock");
-    var sf = wx_open("/wx/hand.seq");
+    var sf = wx_open_rw("/wx/hand.seq");
     if (lf < 0 || sf < 0) { return 70; }
     var r = 0;
     while (r < nr) {
@@ -562,7 +565,7 @@ fn role_hand_w(nr) {
         wx_spinto(wx_us() + 30000);
         r = r + 1;
     }
-    var of = wx_open("/wx/hand.w");
+    var of = wx_open_rw("/wx/hand.w");
     if (of >= 0) { syscall(1, of, &wx_hw, nr * 16, 0); wx_close(of); }
     wx_close(sf); wx_close(lf);
     return 0;
@@ -573,7 +576,7 @@ fn role_hand_w(nr) {
 # blocked is written as t_unlock = -1 (unpaired).
 fn role_hand_h(wpid, nr) {
     var lf = wx_open("/wx/hand.lock");
-    var sf = wx_open("/wx/hand.seq");
+    var sf = wx_open_rw("/wx/hand.seq");
     if (lf < 0 || sf < 0) { return 71; }
     var want = 0;
     var k = 0;
@@ -596,7 +599,7 @@ fn role_hand_h(wpid, nr) {
         wx_spinto(wx_us() + 20000);
         k = k + 1;
     }
-    var of = wx_open("/wx/hand.h");
+    var of = wx_open_rw("/wx/hand.h");
     if (of >= 0) { syscall(1, of, &wx_hh, k * 16, 0); wx_close(of); }
     wx_close(sf); wx_close(lf);
     return 0;
@@ -1431,7 +1434,7 @@ fn ph_waitpid_fault() {
 # waitpid; the final value must be exactly 600 (no lost update, no lost wakeup).
 fn ph_stress() {
     wx_phase("stress");
-    var cf = wx_open("/wx/ctr");
+    var cf = wx_open_rw("/wx/ctr");
     var v[8];
     store64(&v, 0);
     if (cf >= 0) { syscall(1, cf, &v, 8, 0); wx_close(cf); }

@@ -21,13 +21,12 @@
 
 # The durability barrier: everything write() has acknowledged reaches stable media.
 #
-# Order is load-bearing. The write-back sweep runs FIRST because it calls
-# vfs_write_on — it produces new dirty filesystem state, so flushing before it
-# would flush a snapshot that is immediately made stale. ext2_sync() then marks
+# Order is load-bearing: a pending ZFS txg is committed first, since that writes. ext2_sync() then marks
 # EXT2_VALID_FS and writes the superblock, and its own trailing blk_flush_on()
 # pushes the controller-acked data through the drive's volatile cache. The
 # remaining backends are flushed after, because a box can have ext2 + FAT/exFAT
-# mounted on different devices and only ext2's own flush is implicit.
+# mounted on different devices and only ext2's own flush is implicit. (1.58.1: FAT and
+# exFAT writes are on the device when write#1 returns, so there is no buffer to sweep.)
 #
 # fs_lock is taken ONCE around the sweep and the sync together: the syscall paths
 # hold it across exactly these calls, neither routine takes it internally, and it
@@ -40,7 +39,6 @@ fn power_flush() {
     var b3 = 0 - 1;
 
     fs_spin_lock();
-    vfs_wfile_sweep_all();
     # 1.57.12 B11 — the ZFS pool's pending policy-B txg COMMITTED before the machine stops (zfs_write.cyr zfs_wp_sync:
     # its own two device flushes; the per-backend flushes below find nothing of ZFS's left volatile)
     # (B11 review) WITHOUT interrupt windows (zfs_wirq_no): power_stop_final's teardown runs IF=0 on purpose — the tick's

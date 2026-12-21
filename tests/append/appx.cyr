@@ -7,16 +7,17 @@
 # `APPX-FAIL-<fs>-<name> v=...` and never the OK. It ends `APPX-DONE pass=P fail=F`, exit 0. It is also its own child
 # (`/bin/agnsh <role> ...`).
 #
-#   STREAMED files (ext2, ZFS)          the issue's table — one append, `tee -a` twice, two fds in turn, the same with
+#   EVERY filesystem                    the issue's table — one append, `tee -a` twice, two fds in turn, the same with
 #                                       each fd seeked first — and SEEK_CUR / SEEK_END after it; two PROCESSES appending
 #                                       200 records each at once; one fd shared by a parent and a forked child; a reader
 #                                       opened earlier sees the new bytes; AO_TRUNC and AO_CREAT with it; an append after
 #                                       another fd emptied the file; ZFS: two processes appending 6 MiB each (several
 #                                       transaction groups, the lock released between them).
-#   BUFFERED files (FAT, exFAT)         the table; two processes; a child that exits without closing; past 4096 bytes
-#                                       refused, never cut; the write-back pool — six children that die with a file open,
-#                                       an inherited copy closed under the parent, a child's stdout redirected to a file —
-#                                       and the read fd: two files open at once, a file over 4096 bytes, an empty one.
+#                                       what an fd's access mode refuses (1.58.1).
+#   FAT and exFAT                       a child that exits without closing; past 4096 bytes (the end of a file until 1.58.1);
+#                                       six children that die with a file open; an inherited copy closed under the parent; a
+#                                       child's stdout redirected to a file; two files open at once, a file over 4096 bytes
+#                                       read and appended to, an empty one.
 #   DIRECTORIES (FAT, exFAT)            unlink#30 refuses one; exFAT: one grown past a cluster, emptied from the front,
 #                                       is not empty; a 45-file one Linux could have written is read to its end.
 
@@ -138,18 +139,17 @@ fn a_run(line) {
 }
 
 # ═══════════════════════ the issue's table, on every filesystem ═══════════════════════
-# `seeks` = 1 where the fd can seek (ext2, ZFS): SEEK_CUR and SEEK_END are the file's size after the write.
-fn t_table(seeks) {
+# SEEK_CUR and SEEK_END are the file's size after the write (FAT and exFAT: since 1.58.1, which writes in place).
+fn t_table() {
     var p = a_p(0, "LOG.TXT");
     a_put(p, "old line 1\nold line 2\n");
     var fd = a_open(p, AP);
     var w = a_write(fd, "NEW\n");
-    var c1 = 26;
-    var e1 = 26;
-    if (seeks == 1) { c1 = a_seek(fd, 0, 1); e1 = a_seek(fd, 0, 2); }
+    var c1 = a_seek(fd, 0, 1);
+    var e1 = a_seek(fd, 0, 2);
     var cl = a_close(fd);
     a_check(w == 4 && cl == 0 && a_holds(p, "old line 1\nold line 2\nNEW\n") == 1, "ROW1", a_slurp(p));
-    if (seeks == 1) { a_check(c1 == 26 && e1 == 26, "POSITION", c1 * 100 + e1); }
+    a_check(c1 == 26 && e1 == 26, "POSITION", c1 * 100 + e1);
 
     a_put(p, "line one\nline two\nline three\n");
     var t1 = a_app1(p, "added 1\n");
@@ -161,15 +161,11 @@ fn t_table(seeks) {
     var f1 = a_open(p, AP);
     var f2 = a_open(p, AP);
     a_write(f1, "a1\n"); a_write(f2, "b1\n"); a_write(f1, "a2\n"); a_write(f2, "b2\n");
-    var s1 = 12;
-    var s2 = 12;
-    if (seeks == 1) { s1 = a_seek(f1, 0, 2); s2 = a_seek(f2, 0, 2); }
+    var s1 = a_seek(f1, 0, 2);
+    var s2 = a_seek(f2, 0, 2);
     var k1 = a_close(f1);
     var k2 = a_close(f2);
-    # a FAT / exFAT fd's bytes reach the file when it is closed: f1's two, then f2's
-    var want = "a1\nb1\na2\nb2\n";
-    if (seeks == 0) { want = "a1\na2\nb1\nb2\n"; }
-    a_check(k1 == 0 && k2 == 0 && s1 == 12 && s2 == 12 && a_holds(p, want) == 1, "ROW3", s1 * 100 + s2);
+    a_check(k1 == 0 && k2 == 0 && s1 == 12 && s2 == 12 && a_holds(p, "a1\nb1\na2\nb2\n") == 1, "ROW3", s1 * 100 + s2);
     # left for the host to read off the disk
     var kp = a_p(1, "KEEP.TXT");
     a_put(kp, "k1\n");
@@ -228,9 +224,50 @@ fn a_size(p) {
     a_close(fd);
     return n;
 }
+# 1.58.1 (issue 2026-12-21-ext2-write-through-a-read-only-fd): an fd does what it was opened for and no more. What each mode
+# refuses, as bits: 0 = nothing wrong. `r` / `w`: the fd may read / write.
+fn m_bits(fd, r, w) {
+    var b = 0;
+    if (fd < 0) { return 7; }
+    var g = a_read(fd, &a_rb, 1);
+    if (r == 1) { if (g != 1) { b = 1; } } elif (g != 0 - 1) { b = 1; }
+    g = a_write(fd, "Z");
+    if (w == 1) { if (g != 1) { b = b | 2; } } elif (g != 0 - 1) { b = b | 2; }
+    return b;
+}
+fn t_modes(p) {
+    a_put(p, "abcdef");
+    var ro = a_open(p, 0);
+    var cr = a_open(p, 0x100);
+    var ap = a_open(p, 0x400);
+    var wo = a_open(p, 1);
+    var bad = m_bits(ro, 1, 0) | (m_bits(cr, 1, 0) << 3) | (m_bits(ap, 1, 0) << 6);
+    a_check(bad == 0 && a_holds(p, "abcdef") == 1, "MODE-READ", bad);
+    var pid = a_fork();                                  # a child's copies are no different
+    if (pid == 0) { a_exit(m_bits(ro, 1, 0) | (m_bits(wo, 0, 1) << 3)); }
+    var kid = a_wait(pid);
+    bad = m_bits(wo, 0, 1);
+    a_close(ro); a_close(cr); a_close(ap); a_close(wo);
+    a_check(kid == 0 && bad == 0 && a_holds(p, "Zbcdef") == 1, "MODE-WRITE", kid * 10 + bad);
+    var rw = a_open(p, 2);
+    bad = m_bits(rw, 1, 1);
+    a_close(rw);
+    var wa = a_open(p, AP);
+    bad = bad | (m_bits(wa, 0, 1) << 3);
+    a_close(wa);
+    a_check(bad == 0 && a_holds(p, "ZZcdefZ") == 1, "MODE-BOTH", bad);
+    a_unlink(p);
+    var ex = a_open(p, 0x2100);                          # AO_CREAT | AO_EXCL: made, empty, and not for writing
+    bad = 0;
+    if (a_write(ex, "Z") != 0 - 1) { bad = 1; }
+    a_close(ex);
+    a_check(ex >= 3 && bad == 0 && a_slurp(p) == 0, "MODE-CREAT", ex * 10 + bad);
+    return 0;
+}
 fn t_stream(big) {
-    t_table(1);
+    t_table();
     var p = a_p(0, "LOG.TXT");
+    t_modes(p);
     # row 4: each fd seeked first — to the end after its open, and to 0 before a later write
     a_put(p, "");
     var f1 = a_open(p, AP);
@@ -353,7 +390,7 @@ fn count_byte(p, ch) {
 # ═══════════════════════ FAT and exFAT ═══════════════════════
 # `seeks_up` = 1 where a directory has a ".." entry to go through (FAT; exFAT has none, so such a path is -1).
 fn t_buffered(seeks_up) {
-    t_table(0);
+    t_stream(1);
     var p = a_p(0, "LOG.TXT");
     # two processes: the child's bytes are there when it is, closed by its exit
     a_put(p, "start\n");
@@ -369,10 +406,9 @@ fn t_buffered(seeks_up) {
     }
     var cr = a_wait(pid);
     var kc = a_close(pf);
-    # the child's close of its COPY wrote what the parent had buffered; then its own line, at its exit
-    a_check(cr == 0 && kc == 0 && a_holds(p, "start\nparent\nchild\n") == 1, "TWO-PROCESSES", a_slurp(p));
+    a_check(cr == 0 && kc == 0 && a_holds(p, "start\nparent\nchild\n") == 1, "CHILD-EXITS", a_slurp(p));
 
-    # 4096 bytes are the buffer: the last ones fit, the next do not, and nothing is lost
+    # 4096 bytes were the most a file could hold until 1.58.1
     var i = 0;
     while (i < 4090) { store8(&a_big + i, 65 + (i % 26)); i = i + 1; }
     store8(&a_big + 4090, 0);
@@ -383,21 +419,21 @@ fn t_buffered(seeks_up) {
     var k = a_close(lf);
     var n = a_slurp(p);
     var tail = 0;
-    if (n == 4096) { if (load8(&a_rb) == 65 && load8(&a_rb + 4089) == 65 + 4089 % 26 && load8(&a_rb + 4095) == 53) { tail = 1; } }
-    a_check(w1 == 6 && w2 == 0 - 1 && k == 0 && tail == 1, "AT-4096", w1 * 10000 + n);
+    if (n == 4101) { if (load8(&a_rb) == 65 && load8(&a_rb + 4089) == 65 + 4089 % 26 && load8(&a_rb + 4095) == 53 && load8(&a_rb + 4100) == 120) { tail = 1; } }
+    a_check(w1 == 10 && w2 == 1 && k == 0 && tail == 1, "OVER-4096", w1 * 10000 + n);
 
     # AO_TRUNC | AO_APPEND; AO_APPEND of a missing name; AO_CREAT
     var tf = a_open(p, AP | 0x200);
     a_write(tf, "x\n");
     var tk = a_close(tf);
-    a_check(tk == 0 && a_holds(p, "x\n") == 1, "TRUNC", tk);
+    a_check(tk == 0 && a_holds(p, "x\n") == 1, "TRUNC2", tk);
     a_unlink(p);
     var miss = a_open(p, AP);
     var mis2 = a_open(p, 1);
     var c2 = a_open(p, AP | 0x100);
     a_write(c2, "made\n");
     a_close(c2);
-    a_check(miss == 0 - 1 && mis2 == 0 - 1 && a_holds(p, "made\n") == 1, "CREAT", miss * 10 + mis2);
+    a_check(miss == 0 - 1 && mis2 == 0 - 1 && a_holds(p, "made\n") == 1, "CREAT2", miss * 10 + mis2);
 
     # fsync#115 puts the bytes in the file and the close does not put them there twice
     var yf = a_open(p, AP);
@@ -495,8 +531,8 @@ fn t_buffered(seeks_up) {
     a_check(de == 0, "UD-GONE", de);
     return 0;
 }
-# BIG.BIN, 10000 bytes of (i * 7 + i / 256) & 255 put there by the host: read whole through 1000-byte reads, and never opened
-# for append.
+# BIG.BIN, 10000 bytes of (i * 7 + i / 256) & 255 put there by the host: read whole through 1000-byte reads, then appended to
+# (refused until 1.58.1: a file over 4096 bytes).
 fn t_bigfile() {
     var p = a_p(0, "BIG.BIN");
     var fd = a_open(p, 0);
@@ -516,9 +552,12 @@ fn t_bigfile() {
     }
     a_close(fd);
     a_check(got == 10000 && bad == 0 && r == 0, "BIG-READ", got);
-    var ap = a_open(p, AP);
-    a_check(ap == 0 - 1, "BIG-APPEND-REFUSED", ap);
-    if (ap >= 0) { a_close(ap); }
+    var w = a_app1(p, "tail");
+    fd = a_open(p, 0);
+    a_seek(fd, 9999, 0);
+    r = a_read(fd, &a_rb, 100);
+    a_close(fd);
+    a_check(w == 4 && r == 5 && load8(&a_rb) == ((9999 * 7 + 9999 / 256) & 255) && load8(&a_rb + 1) == 116 && load8(&a_rb + 4) == 108, "BIG-APPEND", r);
     return 0;
 }
 # exFAT directories: a name past the first cluster of a contiguous one the host wrote (HOSTDIR: F000.TXT .. F099.TXT); 60 files

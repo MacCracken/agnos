@@ -1,0 +1,600 @@
+# fatrw — the RING-3 half of agnos 1.58.1's in-place FAT / exFAT files (kernel/core/secfile.cyr).
+#
+# Issue: 2026-12-21-fat-and-exfat-open-for-writing-empties-the-file. Seeded as /bin/agnsh on a PLAIN kernel by
+# scripts/smoke/fat-rw-smoke.sh: an ext2 root, a FAT partition at /mnt/fat, an exFAT one at /mnt/exfat, both with every free
+# byte 0xEE, so a sector handed to a file unwritten shows. Raw syscall(N, a1, a2, a3, a4) with explicit zeros. A pass
+# prints FRW-<fs>-<name>-OK, a failure FRW-FAIL-<fs>-<name> v=... and never the OK; it ends FRW-DONE pass=P fail=F.
+#
+#   TABLE TOUCH MODES      the issue's table; an open that keeps the file; what each access mode refuses
+#   BIG SMALL EDGE         64 MiB in pieces of every size, timed; 1 MiB in 512-byte writes; sizes around a cluster
+#   MIDDLE GAP PAST        overwrites; a write past the end; one past what any file can be
+#   FRAG REUSE             two files grown in turn (exFAT: contiguous files become chains); a third in the holes of a deleted one
+#   TRUNC UNLINKED RENAMED INHERIT APPEND     another fd's view; a removed and a renamed file under an open fd; two processes
+#   FULL FULL-GAP          a volume that fills up: every byte accepted is there, and removing the file gives it all back
+#   GAP-SHARED             another process appends while a gap is being filled that will not fit: its bytes stay
+#   FULL-STRANGER STALE    a removed file's place in the directory and on the disk goes to another: nothing old is believed
+#
+# With /cuts on the root it runs the op list of the power-cut lane instead (scripts/smoke/lib/fat-rw.py replays the disk's
+# writes one by one): FRW-CUTS <fs> r=<sum of results>.
+
+# Module-scope `var X[N]` is N u64 = 8N BYTES.
+var f_lb[32];
+var F_LN = 0;
+var F_PASS = 0;
+var F_FAIL = 0;
+var F_FS = 0;
+var F_DIR = 0;
+var F_BPC = 0;          # bytes per cluster, from statfs#103
+var f_pb[128];          # four path slots of 256 B
+var f_rb[8192];         # 64 KiB read buffer
+var f_pat[16384];       # 128 KiB: the pattern unit twice, byte i = (i * 7 + i / 256) & 255
+var f_sz[8];
+var f_st[16];
+
+fn f_flush() { if (F_LN > 0) { syscall(1, 1, &f_lb, F_LN, 0); } F_LN = 0; return 0; }
+fn f_putc(ch) {
+    if (F_LN >= 250) { f_flush(); }
+    store8(&f_lb + F_LN, ch);
+    F_LN = F_LN + 1;
+    if (ch == 10) { f_flush(); }
+    return 0;
+}
+fn f_out(s) { var i = 0; while (load8(s + i) != 0) { f_putc(load8(s + i)); i = i + 1; } return 0; }
+fn f_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { f_putc(45); n = 0 - n; }
+    if (n == 0) { f_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; f_putc(load8(&b + i)); }
+    return 0;
+}
+fn f_len(s) { var n = 0; while (load8(s + n) != 0) { n = n + 1; } return n; }
+fn f_check(cond, name, v) {
+    if (cond != 0) { f_out("FRW-"); f_out(F_FS); f_out("-"); f_out(name); f_out("-OK\n"); F_PASS = F_PASS + 1; }
+    else { f_out("FRW-FAIL-"); f_out(F_FS); f_out("-"); f_out(name); f_out(" v="); f_num(v); f_out("\n"); F_FAIL = F_FAIL + 1; }
+    return 0;
+}
+fn f_p(s, name) {
+    var d = &f_pb + s * 256;
+    var o = 0;
+    var i = 0;
+    while (load8(F_DIR + i) != 0) { store8(d + o, load8(F_DIR + i)); o = o + 1; i = i + 1; }
+    store8(d + o, 47); o = o + 1;
+    i = 0;
+    while (load8(name + i) != 0) { store8(d + o, load8(name + i)); o = o + 1; i = i + 1; }
+    store8(d + o, 0);
+    return d;
+}
+fn f_open(p, fl) { return syscall(7, p, f_len(p), fl, 0); }
+fn f_close(fd) { return syscall(6, fd, 0, 0, 0); }
+fn f_write(fd, b, n) { return syscall(1, fd, b, n, 0); }
+fn f_read(fd, b, n) { return syscall(5, fd, b, n, 0); }
+fn f_seek(fd, off, wh) { return syscall(58, fd, off, wh, 0); }
+fn f_unlink(p) { return syscall(30, p, f_len(p), 0, 0); }
+fn f_rename(a, b) { return syscall(31, a, f_len(a), b, f_len(b)); }
+fn f_us() { return syscall(95, 0, 0, 0, 0); }
+fn f_wait(pid) { return syscall(4, 0x100 | pid, 0, 0, 0); }
+fn f_free() { if (syscall(103, F_DIR, f_len(F_DIR), &f_st, 0) != 0) { return 0 - 1; } return load64(&f_st + 16); }
+var CR = 0x301;         # AO_WRONLY | AO_CREAT | AO_TRUNC
+var RWC = 0x302;        # AO_RDWR   | AO_CREAT | AO_TRUNC
+
+fn f_put(p, text) {
+    var fd = f_open(p, CR);
+    if (fd < 0) { return 0 - 1; }
+    var n = f_len(text);
+    var w = 0;
+    if (n > 0) { w = f_write(fd, text, n); }
+    if (f_close(fd) != 0 || w != n) { return 0 - 1; }
+    return 0;
+}
+# Does p hold exactly `text`?
+fn f_holds(p, text) {
+    var fd = f_open(p, 0);
+    if (fd < 0) { return 0; }
+    var r = f_read(fd, &f_rb, 60000);
+    f_close(fd);
+    if (r != f_len(text)) { return 0; }
+    var i = 0;
+    while (i < r) { if (load8(&f_rb + i) != load8(text + i)) { return 0; } i = i + 1; }
+    return 1;
+}
+fn f_size(p) {
+    var fd = f_open(p, 0);
+    if (fd < 0) { return 0 - 1; }
+    var s = f_seek(fd, 0, 2);
+    f_close(fd);
+    return s;
+}
+# The pattern for byte x of a file of phase ph is unit[(x + ph) & 0xFFFF]; pieces of at most 64 KiB.
+fn f_pats(x, ph) { return &f_pat + ((x + ph) & 0xFFFF); }
+# Write [from, to) of the pattern at the fd's position, in pieces of the four sizes in f_sz, in turn. Bytes taken.
+fn f_fill(fd, from, to, ph) {
+    var x = from;
+    var k = 0;
+    while (x < to) {
+        var n = load64(&f_sz + (k & 3) * 8);
+        if (n > to - x) { n = to - x; }
+        var w = f_write(fd, f_pats(x, ph), n);
+        if (w < 1) { return x - from; }
+        x = x + w;
+        k = k + 1;
+    }
+    return x - from;
+}
+fn f_szs(a, b, c, d) { store64(&f_sz, a); store64(&f_sz + 8, b); store64(&f_sz + 16, c); store64(&f_sz + 24, d); return 0; }
+fn f_same(a, b, n) {
+    var i = 0;
+    while (i + 8 <= n) { if (load64(a + i) != load64(b + i)) { return i; } i = i + 8; }
+    while (i < n) { if (load8(a + i) != load8(b + i)) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+# Read [from, to) of p and compare: 0, or 1 + the first offset that is wrong, or -1 / -2 (short).
+fn f_verify(p, from, to, ph) {
+    var fd = f_open(p, 0);
+    if (fd < 0) { return 0 - 1; }
+    if (from > 0) { f_seek(fd, from, 0); }
+    var x = from;
+    var k = 0;
+    while (x < to) {
+        var n = load64(&f_sz + (k & 3) * 8);
+        if (n > to - x) { n = to - x; }
+        var r = f_read(fd, &f_rb, n);
+        if (r < 1) { f_close(fd); return 0 - 2; }
+        var d = f_same(&f_rb, f_pats(x, ph), r);
+        if (d >= 0) { f_close(fd); return 1 + x + d; }
+        x = x + r;
+        k = k + 1;
+    }
+    f_close(fd);
+    return 0;
+}
+# A whole file of `n` pattern bytes: 0 when it was written, has that size, and reads back.
+fn f_whole(p, n, ph) {
+    var fd = f_open(p, CR);
+    if (fd < 0) { return 0 - 1; }
+    var w = f_fill(fd, 0, n, ph);
+    if (f_close(fd) != 0) { return 0 - 2; }
+    if (w != n) { return 0 - 3; }
+    if (f_size(p) != n) { return 0 - 4; }
+    return f_verify(p, 0, n, ph);
+}
+
+fn t_table() {
+    var p = f_p(0, "TAB.TXT");
+    f_put(p, "abcdef");
+    var fd = f_open(p, 2);
+    var r = f_read(fd, &f_rb, 6);
+    var s = f_seek(fd, 0, 0);
+    var r2 = f_read(fd, &f_rb, 100);
+    var e = f_read(fd, &f_rb, 100);
+    var k = f_close(fd);
+    f_check(r == 6 && s == 0 && r2 == 6 && e == 0 && k == 0 && f_holds(p, "abcdef") == 1, "TABLE-RDWR", r * 100 + r2);
+    fd = f_open(p, 1);
+    k = f_close(fd);
+    f_check(fd >= 3 && k == 0 && f_holds(p, "abcdef") == 1, "TABLE-WRONLY", f_size(p));
+    fd = f_open(p, 2);
+    r = f_write(fd, "XY", 2);
+    r2 = f_read(fd, &f_rb, 100);                                # goes on after what was written
+    f_close(fd);
+    f_check(r == 2 && r2 == 4 && load8(&f_rb) == 99 && f_holds(p, "XYcdef") == 1, "TABLE-WRITE", r * 10 + r2);
+    fd = f_open(p, 0);
+    s = f_seek(fd, 2, 0);
+    r = f_read(fd, &f_rb, 100);
+    var c = f_seek(fd, 0 - 1, 1);
+    e = f_seek(fd, 0 - 2, 2);
+    f_close(fd);
+    f_check(s == 2 && r == 4 && c == 5 && e == 4, "TABLE-SEEK", s * 1000 + r * 100 + c * 10 + e);
+    fd = f_open(p, 0x101);                                      # what `touch` does
+    k = f_close(fd);
+    f_check(fd >= 3 && k == 0 && f_holds(p, "XYcdef") == 1, "TOUCH", f_size(p));
+
+    var ro = f_open(p, 0);
+    var wo = f_open(p, 1);
+    var ap = f_open(p, 0x401);
+    var a = f_write(ro, "Z", 1);
+    var b = f_read(wo, &f_rb, 1);
+    c = f_read(ap, &f_rb, 1);
+    f_close(ro); f_close(wo); f_close(ap);
+    var q = f_p(1, "ONLYC.TXT");
+    f_unlink(q);
+    var co = f_open(q, 0x100);                                  # AO_CREAT alone: made, and not for writing
+    var d = f_write(co, "Z", 1);
+    f_close(co);
+    f_check(a == 0 - 1 && b == 0 - 1 && c == 0 - 1 && co >= 3 && d == 0 - 1 && f_size(q) == 0 && f_holds(p, "XYcdef") == 1, "MODES", a * 1000 + b * 100 + c * 10 + d);
+    f_unlink(q);
+    return 0;
+}
+fn t_big() {
+    var p = f_p(0, "BIG.BIN");
+    var n = 67108864;
+    f_szs(65536, 4097, 30000, 1);
+    var fd = f_open(p, CR);
+    var t0 = f_us();
+    var w = f_fill(fd, 0, n, 0);
+    var t1 = f_us();
+    var y = syscall(115, fd, 0, 0, 0);
+    f_close(fd);
+    f_szs(65536, 1000, 30001, 7);
+    var t2 = f_us();
+    var v = f_verify(p, 0, n, 0);
+    var t3 = f_us();
+    f_out("FRW-TIME "); f_out(F_FS); f_out(" write64m_ms="); f_num((t1 - t0) / 1000); f_out(" read64m_ms="); f_num((t3 - t2) / 1000); f_out("\n");
+    f_check(w == n && y == 0 && v == 0 && f_size(p) == n, "BIG", v);
+
+    # overwrites: over cluster edges, over many clusters, the first byte, across the end
+    fd = f_open(p, 2);
+    f_seek(fd, 3 * F_BPC - 5, 0);
+    var a = f_write(fd, f_pats(0, 99), 10);
+    f_seek(fd, 1048577, 0);
+    var b = f_write(fd, f_pats(0, 99), 65536);
+    f_seek(fd, n - 3, 0);
+    var c = f_write(fd, f_pats(0, 99), 10);
+    var e = f_seek(fd, 0, 1);
+    f_close(fd);
+    var bad = 0;
+    f_szs(4096, 65536, 512, 30000);
+    if (f_verify(p, 0, 3 * F_BPC - 5, 0) != 0) { bad = bad | 1; }
+    if (f_verify(p, 3 * F_BPC - 5, 3 * F_BPC + 5, 99 - (3 * F_BPC - 5) + 0x10000000) != 0) { bad = bad | 2; }
+    if (f_verify(p, 3 * F_BPC + 5, 1048577, 0) != 0) { bad = bad | 4; }
+    if (f_verify(p, 1048577, 1048577 + 65536, 99 - 1048577 + 0x10000000) != 0) { bad = bad | 8; }
+    if (f_verify(p, 1048577 + 65536, 1048577 + 65536 + 200000, 0) != 0) { bad = bad | 16; }
+    if (f_verify(p, n - 100000, n - 3, 0) != 0) { bad = bad | 32; }
+    if (f_verify(p, n - 3, n + 7, 99 - (n - 3) + 0x10000000) != 0) { bad = bad | 64; }
+    f_check(a == 10 && b == 65536 && c == 10 && e == n + 7 && bad == 0 && f_size(p) == n + 7, "MIDDLE", bad);
+    f_unlink(p);
+
+    p = f_p(0, "SMALL.BIN");
+    f_szs(512, 512, 512, 512);
+    t0 = f_us();
+    v = f_whole(p, 1048576, 5);
+    t1 = f_us();
+    f_out("FRW-TIME "); f_out(F_FS); f_out(" small1m_ms="); f_num((t1 - t0) / 1000); f_out("\n");
+    f_check(v == 0, "SMALL", v);
+    f_unlink(p);
+    f_szs(1000, 1, 65536, 4096);
+    v = f_whole(f_p(0, "EDGE0.BIN"), F_BPC - 1, 11);
+    var v1 = f_whole(f_p(1, "EDGE1.BIN"), F_BPC, 12);
+    var v2 = f_whole(f_p(2, "EDGE2.BIN"), F_BPC + 1, 13);
+    f_check(v == 0 && v1 == 0 && v2 == 0, "EDGE", v * 10000 + v1 * 100 + v2);
+    return 0;
+}
+# The yardstick: 4 MiB on the ext2 root of the same disk, by the same calls.
+fn t_ext2() {
+    var p = "/CTL.BIN";
+    f_szs(65536, 4097, 30000, 1);
+    var fd = f_open(p, CR);
+    var t0 = f_us();
+    var w = f_fill(fd, 0, 4194304, 0);
+    var t1 = f_us();
+    f_close(fd);
+    f_szs(65536, 1000, 30001, 7);
+    var t2 = f_us();
+    var v = f_verify(p, 0, 4194304, 0);
+    var t3 = f_us();
+    f_out("FRW-TIME EXT2 write4m_ms="); f_num((t1 - t0) / 1000); f_out(" read4m_ms="); f_num((t3 - t2) / 1000); f_out(" v="); f_num(v + w - 4194304); f_out("\n");
+    f_unlink(p);
+    return 0;
+}
+fn t_gap() {
+    var p = f_p(0, "GAP.BIN");
+    f_put(p, "0123456789");
+    var at = 3145728 + 17;
+    var fd = f_open(p, 2);
+    var s = f_seek(fd, at, 0);
+    var w = f_write(fd, "END", 3);
+    var z = 0;
+    var x = 10;
+    f_seek(fd, 10, 0);
+    while (x < at) {
+        var n = 65536;
+        if (n > at - x) { n = at - x; }
+        var r = f_read(fd, &f_rb, n);
+        if (r < 1) { z = 0 - 1; break; }
+        var i = 0;
+        while (i < r) { if (load8(&f_rb + i) != 0) { z = z + 1; } i = i + 1; }
+        x = x + r;
+    }
+    var r3 = f_read(fd, &f_rb, 10);
+    f_check(s == at && w == 3 && z == 0 && r3 == 3 && load8(&f_rb) == 69 && f_seek(fd, 0, 2) == at + 3, "GAP", z);
+    var s2 = f_seek(fd, 1 << 45, 0);                            # no file is this long, on either
+    var w2 = f_write(fd, "X", 1);
+    var e2 = f_seek(fd, 0, 2);
+    f_close(fd);
+    f_check(s2 == 1 << 45 && w2 == 0 - 1 && e2 == at + 3, "PAST", w2);
+    return 0;
+}
+fn t_frag() {
+    var a = f_p(0, "FRAGA.BIN");
+    var b = f_p(1, "FRAGB.BIN");
+    var c = f_p(2, "FRAGC.BIN");
+    var n = F_BPC + 100;
+    if (n > 40000) { n = 40000; }
+    var fa = f_open(a, RWC);
+    var fb = f_open(b, RWC);
+    var i = 0;
+    var bad = 0;
+    while (i < 40) {
+        if (f_write(fa, f_pats(i * n, 21), n) != n) { bad = bad + 1; }
+        if (f_write(fb, f_pats(i * n, 22), n) != n) { bad = bad + 1; }
+        i = i + 1;
+    }
+    f_close(fa); f_close(fb);
+    f_szs(65536, 1000, 4096, 513);
+    var va = f_verify(a, 0, 40 * n, 21);
+    var vb = f_verify(b, 0, 40 * n, 22);
+    f_check(bad == 0 && va == 0 && vb == 0 && f_size(a) == 40 * n && f_size(b) == 40 * n, "FRAG", bad * 1000000 + va);
+    f_unlink(b);
+    var vc = f_whole(c, 100 * n, 23);
+    f_check(vc == 0 && f_verify(a, 0, 40 * n, 21) == 0, "REUSE", vc);
+    return 0;
+}
+fn t_views() {
+    var p = f_p(0, "VIEW.TXT");
+    var q = f_p(1, "VIEW2.TXT");
+    var u = f_p(2, "OTHER.TXT");
+    # another fd sees a truncation and the bytes at once
+    f_put(p, "before");
+    var rd = f_open(p, 0);
+    var a = f_read(rd, &f_rb, 2);
+    var wr = f_open(p, 0x202);
+    var b = f_read(rd, &f_rb, 10);
+    f_write(wr, "after!", 6);
+    var c = f_read(rd, &f_rb, 10);
+    f_close(rd); f_close(wr);
+    f_check(a == 2 && b == 0 && c == 4 && load8(&f_rb) == 116 && f_holds(p, "after!") == 1, "TRUNC", a * 100 + b * 10 + c);
+
+    # the file under an open fd is removed, and the next create takes its place in the directory and its clusters
+    var fd = f_open(p, 2);
+    f_unlink(p);
+    f_put(u, "stranger");
+    f_seek(fd, 0, 0);
+    a = f_write(fd, "BAD", 3);
+    b = f_read(fd, &f_rb, 3);
+    c = f_seek(fd, 0, 2);
+    var k = f_close(fd);
+    f_check(a == 0 - 1 && b == 0 - 1 && c == 0 - 1 && k == 0 && f_holds(u, "stranger") == 1 && f_open(p, 0) == 0 - 1, "UNLINKED", a * 100 + b * 10 + c);
+
+    # renamed under one: the fd goes with it, empty when it was renamed or not
+    f_unlink(q);
+    fd = f_open(p, RWC);
+    a = f_rename(p, q);
+    b = f_write(fd, "one ", 4);
+    c = f_rename(q, p);
+    var d = f_write(fd, "two", 3);
+    f_seek(fd, 0, 0);
+    var e = f_read(fd, &f_rb, 10);
+    f_close(fd);
+    f_check(a == 0 && b == 4 && c == 0 && d == 3 && e == 7 && f_holds(p, "one two") == 1 && f_open(q, 0) == 0 - 1, "RENAMED", a * 10000 + b * 1000 + c * 100 + d * 10 + e);
+
+    # a child's copy has a position of its own (as an ext2 fd's)
+    f_put(p, "abcdef");
+    fd = f_open(p, 2);
+    f_read(fd, &f_rb, 2);
+    var pid = syscall(96, 0, 0, 0, 0);
+    if (pid == 0) {
+        var r = f_read(fd, &f_rb, 2);
+        var ch = load8(&f_rb);
+        var w = f_write(fd, "EE", 2);
+        syscall(0, r * 10 + (ch - 99) + (w - 2), 0, 0, 0);
+    }
+    var cr = f_wait(pid);
+    var r2 = f_read(fd, &f_rb, 4);
+    f_close(fd);
+    f_check(cr == 20 && r2 == 4 && load8(&f_rb) == 99 && load8(&f_rb + 2) == 69 && f_holds(p, "abcdEE") == 1, "INHERIT", cr * 10 + r2);
+
+    # two processes appending past what the old buffer held
+    f_szs(4096, 4096, 4096, 4096);
+    f_whole(p, 16000, 0);
+    pid = syscall(96, 0, 0, 0, 0);
+    var tag = 65;
+    if (pid == 0) { tag = 66; }
+    var ap = f_open(p, 0x401);
+    var i = 0;
+    var bad = 0;
+    var line[16];
+    while (i < 300) {
+        var j = 0;
+        while (j < 15) { store8(&line + j, tag); j = j + 1; }
+        store8(&line + 15, 10);
+        if (f_write(ap, &line, 16) != 16) { bad = bad + 1; }
+        i = i + 1;
+    }
+    f_close(ap);
+    if (pid == 0) { syscall(0, bad, 0, 0, 0); }
+    cr = f_wait(pid);
+    var na = 0;
+    var nb = 0;
+    fd = f_open(p, 0);
+    f_seek(fd, 16000, 0);
+    var g = f_read(fd, &f_rb, 60000);
+    f_close(fd);
+    i = 0;
+    while (i + 16 <= g) {
+        var t = load8(&f_rb + i);
+        var m = 0;
+        while (m < 15) { if (load8(&f_rb + i + m) != t) { bad = bad + 1; } m = m + 1; }
+        if (load8(&f_rb + i + 15) != 10) { bad = bad + 1; }
+        if (t == 65) { na = na + 1; }
+        if (t == 66) { nb = nb + 1; }
+        i = i + 16;
+    }
+    f_check(cr == 0 && bad == 0 && g == 9600 && na == 300 && nb == 300 && f_verify(p, 0, 16000, 0) == 0, "APPEND", bad * 1000000 + na * 1000 + nb);
+    f_unlink(p);
+    f_unlink(u);
+    return 0;
+}
+# n clusters more of the pattern (phase ph) for p, by one append. What is missing.
+fn f_more(p, n, ph) {
+    var fd = f_open(p, 0x501);
+    var at = f_seek(fd, 0, 2);
+    var w = f_fill(fd, at, at + n * F_BPC, ph);
+    f_close(fd);
+    return n * F_BPC - w;
+}
+fn t_full() {
+    var p = f_p(0, "FULL.BIN");
+    var q = f_p(1, "AFTER.BIN");
+    # x0 x1 b x3 x4 | w w w w w | then FULL.BIN: X is in two pieces, and the ten clusters from its first are X, B and W
+    var bad = 0;
+    f_szs(65536, 65536, 65536, 65536);
+    bad = bad + f_more(f_p(2, "V.BIN"), 5, 41);
+    bad = bad + f_more(f_p(2, "X.BIN"), 2, 42);
+    bad = bad + f_more(f_p(2, "B.BIN"), 1, 43);
+    bad = bad + f_more(f_p(2, "X.BIN"), 2, 42);
+    bad = bad + f_more(f_p(2, "W.BIN"), 5, 44);
+    f_put(q, "x");                                              # one cluster of its own
+    f_put(p, "");                                               # here, so a directory that has to grow has done it
+    var free0 = f_free();
+    var fd = f_open(p, RWC);
+    f_szs(65536, 65536, 65536, 65536);
+    var t0 = f_us();
+    var w = f_fill(fd, 0, 1 << 40, 31);
+    var t1 = f_us();
+    var again = f_write(fd, "x", 1);
+    var left = f_free();
+    var size = f_seek(fd, 0, 2);
+    f_close(fd);
+    f_out("FRW-TIME "); f_out(F_FS); f_out(" fill_bytes="); f_num(w); f_out(" ms="); f_num((t1 - t0) / 1000); f_out("\n");
+    var v = f_verify(p, 0, w, 31);
+    f_check(w == free0 * F_BPC && again == 0 - 1 && left == 0 && size == w && v == 0 && f_holds(q, "x") == 1, "FULL", v * 10 + left);
+    # an existing file still takes what fits in its last cluster, and no more
+    fd = f_open(q, 0x401);
+    var a = f_write(fd, f_pats(0, 0), F_BPC);
+    var b = f_write(fd, "y", 1);
+    f_close(fd);
+    f_check(a == F_BPC - 1 && b == 0 - 1 && f_size(q) == F_BPC, "FULL-TAIL", a);
+    # The volume is full. A removed file's entry and its cluster both go to the next file made: the old one's fd is dead.
+    var s = f_p(2, "STRANGER.BIN");
+    fd = f_open(q, 2);
+    f_unlink(q);
+    a = f_put(s, "stranger");
+    b = f_write(fd, "BAD", 3);
+    var g = f_read(fd, &f_rb, 3);
+    f_close(fd);
+    f_check(a == 0 && b == 0 - 1 && g == 0 - 1 && f_holds(s, "stranger") == 1, "FULL-STRANGER", b * 10 + g);
+    f_unlink(s);
+    f_whole(q, F_BPC, 0);
+    # ... and a new file starts at the cluster an old one started at. Where the old chain's walk had got to must be forgotten:
+    # on exFAT the new file is contiguous for its first ten clusters, and only then has a chain to walk.
+    f_verify(f_p(2, "X.BIN"), 3 * F_BPC, 4 * F_BPC, 42);
+    f_unlink(f_p(2, "X.BIN"));
+    f_unlink(f_p(2, "B.BIN"));
+    f_unlink(f_p(2, "W.BIN"));
+    var z = f_p(3, "Z.BIN");
+    bad = bad + f_more(z, 10, 45);
+    f_unlink(f_p(2, "V.BIN"));
+    bad = bad + f_more(z, 3, 45);
+    v = f_verify(z, 9 * F_BPC, 13 * F_BPC, 45);
+    if (v == 0) { v = f_verify(z, 0, 13 * F_BPC, 45); }
+    f_check(bad == 0 && v == 0, "STALE", bad * 100 + v);
+    f_unlink(z);
+    free0 = free0 + 15;                                         # V, X, B and W were there when it was counted
+    t0 = f_us();
+    var u = f_unlink(p);
+    t1 = f_us();
+    f_out("FRW-TIME "); f_out(F_FS); f_out(" unlink_ms="); f_num((t1 - t0) / 1000); f_out("\n");
+    var free1 = f_free();
+    f_check(u == 0 && free1 == free0, "FULL-BACK", free1);
+    # a gap the volume cannot hold leaves the file as it was
+    fd = f_open(q, 1);
+    f_seek(fd, (free1 + 5) * F_BPC, 0);
+    a = f_write(fd, "z", 1);
+    f_close(fd);
+    f_check(a == 0 - 1 && f_size(q) == F_BPC && f_free() == free0, "FULL-GAP", f_size(q));
+    # ... but what another process put there meanwhile is not cut off with the zeros
+    var pid = syscall(96, 0, 0, 0, 0);
+    if (pid == 0) {
+        syscall(41, 200, 0, 0, 0);
+        var kf = f_open(q, 0x401);
+        syscall(0, f_write(kf, "child", 5), 0, 0, 0);
+    }
+    fd = f_open(q, 1);
+    f_seek(fd, (free1 + 5) * F_BPC, 0);
+    a = f_write(fd, "z", 1);
+    f_close(fd);
+    var cr = f_wait(pid);
+    var qs = f_size(q);
+    fd = f_open(q, 0);
+    f_seek(fd, 0 - 5, 2);
+    b = f_read(fd, &f_rb, 10);
+    f_close(fd);
+    f_check(a == 0 - 1 && cr == 5 && b == 5 && load8(&f_rb) == 99 && load8(&f_rb + 4) == 100 && qs > F_BPC && qs < free1 * F_BPC, "GAP-SHARED", qs);
+    f_unlink(q);
+    return 0;
+}
+
+# ── the power-cut lane ──
+fn cuts_one(tag, dir) {
+    F_DIR = dir;
+    f_free();
+    F_BPC = load64(&f_st);
+    var r = 0;
+    var a = f_p(0, "A.BIN");
+    var n = f_p(1, "N.BIN");
+    var fd = f_open(a, 2);
+    f_seek(fd, 0, 2);
+    r = r + f_write(fd, f_pats(0, 1), 3 * F_BPC + 7);           # grow
+    f_seek(fd, F_BPC - 9, 0);
+    r = r + f_write(fd, f_pats(0, 2), 2 * F_BPC);               # over the middle
+    f_close(fd);
+    fd = f_open(n, CR);
+    r = r + f_write(fd, f_pats(0, 3), 2 * F_BPC + 1);           # a new file, right behind it
+    f_close(fd);
+    fd = f_open(a, 0x401);
+    r = r + f_write(fd, f_pats(0, 4), 2 * F_BPC);               # exFAT: the file cannot stay contiguous
+    r = r + f_write(fd, f_pats(0, 5), 100);
+    f_close(fd);
+    r = r + f_unlink(n);
+    fd = f_open(f_p(2, "B.BIN"), 0x201);                        # empty one, and write less than it had
+    r = r + f_write(fd, f_pats(0, 6), F_BPC + 10);
+    f_close(fd);
+    r = r + f_rename(f_p(2, "K2.BIN"), f_p(3, "K3.BIN"));
+    fd = f_open(f_p(2, "GAP.BIN"), 1);
+    f_seek(fd, 3 * F_BPC, 0);
+    r = r + f_write(fd, f_pats(0, 7), 10);
+    f_close(fd);
+    fd = f_open(f_p(2, "X.BIN"), 0x401);                        # exFAT: its entry set lies across two sectors
+    r = r + f_write(fd, f_pats(0, 8), 2 * F_BPC + 5);
+    f_close(fd);
+    fd = f_open(f_p(2, "T.BIN"), 0x401);                        # ... and this one's was left half written by a cut
+    r = r + f_write(fd, f_pats(0, 9), 10);
+    f_close(fd);
+    f_out("FRW-CUTS "); f_out(tag); f_out(" r="); f_num(r); f_out(" bpc="); f_num(F_BPC); f_out("\n");
+    return 0;
+}
+
+fn all_of(tag, dir) {
+    F_FS = tag;
+    F_DIR = dir;
+    if (f_free() < 1) { f_check(0, "STATFS", 0); return 0; }
+    F_BPC = load64(&f_st);
+    f_out("FRW-ON "); f_out(tag); f_out(" bpc="); f_num(F_BPC); f_out("\n");
+    t_table();
+    t_views();
+    t_gap();
+    t_frag();
+    t_big();
+    t_full();
+    return 0;
+}
+fn main(): i64 {
+    var i = 0;
+    while (i < 131072) { var u = i & 0xFFFF; store8(&f_pat + i, (u * 7 + u / 256) & 255); i = i + 1; }
+    f_out("FRW-ALIVE\n");
+    if (f_open("/cuts", 0) >= 0) {
+        i = 0;                                                  # no byte of the pattern may look like the free space
+        while (i < 131072) { store8(&f_pat + i, 97 + (i & 0xFFFF) % 26); i = i + 1; }
+        cuts_one("FAT", "/mnt/fat");
+        cuts_one("EXFAT", "/mnt/exfat");
+        f_out("FRW-DONE cuts\n");
+        return 0;
+    }
+    t_ext2();
+    all_of("FAT", "/mnt/fat");
+    all_of("EXFAT", "/mnt/exfat");
+    f_out("FRW-DONE pass="); f_num(F_PASS); f_out(" fail="); f_num(F_FAIL); f_out("\n");
+    return 0;
+}
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

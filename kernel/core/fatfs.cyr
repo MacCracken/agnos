@@ -31,6 +31,8 @@ var fatfs_fsinfo_sector = 0;         # FAT32 FSInfo sector (partition-relative);
 var fatfs_slot_sec = 0;              # write: dir sector of the free slot found by fatfs_find_free_root_slot
 var fatfs_slot_idx = 0;              # write: entry index within that sector
 var fat_vol_sectors = 0;             # 1.58.0: the volume's sectors: the BPB's, no more than its partition (fatfs_parse_bpb)
+var fat_free_hint = 2;               # 1.58.1: where the last search for a free cluster ended (Linux prev_free)
+var fat_fsi_unknown = 0;             # 1.58.1: 1 = this mount has marked FSInfo's counts unknown already
 var fatfs_find_err = 0;              # 1.58.0: 1 = the last directory search met a sector it could not read
 var fat_on_esp = 0;                  # 1 if mounted on an ESP-type GPT partition (the boot ESP) — writes refused by default (1.34.x ESP-write safety guard)
 
@@ -209,6 +211,9 @@ fn fatfs_probe_backend(tag, part_lba, part_sectors) {
 # image), then, on the blk_active backend with a parsed GPT, the ESP /
 # Microsoft-Basic-Data partitions (where FAT lives). First match wins.
 fn fatfs_init() {
+    fat_free_hint = 2;                                    # 1.58.1: nothing is known of the volume about to be mounted
+    fat_fsi_unknown = 0;
+    sec_pc_flush();
     var candidates_n = 5;
     var candidates[5];
     store8(&candidates + 0, BLK_NVME);
@@ -727,14 +732,9 @@ fn fatfs_name_check(ep) {
     while (i < 11) { h = (h * 31 + load8(ep + i)) & 0x7FFFFFFF; i = i + 1; }
     return h;
 }
-# (1.58.0) A read fd (vfs.cyr vfs_sec_rfile_open has why it streams).
-fn fatfs_open(name, namelen) {
-    var result[24];
-    if (fatfs_lookup_file(name, namelen, &result) != 1) { return 0 - 1; }
-    var ident = load64(&result) | (fatfs_name_check(&fatfs_dir_buf + fatfs_slot_idx * 32) << 32);
-    return vfs_sec_rfile_open((fatfs_slot_sec << 9) | (fatfs_slot_idx << 1), ident);
-}
-# The entry a read fd names, found again: 1 and [first cluster, size, 0], or -1 when it is gone or another file's now. A
+fn fatfs_open(name, namelen) { return sec_fd_open(FS_FAT, name, namelen, 0); }
+# The entry an fd names, found again: 1 and [first cluster, size, 0], or -1 when it is gone or another file's now; `ident`
+# -1 takes whatever file is there. Its identity goes to sec_rd_ident. A
 # rewrite of the file moves its clusters and keeps its name; a rename keeps the clusters.
 fn fatfs_rd_entry(sec, slot, ident, result) {
     if (fatfs_active == 0) { return 0 - 1; }
@@ -744,46 +744,13 @@ fn fatfs_rd_entry(sec, slot, ident, result) {
     if (fb == 0 || fb == 0xE5) { return 0 - 1; }
     if ((load8(ep + 11) & 0x18) != 0) { return 0 - 1; }              # a directory, a label, a long-name part
     var cluster = fatfs_entry_cluster(ep);
-    if (fatfs_name_check(ep) != ident >> 32) { if (cluster == 0 || cluster != (ident & 0xFFFFFFFF)) { return 0 - 1; } }
+    sec_rd_ident = cluster | (fatfs_name_check(ep) << 32);
+    if (ident != 0 - 1 && fatfs_name_check(ep) != ident >> 32) { if (cluster == 0 || cluster != (ident & 0xFFFFFFFF)) { return 0 - 1; } }
     store64(result, cluster);
     store64(result + 8, fatfs_entry_size(ep));
     store64(result + 16, 0);
     return 1;
 }
-# Read `count` bytes at byte `off` of the file whose chain starts at `first` (the caller has bounded off + count by its
-# size), through fatfs_file_buf: `buf` is a user pointer. Bytes read, or -1 when none could be (the chain is shorter than
-# the size says, or a sector would not read).
-fn fatfs_read_at(first, off, buf, count) {
-    var bpc = fatfs_sectors_per_cluster * 512;
-    var skip = off / bpc;
-    if (first < 2 || skip > fatfs_count_of_clusters) { return 0 - 1; }
-    var c = first;
-    while (skip > 0) {
-        c = fat_next_cluster(c);
-        if (c < 2) { return 0 - 1; }
-        skip = skip - 1;
-    }
-    var within = off % bpc;
-    var done = 0;
-    while (done < count) {
-        if (c < 2 || c > fatfs_count_of_clusters + 1) { break; }
-        var so = within % 512;
-        var n = (bpc - within + so + 511) / 512;                     # sectors to the end of the cluster
-        if (n > 8) { n = 8; }
-        var need = (so + count - done + 511) / 512;
-        if (n > need) { n = need; }
-        if (fat_blk_read_sectors(fatfs_first_sector_of_cluster(c) + within / 512, n, &fatfs_file_buf) != 0) { break; }
-        var take = n * 512 - so;
-        if (take > count - done) { take = count - done; }
-        memcpy(buf + done, &fatfs_file_buf + so, take);
-        done = done + take;
-        within = within + take;
-        if (within >= bpc) { within = 0; c = fat_next_cluster(c); }
-    }
-    if (done == 0) { return 0 - 1; }
-    return done;
-}
-
 # Read a file's data by following its cluster chain into `buf`, up to
 # `maxlen` bytes. Returns bytes read (≤ maxlen), or -1 on bad args.
 # `buf` must be at least maxlen bytes (caller-owned, distinct from the
@@ -1019,6 +986,7 @@ fn fat_eoc() {
 # Read-modify-writes each FAT copy's sector. Returns 0/-1.
 fn fat_set_entry(cluster, value) {
     if (fatfs_type == 12) { return 0 - 1; }
+    if (value == 0) { sec_pc_flush(); }                    # 1.58.1: a freed cluster may start another file next
     var unit = 2;
     if (fatfs_type == 32) { unit = 4; }
     var fat_offset = cluster * unit;
@@ -1049,32 +1017,27 @@ fn fat_set_entry(cluster, value) {
 }
 
 # Allocate one free cluster: scan for a 0 entry, mark it EOC (all copies),
-# return the cluster number, or 0 on ENOSPC / error. Linear scan from
-# cluster 2 (the FSInfo next-free hint is an optimization, not used yet).
+# return the cluster number, or 0 on ENOSPC / error. 1.58.1: from where the last
+# search ended, and around (secfile.cyr fat_extend); it was from cluster 2.
 fn fat_alloc_cluster() {
-    var max_c = fatfs_count_of_clusters + 2;
-    var c = 2;
-    while (c < max_c) {
-        if (fat_get_entry(c) == 0) {
-            if (fat_set_entry(c, fat_eoc()) != 0) { return 0; }
-            return c;
-        }
-        c = c + 1;
-    }
-    return 0;
+    if (fat_extend(0, 1) != 1) { return 0; }
+    return fat_x_first;
 }
 
 # Mark the FAT32 FSInfo free-count + next-free as UNKNOWN (0xFFFFFFFF).
 # Cheaper + safer than recomputing on every write: 0xFFFFFFFF is spec-
 # valid ("not known") and fsck.fat skips the free-count comparison, so a
 # write never leaves a stale-count mismatch. No-op on FAT12/16. Returns 0/-1.
+# 1.58.1: once a mount: nothing here ever makes them known again, and a write that grows a file comes this way.
 fn fat_fsinfo_mark_unknown() {
     if (fatfs_type != 32) { return 0; }
+    if (fat_fsi_unknown == 1) { return 0; }
     if (fatfs_fsinfo_sector == 0) { return 0; }
     if (fat_blk_read(fatfs_fsinfo_sector, &fatfs_dir_buf) != 0) { return 0 - 1; }
     var k = 0;
     while (k < 8) { store8(&fatfs_dir_buf + 488 + k, 0xFF); k = k + 1; }   # Free_Count@488 + Nxt_Free@492
     if (fat_blk_write(fatfs_fsinfo_sector, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    fat_fsi_unknown = 1;
     return 0;
 }
 
@@ -1260,20 +1223,24 @@ fn fatfs_write_file(name, namelen, src, len) {
 
 # Free a cluster chain starting at `first` — set every FAT entry in the
 # chain to 0 (free), in all FAT copies. Reads each cluster's next-pointer
-# BEFORE freeing it. Loop-guarded against a self-referential chain.
-# FAT16/32 only (fat_set_entry refuses FAT12). Returns 0/-1.
+# BEFORE freeing it. FAT16/32 only. Returns 0/-1.
+# 1.58.1: a FAT sector's worth at a time, one write per copy; it was four transfers for every cluster, under fs_lock,
+# which is minutes for a large file. A chain that loops meets the 0 it left and ends.
 fn fat_free_chain(first) {
     if (fatfs_type == 12) { return 0 - 1; }
-    var max_c = fatfs_count_of_clusters + 2;
+    sec_pc_flush();
+    var eps = fat_eps();
+    var top = fatfs_count_of_clusters + 2;
     var c = first;
-    var guard = 0;
-    while (c >= 2) {
-        if (c >= max_c) { return 0 - 1; }            # corrupt chain (out of range)
-        var nxt = fat_next_cluster(c);               # read next BEFORE freeing c
-        if (fat_set_entry(c, 0) != 0) { return 0 - 1; }
-        c = nxt;
-        guard = guard + 1;
-        if (guard > max_c) { return 0 - 1; }         # loop guard
+    while (c >= 2 && c < top) {
+        var rel = c / eps;
+        if (fat_sector_get(rel) != 0) { return 0 - 1; }
+        while (c >= 2 && c < top && c / eps == rel) {
+            var nx = fat_buf_ent(c % eps);
+            fat_buf_set(c % eps, 0);
+            c = nx;                                        # an end or bad mark is past `top`
+        }
+        if (fat_sector_put(rel) != 0) { return 0 - 1; }
     }
     return 0;
 }
@@ -1301,6 +1268,7 @@ fn fatfs_remove(name, namelen, want_dir) {
     if (want_dir == 0) { if ((load8(&fatfs_dir_buf + slot * 32 + 11) & 0x10) != 0) { return 0 - 1; } }
     store8(&fatfs_dir_buf + slot * 32, 0xE5);
     if (fat_blk_write(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    sec_fds_move((sec << 9) | (slot << 1), 0 - 1, 0);      # 1.58.1: an open fd of it is dead (secfile.cyr)
     # 2. free the chain.
     if (first >= 2) {
         if (fat_free_chain(first) != 0) { return 0 - 1; }
@@ -1446,6 +1414,8 @@ fn fatfs_rename(oldname, oldlen, newname, newlen) {
     var j = 0;
     while (j < 11) { store8(ep + j, load8(&newname11 + j)); j = j + 1; }    # name field only
     if (fat_blk_write(sec, &fatfs_dir_buf) != 0) { return 0 - 1; }
+    var at = (sec << 9) | (slot << 1);
+    sec_fds_move(at, at, fatfs_entry_cluster(ep) | (fatfs_name_check(ep) << 32));   # 1.58.1: its open fds follow the name
     return 0;
 }
 

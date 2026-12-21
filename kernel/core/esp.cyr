@@ -558,6 +558,7 @@ fn esp_begin() {
 fn esp_end() {
     fs_spin_lock();
     fatfs_fat_buf_sector = 0 - 1;                            # /mnt/fat may be this ESP: its cached table sector is old now
+    sec_pc_flush();                                          # ... and where its files' chains went (1.58.1)
     fs_spin_unlock();
     var pg = esp_page;
     esp_buf = 0;

@@ -1,6 +1,9 @@
 # 2026-12-21 — On FAT and exFAT, opening a file for writing empties it, a read-write fd cannot read or seek, and a written file ends at 4096 bytes
 
-**Status:** 🔴 OPEN, slotted for **1.58.1**. Operator rulings 2026-12-21: fix the read-write open, and remove the 4096-byte limit, both in 1.58.1.
+**Status:** ✅ RESOLVED in agnos **1.58.1** (2026-12-21): files are read and written in place, with no 4096-byte limit (`kernel/core/secfile.cyr`,
+[`fat-exfat-files.md`](../../../architecture/fat-exfat-files.md)). `scripts/smoke/fat-rw-smoke.sh` holds the table below, 64 MiB files, a full volume and a cut after every disk write.
+⚠ Two points below turned out differently. A gap is filled with zeros on exFAT too: a `ValidDataLength` cannot stop before the gap and start again after it. And `fsck.exfat` deletes a file whose entry set
+is half written, so point 8 needed more than the order of the writes.
 **Checked against:** agnos 1.58.0 and 1.57.20, on QEMU, a FAT32 and an exFAT data partition. Both behave the same, so it is not a 1.58.0 regression.
 **Severity:** high. Files on a USB stick or a data partition lose their contents with no error, and a common command does it.
 

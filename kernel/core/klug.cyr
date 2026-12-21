@@ -274,8 +274,7 @@ fn klug_dump() {
 # at mount, so every later spill is a pure OVERWRITE-IN-PLACE. That also sidesteps the extent-append limit
 # ext2_write_at documents (overwrite works at any depth; append is depth-0 only).
 #
-# ⚠ vfs_create_on / vfs_write_on are NOT usable here — they dispatch FAT/exFAT only and return -1 for ext2
-# (vfs.cyr:502-514). agnos-fs is ext2, so this goes straight at the ext2 layer.
+# ⚠ vfs_create_on is NOT usable here — it dispatches FAT/exFAT only and returns -1 for ext2. agnos-fs is ext2, so this goes straight at the ext2 layer.
 #
 # ⚠ 1.57.12 (ROOM) — ext2_write_at, NOT ext2_write_at_dma (which this file called from 1.56.51). klug_buf lives in the
 # room, CPU-only memory by rule (core/room.cyr): it is never a DMA address, so the spill does not opt into ext2's direct

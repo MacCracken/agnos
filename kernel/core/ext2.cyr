@@ -4099,7 +4099,12 @@ fn ext2_open(path, path_len, flags) {
     var base = vfs_fd_table() + fd * 32;
     ktag_set(base, VFS_EXT2_FILE);
     kpayload_set(base, 0, 0);          # pos
-    kpayload_set(base, 1, flags & AO_APPEND);
+    # 1.58.1 (operator ruling 2026-12-21): the access mode asked for is the one the fd has. Any write mode writes; AO_WRONLY
+    # alone does not read; AO_CREAT, AO_TRUNC or AO_APPEND without a write mode does not write (Linux FMODE_READ / _WRITE)
+    var how = flags & AO_APPEND;
+    if ((flags & 3) != 0) { how = how | XF_W; }
+    if ((flags & 3) == 1) { how = how | XF_NR; }
+    kpayload_set(base, 1, how);
     kpayload_set(base, 2, inode_num);  # inode_num
     return fd;
 }
@@ -5516,7 +5521,7 @@ fn ext2_write_selftest() {
     #     f_bfree must DROP. This is the assertion a constant-returning implementation cannot pass,
     #     and it is why statfs is worth having at all: a capacity bar that never moves is a lie.
     var sfb2[32];
-    var wfd = ksyscall(7, "/wsfgrow.bin", 12, 0x2100);
+    var wfd = ksyscall(7, "/wsfgrow.bin", 12, 0x2101);     # AO_WRONLY | AO_CREAT | AO_EXCL (1.58.1: it had no write mode)
     if (wfd < 0) { wstf = 0; kprintln("ext2w: Wstatfs could not create its growth file", 47); }
     else {
         ksyscall(1, wfd, "AGNOS-STATFS-LIVE-CHECK", 23);   # write#1 — NOT 12, which is sync

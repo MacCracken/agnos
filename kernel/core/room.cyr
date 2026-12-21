@@ -38,8 +38,8 @@
 # was `var NAME[N];`, turn every `&NAME` into `NAME`, and add its name to room_say. image-layout-check.sh (10) refuses
 # a slot whose declaration, poison or name disagree, any `&NAME` left in kernel/, and the array coming back into the
 # image as `var NAME[N]`.
-# aarch64: this file is in agnos.cyr's x86_64 block only. The shared files' pointers (klug_buf, sec_wfile_buf) stay
-# their poison there — an aarch64 room_init belongs to the 1.6x port (the aarch64 build compiles and links since
+# aarch64: this file is in agnos.cyr's x86_64 block only. The shared files' pointer (klug_buf) stays
+# its poison there — an aarch64 room_init belongs to the 1.6x port (the aarch64 build compiles and links since
 # 1.57.13, arch/aarch64/stubs.cyr; nothing boots it, and no aarch64 path calls room_init, so the poison stands).
 
 var ROOM_POISON = 0xFFFFA00000000000;   # slot SS's pointer is ROOM_POISON + (SS << 32) until room_init
@@ -59,7 +59,6 @@ fn room_say(slot) {
     if (slot == 4)  { serial_print("pci_devs", 8); return 1; }
     if (slot == 5)  { serial_print("pci_class", 9); return 1; }
     if (slot == 6)  { serial_print("pci_busfunc", 11); return 1; }
-    if (slot == 7)  { serial_print("sec_wfile_buf", 13); return 1; }
     if (slot == 8)  { serial_print("pcpu_elf_hdr_buf", 16); return 1; }
     if (slot == 9)  { serial_print("pcpu_sc_gpuop", 13); return 1; }
     if (slot == 10) { serial_print("lo_ring", 7); return 1; }
@@ -140,7 +139,7 @@ fn room_init() {
     room_take(&pci_devs,            4, 32768);    # pci.cyr — the PciDev table (128 x 32 B used of the [4096] u64)
     room_take(&pci_class,           5, 8192);     # pci.cyr — packed class codes (128 x 8 B used of the [1024] u64)
     room_take(&pci_busfunc,         6, 8192);     # pci.cyr — bus << 8 | func (128 x 8 B used of the [1024] u64)
-    room_take(&sec_wfile_buf,       7, 17440);    # vfs.cyr — the FAT/exFAT write-fd pool, 4 x 4360 B
+    # slot 7 held the FAT / exFAT write buffers until 1.58.1 (secfile.cyr writes in place)
     room_take(&pcpu_elf_hdr_buf,    8, 16384);    # elf.cyr — ELF header staging, 4 KB per CPU
     room_take(&pcpu_sc_gpuop,       9, 16384);    # syscall.cyr — gpu_op#92 descriptor staging, 4 KB per CPU
     room_take(&lo_ring,            10, 12288);    # net.cyr — the loopback frame ring, 8 x 1536 B

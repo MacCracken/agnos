@@ -631,9 +631,8 @@ fn icmp_spin_unlock() {
 #    vfs_read_file, vfs_read_file_at, vfs_print_dir_on, vfs_close, and the ext2/FAT/
 #    exFAT path-mutation syscall arms) NEVER call another locked boundary fn while
 #    holding fs_lock. The ext2/fat/exfat BACKENDS are leaves w.r.t. the VFS boundary
-#    (grep: zero vfs_* boundary calls in ext2.cyr/fatfs.cyr/exfat.cyr). The one
-#    intra-vfs nest, vfs_close -> vfs_sec_wfile_flush -> vfs_write_on, is SAFE:
-#    vfs_write_on is a HELPER, not an fs_lock boundary (never independently locked).
+#    (grep: zero vfs_* boundary calls in ext2.cyr/fatfs.cyr/exfat.cyr). sec_fd_write
+#    (secfile.cyr) is a boundary fn of its own: vfs_write calls it without the lock.
 #  * console_lock: locked ONLY at the three line emitters kprint/kputc/kprintln —
 #    they do NOT call each other (kprintln/kputc/kprint each call serial_*/fb_*/klug_*
 #    directly), so no double-acquire. kprint_num/kprint_byte/kprint_hex call kprint

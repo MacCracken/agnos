@@ -242,15 +242,14 @@ var fatfs_root_entry_count = 0;
 fn fatfs_init() { return 0 - 1; }
 fn fatfs_ls() { return 0; }
 fn fatfs_open(a, b) { return 0 - 1; }
-# 1.58.0 — vfs.cyr's FAT / exFAT append and read fds
+# 1.58.1 — the FAT / exFAT fd (core/secfile.cyr is in agnos.cyr's x86_64 block)
+fn sec_fd_open(be, name, namelen, flags) { return 0 - 1; }
+fn sec_fd_read(base, buf, count) { return 0 - 1; }
+fn sec_fd_write(base, buf, count) { return 0 - 1; }
+fn sec_fd_size(base) { return 0 - 1; }
+fn sec_fd_dev(base) { return 0 - 1; }
 fn fatfs_lookup_file(name, namelen, result) { return 0 - 1; }
-fn fatfs_rd_entry(sec, slot, ident, result) { return 0 - 1; }
-fn fatfs_read_at(first, off, buf, count) { return 0 - 1; }
-var exfat_set_vdl = 0;
 fn exfat_lookup_file(name, namelen, result) { return 0 - 1; }
-fn exfat_rd_entry(sec, slot, ident, result) { return 0 - 1; }
-fn exfat_read_at(first, nfc, off, buf, count, valid) { return 0 - 1; }
-fn exfat_read_whole(first, nfc, dst, len) { return 0 - 1; }
 fn fatfs_read(a, b, c) { return 0 - 1; }
 
 # Port I/O (x86-only)

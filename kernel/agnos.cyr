@@ -1,4 +1,4 @@
-# agnos.cyr — AGNOS kernel v1.58.0
+# agnos.cyr — AGNOS kernel v1.58.1
 # Boot: gnoboot + OVMF (QEMU) or install-usb.sh (iron) — see scripts/smoke/agnsh-smoke.sh.
 # ⛔ 1.56.51: this line read `qemu-system-x86_64 -kernel build/agnos …` and had been wrong since
 # the kernel became ELF64/multiboot2 under Path C. An ELF64 image has no PVH note, so QEMU's
@@ -113,6 +113,7 @@ include "core/net_ingress.cyr"   # ARP/UDP handlers + net_poll demux — must fo
 include "core/net_tcp.cyr"       # TCP stack — split out at 1.36.0; must stay last of the net_* set
 include "core/fatfs.cyr"
 include "core/exfat.cyr"
+include "core/secfile.cyr"       # 1.58.1 — a FAT / exFAT file's bytes in place, and the fd that names it
 include "core/ext2.cyr"
 include "core/zfs_codec.cyr"     # 1.57.11 — ZFS checksums + decompression (fletcher, SHA-2, lz4/lzjb/zle/inflate, the ZAP hash); 1.57.12 + the ZLE compressor
 include "core/zfs_wenc.cyr"      # 1.57.12 — the ZFS writer's pure encoders (BP words, holes, the ZLE decision, space-map entries); host-proven with the codec
