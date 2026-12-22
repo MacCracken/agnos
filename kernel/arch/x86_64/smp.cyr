@@ -604,6 +604,8 @@ fn icmp_spin_unlock() {
 #   is taken under either, their wakes run after the unlock, never held across a wait, never in an interrupt body.
 #   sched_lock is the INNERMOST LEAF: taken only with IF=0, any lock above may be held while taking it, nothing is
 #   taken under it (see its banner).
+#   1.58.2: gpu_lock is the OUTERMOST: gpu_lock < fs_lock (a modeset spills the log under it) and every lock below. Taken
+#   holding no other spinlock; the console's pan commit and a timer-interrupt death only TRY it (gpu_lock's banner).
 # ⭐⭐ 1.57.6 (Path 2, S3.2) — EVERY PLAIN SPINLOCK DISABLES PREEMPTION FOR ITS HOLD. Each *_spin_lock
 # below calls preempt_disable() as its first statement and each *_spin_unlock calls preempt_enable() as its
 # last; a try-lock disables only when it wins. WHY: these are PLAIN spinlocks (no cli), and until now
@@ -738,6 +740,78 @@ fn flock_spin_unlock() {
     }
     preempt_enable();                                   # pairs the preempt_disable in the lock
     return 0;
+}
+# ⭐ 1.58.2 — gpu_lock: THE GPU, ONE CALL AT A TIME (docs/architecture/gpu-lock.md). Every GPU system call (#82–#94, blit#39),
+# shm_write#72 / shm_read#73 on a GPU-visible buffer, the scanout hand-back a death runs and the shutdown quiesce hold it from
+# their first ring or register write to their completion check: the command ring's write cursor, the fixed arena slots every
+# submission reuses (done markers, shader blobs), the GRBM select register, the batch state and the back-buffer flip are one
+# machine-wide resource. Taken through gpu.cyr's gpu_enter / gpu_leave, never directly. RANK: the OUTERMOST spinlock — it is
+# taken holding no other spinlock (a syscall may hold its process lock, tg_klock, which sleeps and sits outside this order),
+# and under it a GPU path takes console_lock (kprint), slot_lock (shm_hold), tlb_shoot_lock, heap/pmm (a WC remap) and
+# fs_lock (a modeset's log spill): gpu_lock < fs_lock < everything below. A holder never waits on a queue or yields.
+# TRY-ONLY callers: the console's pan commit (under console_lock) and a death from the timer interrupt. A failed try leaves
+# its work owed (gpu_owed_pid / gpu_pan_owed) for the holder's gpu_leave; see gpu.cyr.
+# The spin answers TLB shootdowns while it waits (tlb_service_self, tlb_shoot_spin_lock's shape): a holder that remaps a
+# GPU window (shm_create_gpu, gpu_blit_arm) sends one and waits for every CPU, and a CPU spinning here at IF=0 would never
+# take the IPI — each waited out TLB_SHOOT_WAIT and the shootdown gave up (a stale-TLB risk).
+# Byte copies: lock = tlb_shoot_spin_lock with the global renamed; trylock = fs_spin_trylock; unlock = fs_spin_unlock.
+# REGISTER CONTRACT (all three asm blocks): in — addr from its slot; out — lock / trylock: old from the xchg into
+# [rbp-0x08]; clobbers rax, rcx. Slots: lock / trylock `old` [rbp-0x08], `addr` [rbp-0x10]; unlock `addr` [rbp-0x08].
+# Checked at boot by gpu_lock_primitives_ok (main.cyr), before any AP runs.
+var gpu_lock = 0;
+fn gpu_spin_lock() {
+    preempt_disable();                                  # a held plain spinlock is NON-PREEMPTIBLE (see the lock banner)
+    var old = 1;
+    while (old == 1) {
+        var addr = &gpu_lock;
+        asm {
+            0x48; 0x8B; 0x45; 0xF0;                      # mov rax, [rbp-0x10] (addr)
+            0x48; 0xC7; 0xC1; 0x01; 0x00; 0x00; 0x00;    # mov rcx, 1
+            0x48; 0x87; 0x08;                            # xchg [rax], rcx
+            0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
+        }
+        tlb_service_self();                              # answer a shootdown the holder may be waiting on
+    }
+    return 0;
+}
+fn gpu_spin_trylock() {
+    var old = 1;
+    var addr = &gpu_lock;
+    asm {
+        0x48; 0x8B; 0x45; 0xF0;                      # mov rax, [rbp-0x10] (addr)
+        0x48; 0xC7; 0xC1; 0x01; 0x00; 0x00; 0x00;    # mov rcx, 1
+        0x48; 0x87; 0x08;                            # xchg [rax], rcx  (atomic: rcx<-old, [addr]<-1)
+        0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
+    }
+    if (old == 0) { preempt_disable(); }              # only a WON try is a held lock (gpu_spin_unlock pairs it)
+    return old;                                       # 0 = acquired; 1 = already held (nothing taken, nothing raised)
+}
+fn gpu_spin_unlock() {
+    var addr = &gpu_lock;
+    asm {
+        0x48; 0x8B; 0x45; 0xF8;      # mov rax, [rbp-0x08] (addr)
+        0x48; 0x31; 0xC9;              # xor rcx, rcx
+        0x48; 0x87; 0x08;              # xchg [rax], rcx
+    }
+    preempt_enable();                                   # pairs the preempt_disable in the lock / a won try
+    return 0;
+}
+# 1 when the three primitives move the real global: taken, held against a try, released, and won by a try. A wrong [rbp-N]
+# is silent (the xchg would hit another address and the lock would serialise nothing), so main.cyr runs this on the BSP
+# before any AP exists — tlb_lock_selftest's reason and shape. Leaves the lock free and the preempt count unchanged.
+fn gpu_lock_primitives_ok() {
+    var ok = 1;
+    if (gpu_lock != 0) { ok = 0; }
+    gpu_spin_lock();
+    if (gpu_lock != 1) { ok = 0; }
+    if (gpu_spin_trylock() != 1) { ok = 0; }            # held: the try must lose, and raise nothing
+    gpu_spin_unlock();
+    if (gpu_lock != 0) { ok = 0; }
+    if (gpu_spin_trylock() != 0) { ok = 0; }            # free: the try must win
+    if (gpu_lock != 1) { ok = 0; }
+    gpu_spin_unlock();
+    if (gpu_lock != 0) { ok = 0; }
+    return ok;
 }
 # ⭐ 1.57.9 (PIPEW) — pipe_lock: EVERY pipe ring's head/tail read-modify-write and its byte copy (vfs.cyr pipe_write_n /
 # pipe_read). One GLOBAL lock, not one per buffer: a parameterized lock fn is the broken spin_lock_at shape (banner

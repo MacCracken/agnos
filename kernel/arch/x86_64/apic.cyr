@@ -642,6 +642,9 @@ fn tlb_service_self() {
 }
 var TLB_SHOOT_VECTOR = 240;          # 0xF0 — clear of 7 / 32 / 33 / 80 / 81
 var TLB_SHOOT_WAIT = 2000000;
+# 1.58.2 — shootdowns that gave up waiting (the fail-safe above). A CPU that spins at IF=0 without tlb_service_self while the
+# sender waits makes one; gpu-lock-smoke.sh requires 0 under a GPU_LOCK_SELFTEST hold that sends one every 16th entry.
+var tlb_shoot_timeouts = 0;
 
 # Handler body. Reload CR3 to flush this CPU's non-global TLB, then acknowledge and EOI.
 fn tlb_shootdown_handler() {
@@ -783,7 +786,7 @@ fn tlb_shootdown_mask(sd_mask) {
     }
     var w = 0;
     while (tlb_shoot_ack < tlb_shoot_want) {
-        if (w >= TLB_SHOOT_WAIT) { break; }    # fail-safe: degrade to stale-TLB risk, never hang
+        if (w >= TLB_SHOOT_WAIT) { tlb_shoot_timeouts = tlb_shoot_timeouts + 1; break; }   # fail-safe: degrade to stale-TLB risk, never hang
         w = w + 1;
         asm { 0xF3; 0x90; }                    # pause
     }

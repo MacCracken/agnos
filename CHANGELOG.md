@@ -20,6 +20,68 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [1.58.2] — 2026-12-21 — the GPU lock
+
+The last issue 1.58.0 left open (operator, 2026-12-21). No number minted; the next free is **#121**. The `syscall ABI` gate stays red by design until
+cyrius carries #117–#120. **Built, gated on QEMU, NOT burned**: QEMU drives no GPU, and the issue stays open until the iron run.
+
+### Fixed — GPU calls from two CPUs
+
+Issue [`2026-12-21-gpu-syscalls-have-no-lock-between-cpus`](docs/development/issues/2026-12-21-gpu-syscalls-have-no-lock-between-cpus.md).
+Invariants: [`docs/architecture/gpu-lock.md`](docs/architecture/gpu-lock.md).
+
+- **Two programs' GPU calls could interleave in the one command ring.** A system call runs with interrupts off, which stops nothing on another CPU: the compositor and
+  a client each took the ring's write position, wrote their packets over each other's and rang the doorbell. The fixed completion markers, the register-select index,
+  the batch state and the back-buffer flip were shared the same way. One lock, `gpu_lock`, is now held by every GPU call (`blit#39`, `#82`–`#94`) from its first
+  write to its completion check. A call that times out lets go of it like any other.
+- **A buffer could change between `#92`'s check and its use.** With a GPU present, `shm_write`#72 and `shm_read`#73 wait for a GPU call in progress, on every
+  buffer: a vertex list the kernel reads may be an ordinary `#71` one. A buffer freed during a GPU call keeps its address and its page until the call ends, and
+  its slot cannot be taken again until then. Before, the call's second pass could read address 0 or another program's new buffer.
+- **A `#92` batch that failed partway left its packets in the ring**, and the next caller's kick ran them against slots that caller had rewritten. The failure now
+  submits them and waits.
+- **GPU calls after the shutdown quiesce** rang the halted engines and waited out their watchdog. The quiesce now marks the GPU absent, and they refuse.
+- **A process that owned the screen and died in the timer interrupt** still hands the screen back at once when the lock is free. When it is busy, the hand-back is
+  left for the holder, which runs it before it lets go and before any other GPU call can show a frame. The console's scroll is handled the same way, so a console
+  line printed during a GPU call no longer has to wait for, or fight, the call.
+- A CPU waiting for the lock answers TLB shootdowns. Without that, a GPU call that remaps memory waited out the shootdown's limit on every waiting CPU, and the
+  shootdown gave up. `tlb_shoot_timeouts` counts such give-ups from now on.
+
+### Changed — for callers
+
+- No argument or answer changed. A GPU call made while another program's is in flight now waits for it: a busy wait, as for the filesystem lock. So does a
+  `shm_write`#72 or `shm_read`#73, on a machine with a GPU.
+
+### Added — gates
+
+- `gpu-lock-smoke` (sweep rows 100 → **101**) boots a `GPU_LOCK_SELFTEST` kernel at `-smp 1` and `-smp 4` with `tests/gpulock`. Every GPU call runs from three
+  processes at once, and 12 scanout owners are killed in ring 3 while the lock is busy. The kernel counts holders, waits, shootdowns sent from inside a hold,
+  shootdowns that timed out, and screens handed back. Three broken builds fail it:
+  - with no lock: 10,711 overlaps
+  - with no TLB service in the wait: 650 shootdowns timed out
+  - with no owed work: the run never finished, and a dead owner kept the screen
+- `gplk iron [seconds]` (`tests/gpulock`) is the issue's own check for the desktop machine. Two programs each fill their own rectangle in their own colour and read it
+  back: every pixel must come back in its colour and no call may fail.
+- Every boot checks the lock's hand-written primitives before any other CPU starts: `gpu: lock primitives OK`. The failure line is denied by every smoke.
+- A `CHURN` phase: two processes create, write, check and free buffers beside the hammers. In the sweep's `-smp 4` run 11 frees landed during a GPU call and
+  were given back at its end, and all 16 slots were free afterwards.
+- An independent review of the lock found two defects after its tests were green: a local array 7 bytes too small in the copy path (the array-sizing gate
+  would have failed `check.sh`), and the buffer lifetime and `#71` contents above. Both are fixed. It also found the stranded batch and the calls after the
+  quiesce.
+
+### Closeout
+
+- **Full sweep** on this kernel **100/101** (cyrius 6.7.24, 4 workers, 3,756 s; row 1 KNOWN RED on the ABI gate alone; no serial retry, no firmware VOID).
+  ZFS write 21/21 lanes, OpenZFS 12/12.
+- `gpu-lock-smoke` **39/39**. `-smp 1`: 22,227 holds, 0 waits, 1,389 shootdowns from inside a hold. `-smp 4`: 10,047 holds, 6,378 waits, 0 overlaps, 627
+  shootdowns, 0 timed out, 12 hand-backs owed by timer-interrupt deaths, 18 screens handed back, 11 frees kept to the end of a call, 12 of 12 owners killed while
+  they ran, all 12 in the timer interrupt.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**; aarch64 compiles with 0 unresolved calls.
+- Not run: real hardware, so the real ring and `gplk iron`; the issue stays open for them. The smokes with no sweep row.
+- `build/agnos` **1,946,272 B** (+2,584), **683,832 B** under the image bound. The `GPU_LOCK_SELFTEST` build is 1,947,360 B; other flag builds were not
+  re-measured.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
+
+
 ## [1.58.1] — 2026-12-21 — FAT and exFAT files written in place; an fd does what it was opened for
 
 Two of the three issues 1.58.0 left open (operator, 2026-12-21), both archived with this cut. No number minted; the next free is **#121**. The

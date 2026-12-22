@@ -2517,17 +2517,88 @@ fn shm_hold(id, size) {
     slot_spin_unlock();
     return h_k;
 }
+# ⭐ 1.58.2 — A SHARED BUFFER AND A GPU CALL (gpu.cyr § THE GPU LOCK; review findings 1-2). A #92 op checks a buffer and
+# then reads it again — the kernel for a vertex list, which may be a #71 buffer, the GPU for a texture or an edge list —
+# and nothing downstream clips. So while a GPU call runs:
+#   * NO COPY CHANGES A BUFFER. With a GPU present every shm_write#72 / shm_read#73 holds gpu_lock, whatever the buffer.
+#     Without one no GPU call reads any buffer (each refuses on gpu_present == 0 first) and no #86 buffer exists, so the
+#     copies take no lock. gpu_present is set once at boot and cleared only by the shutdown quiesce, under the lock.
+#   * NO BUFFER GOES AWAY OR COMES BACK UNDER ANOTHER NAME. A GPU call freezes the table (shm_gpu_frozen, set in
+#     gpu_call_enter): a free then kills the id at once, but keeps its address, size and page until the call ends
+#     (shm_gpu_thaw) — the same as a free under a copy in flight (shm_users) — and a dying slot cannot be taken again.
+#     The free never waits: the death in the timer interrupt frees too (shm_release_pid), and it may only take slot_lock.
+var shm_gpu_frozen = 0;             # 1 while a GPU system call runs (written under slot_lock, under gpu_lock)
+var shm_thaw_released = 0;          # slots freed during a GPU call and given back at its end (gpu-lock-smoke reads it)
+
+# Hold buffer `id` for a copy of `size` bytes, with gpu_lock held when a GPU is present: its KVA, or 0 (nothing held, no
+# lock). *gp is set to 1 when gpu_lock was taken; shm_copy_done gives back both.
+fn shm_hold_for_copy(id, size, gp) {
+    var hc_g = 0;
+    if (gpu_present == 1) { hc_g = 1; gpu_enter(); }
+    var hc_k = shm_hold(id, size);
+    if (hc_k == 0) {
+        if (hc_g == 1) { gpu_leave(); }
+        store64(gp, 0);
+        return 0;
+    }
+    store64(gp, hc_g);
+    return hc_k;
+}
+fn shm_copy_done(id, g) {
+    shm_unhold(id);
+    if (g == 1) { gpu_leave(); }
+    return 0;
+}
+# Under slot_lock: give a dead slot back — its page (returned, for the caller to free after the unlock; 0 = none) and its
+# fields — once no copy is in it and no GPU call can be looking at it.
+fn shm_slot_release_locked(i) {
+    if (load64(&shm_dying + i * 8) == 0) { return 0; }
+    if (load64(&shm_users + i * 8) != 0) { return 0; }
+    if (shm_gpu_frozen != 0) { return 0; }
+    var rl_d = load64(&shm_dying + i * 8);
+    store64(&shm_kva + i * 8, 0);
+    store64(&shm_size + i * 8, 0);
+    store64(&shm_mc + i * 8, 0);
+    store64(&shm_dying + i * 8, 0);
+    if (rl_d > 1) { return rl_d; }
+    return 0;
+}
 fn shm_unhold(id) {
     var u_d = 0;
     slot_spin_lock();
     var u_n = load64(&shm_users + (id - 1) * 8) - 1;
     store64(&shm_users + (id - 1) * 8, u_n);
-    if (u_n == 0) {
-        u_d = load64(&shm_dying + (id - 1) * 8);
-        store64(&shm_dying + (id - 1) * 8, 0);
-    }
+    if (u_n == 0) { u_d = shm_slot_release_locked(id - 1); }
     slot_spin_unlock();
     if (u_d > 1) { pmm_free_2mb(u_d); }
+    return 0;
+}
+# A GPU system call's bracket (the ksyscall arms): the GPU, then the frozen table; at the end every slot freed meanwhile
+# is given back, still under gpu_lock (gpu_lock < slot_lock < pmm).
+fn gpu_call_enter() {
+    gpu_enter();
+    slot_spin_lock();
+    shm_gpu_frozen = 1;
+    slot_spin_unlock();
+    return 0;
+}
+fn gpu_call_leave() {
+    var tp[128];                                    # 16 pages x 8 bytes (a function-local [N] is N bytes)
+    var tn = 0;
+    slot_spin_lock();
+    shm_gpu_frozen = 0;
+    var ti = 0;
+    while (ti < SHM_MAX) {
+        var tw = load64(&shm_dying + ti * 8);
+        var td = shm_slot_release_locked(ti);
+        if (tw != 0 && load64(&shm_dying + ti * 8) == 0) { shm_thaw_released = shm_thaw_released + 1; }
+        if (td > 1) { store64(&tp + tn * 8, td); tn = tn + 1; }
+        ti = ti + 1;
+    }
+    slot_spin_unlock();
+    ti = 0;
+    while (ti < tn) { pmm_free_2mb(load64(&tp + ti * 8)); ti = ti + 1; }
+    gpu_leave();
     return 0;
 }
 
@@ -6426,9 +6497,10 @@ fn gpu_shader_op_sys(desc_uva, len) {
 # is a measurable follow-up, not a silent omission. Ring 3 recovers exactly as it would from any failed
 # frame: re-clear with #85 and do not call #84.
 #
-# Emitting cannot fail partway. Pass 1 has already validated every op — bounds, slots, sizes, residency —
-# so pass 2's emitters only put dwords in the ring. That is what makes it safe to leave gpu_batch_active
-# set across the loop: there is no path that aborts mid-array and strands a fenceless partial program.
+# Emitting can fail partway, although pass 1 validated every op — bounds, slots, sizes, residency: an op that drains itself
+# (0x0C's snapshot re-check, GPO_E_RACE) or whose own dispatch times out (GPO_E_DISPATCH) stops the loop. Until 1.58.2 the
+# comment here said it could not, and such a failure stranded a fenceless partial program in the ring for the next caller
+# to submit. Since 1.58.2 the error path submits it with the tail and waits (below).
 fn gpo_execute_all(buf, n, fbw, fbh) {
     var done_phys = gpu_arena_phys + GPU_BLEND_DONE_SUBOFF;
     var done_mc   = gpu_arena_mc   + GPU_BLEND_DONE_SUBOFF;
@@ -6469,7 +6541,16 @@ fn gpo_execute_all(buf, n, fbw, fbh) {
         gpu_prof_build_us = 0;
     }
 
-    if (err != 0) { return 0 - err; }
+    if (err != 0) {
+        # ⭐ 1.58.2 (review): SUBMIT WHAT WAS QUEUED BEFORE THE FAILURE, and wait for it. Returning without the tail left the
+        # packets of ops 0..j-1 in the ring past the CP's write pointer, and the NEXT caller's kick ran them — against arena
+        # slots that caller had rewritten and buffers that might be gone. Now they run here, while this call still holds the
+        # GPU and the buffer table is frozen; the composited prefix is the one the ABI already allows a pass-2 failure.
+        gpu_batch_tail(done_mc);
+        gpu_mfence();
+        gpu_ring_kick_wait(done_phys, 100000);
+        return 0 - err;
+    }
     # WAIT phase — the batch fence and the spin on it. What col-major actually moved.
     var t_wait = rdtsc();
     gpu_batch_tail(done_mc);
@@ -9649,24 +9730,32 @@ fn gpu_modeset_op_sys(desc_uva, len) {
 }
 
 # shm_write(id, user_src, size) -> 0 / -1. Copies user src INTO the shm page.
+# ⭐ 1.58.2: with a GPU present, every buffer is written under gpu_lock (shm_hold_for_copy). A GPU call checks a buffer's
+# contents and reads them again — the GPU an edge list, the kernel a vertex list, which may be a #71 buffer — and nothing
+# downstream clips, so a write by another process in between was the last hole of issue
+# 2026-12-21-gpu-syscalls-have-no-lock-between-cpus. With the lock no write lands inside any GPU call.
 fn shm_write(id, src, size) {
     if (size <= 0) { return 0 - 1; }
     if (is_user_range(src, size) == 0) { return 0 - 1; }
-    var sw_k = shm_hold(id, size);
+    var sw_g[8];                                    # 8 bytes (a function-local [N] is N bytes)
+    var sw_k = shm_hold_for_copy(id, size, &sw_g);
     if (sw_k == 0) { return 0 - 1; }
     shm_copy(sw_k, src, size);
-    shm_unhold(id);
+    shm_copy_done(id, load64(&sw_g));
     return 0;
 }
 
 # shm_read(id, user_dst, size) -> 0 / -1. Copies the shm page OUT into user dst.
+# ⭐ 1.58.2: with a GPU present, every buffer is read under gpu_lock, so a reader never sees a GPU write (#90's readback, a
+# shader op) half done.
 fn shm_read(id, dst, size) {
     if (size <= 0) { return 0 - 1; }
     if (is_user_wr_range(dst, size) == 0) { return 0 - 1; }
-    var sr_k = shm_hold(id, size);
+    var sr_g[8];                                    # 8 bytes (a function-local [N] is N bytes)
+    var sr_k = shm_hold_for_copy(id, size, &sr_g);
     if (sr_k == 0) { return 0 - 1; }
     shm_copy(dst, sr_k, size);
-    shm_unhold(id);
+    shm_copy_done(id, load64(&sr_g));
     return 0;
 }
 
@@ -9681,15 +9770,15 @@ fn shm_free(id) {
     # statically owned by GPU_SHM_REGION_OFF + slot*GPU_SHM_SLOT_SIZE and is reused on the next create.
     var sf_p = 1;                                # what the release gives back: the page, or 1 = nothing (a carveout window)
     if (load64(&shm_mc + slot * 8) == 0) { sf_p = load64(&shm_phys + slot * 8); }
-    store64(&shm_phys + slot * 8, 0);
-    store64(&shm_kva + slot * 8, 0);
-    store64(&shm_size + slot * 8, 0);
-    store64(&shm_mc + slot * 8, 0);
+    store64(&shm_phys + slot * 8, 0);           # the id is dead at once (shm_slot_valid)
     store64(&shm_owner + slot * 8, 0);          # 1.56.40 bite 1 — a recycled slot must not inherit an owner
     store64(&shm_epoch + slot * 8, 0);
-    if (load64(&shm_users + slot * 8) != 0) { store64(&shm_dying + slot * 8, sf_p); sf_p = 1; }   # a copy is in it: shm_unhold
+    # A copy is in it (shm_unhold), or a GPU call may have looked it up (1.58.2, shm_gpu_frozen: gpu_call_leave): the
+    # address, size and page stay until they end, and the slot cannot be taken again until then (shm_slot_take).
+    store64(&shm_dying + slot * 8, sf_p);
+    sf_p = shm_slot_release_locked(slot);       # nobody: given back now (0 = no page to free)
     slot_spin_unlock();
-    if (sf_p != 1) { pmm_free_2mb(sf_p); }
+    if (sf_p > 1) { pmm_free_2mb(sf_p); }
     return 0;
 }
 
@@ -12680,10 +12769,12 @@ fn ksyscall(num, arg1, arg2, arg3) {
     }
     # GPU compute dispatch (#82) — the ring-3 dispatch seam (#82) ring-3 seam: run the proven 8x8 integer matmul on the caller's
     # A,B (64 i32 each) and write C=A*B to c_uva. The path mabda/tentib consume for GPU inference. -> 0 ok / <0 err.
-    if (num == 82) { stack_canary_check(canary); return gpu_dispatch_sys(arg1, arg2, arg3); }                # gpu_dispatch(a, b, c)
+    # ⭐ 1.58.2: every GPU arm (#82–#94, blit#39) runs inside gpu_call_enter / gpu_call_leave: the GPU lock (gpu.cyr § THE GPU LOCK)
+    # and the shared-buffer table frozen for the call (shm_gpu_frozen).
+    if (num == 82) { gpu_call_enter(); var g82_r = gpu_dispatch_sys(arg1, arg2, arg3); gpu_call_leave(); stack_canary_check(canary); return g82_r; }   # gpu_dispatch(a, b, c)
     # GPU f64 compute dispatch (#83) — full-precision peer of #82: 64 f64 A,B -> C = A·B (rosnet-bit-correct
     # mul+add), the path attn11 rides to run f64 matmul on the GPU from ring 3. -> 0 ok / <0 err.
-    if (num == 83) { stack_canary_check(canary); return gpu_dispatch_f64_sys(arg1, arg2, arg3); }            # gpu_dispatch_f64(a, b, c)
+    if (num == 83) { gpu_call_enter(); var g83_r = gpu_dispatch_f64_sys(arg1, arg2, arg3); gpu_call_leave(); stack_canary_check(canary); return g83_r; }   # gpu_dispatch_f64(a, b, c)
     if (num == 34) {
         # uname(buf=arg1, len=arg2) — writes the 64-byte identity struct: four
         # 16-byte NUL-padded fields at offsets 0/16/32/48 = sysname / nodename /
@@ -12803,7 +12894,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
     }
     if (num == 39) {
         # blit(src=arg1, w=arg2, h=arg3, dstxy=arg4) — copy a w×h block of 32bpp  (body: blit_sys, 1.57.18)
+        gpu_call_enter();                         # 1.58.2: the back buffer it paints and the flip it presents are the GPU's
         var blitx_r = blit_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return blitx_r;
     }
@@ -12812,7 +12905,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # explicit half of the blit/present split: a compositor blits its windows with #39's DEFER_PRESENT bit
         # set (no flip), then calls this ONCE to show the finished frame. Returns 1 = presented, 0 = nothing to
         # present (double-buffer not armed / direct-FB path — the compositor's blits already hit the live FB).
+        gpu_call_enter();
         var pr = gpu_blit_present(proc_self());
+        gpu_call_leave();
         stack_canary_check(canary);
         return pr;
     }
@@ -12825,7 +12920,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # ⛔ Bands, not rects: CP-DMA fills CONTIGUOUS memory, and only a full-width band is contiguous.
         # arg2 = y0, arg3 = h. ⚠ h == 0 keeps the ORIGINAL whole-buffer behaviour, so every
         # already-shipped caller (aethersafha 0.9.8 passes 0,0) is unaffected byte-for-byte.
+        gpu_call_enter();
         var fr = gpu_fill_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return fr;
     }
@@ -12834,7 +12931,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # it has an MC address the CP-DMA engine can read (a #71 pmm page is system RAM the GPU cannot reach
         # at all). Same shm_write#72 / shm_read#73 / shm_free#74 afterwards. -1 when there's no carveout
         # (QEMU) — the caller falls back to #71 + the CPU path.
+        gpu_call_enter();                         # 1.58.2: a carveout window is scrubbed and remapped; nobody may be reading it
         var sg = shm_create_gpu(arg1);
+        gpu_call_leave();
         stack_canary_check(canary);
         return sg;
     }
@@ -12843,7 +12942,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # into the blit back buffer at (dx,dy). wh=(h<<16)|w, dstxy=(dy<<16)|dx (blit#39's packing).
         # Replaces BOTH the shm→userland read and the per-pixel composite: the pixels never leave the
         # kernel's GPU-visible memory. Pair with gpu_fill#85 + gpu_present#84.
+        gpu_call_enter();
         var bs = gpu_blit_shm_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return bs;
     }
@@ -12851,7 +12952,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # gpu_fill_rect(color, wh, dstxy) — the RECT peer of gpu_fill#85 (whole-buffer only). GPU-fills a
         # sub-rectangle of the back buffer: the window-chrome primitive (~10 per window per frame today done
         # per-pixel on the CPU). wh=(h<<16)|w, dstxy=(dy<<16)|dx. Rejects off-screen rects — see gpu_caps#89.
+        gpu_call_enter();
         var fq = gpu_fill_rect_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return fq;
     }
@@ -12859,7 +12962,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # gpu_caps(buf, len) — capability + BACK-BUFFER geometry probe (8x u32, 32 B). The bounds a
         # compositor needs to clip before calling #87/#88, which reject rather than clip; fbinfo#38 reports
         # the CONSOLE framebuffer, not this. Also reports armed-ness and the carveout shm slot budget.
+        gpu_call_enter();                         # it arms the double buffer the first time (gpu_blit_arm)
         var cq = gpu_caps_sys(arg1, arg2);
+        gpu_call_leave();
         stack_canary_check(canary);
         return cq;
     }
@@ -12870,7 +12975,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # back buffer, not the client page). wh=(h<<16)|w, srcxy=(sy<<16)|sx. Rejects off-screen / a
         # too-small or PMM-backed slot. ⚠ LINUX COLLISION: #90 = chmod(path,mode) — a metadata WRITE; the
         # file-level #ifdef CYRIUS_TARGET_AGNOS gate in cyrius/lib/syscalls.cyr is the barrier off-agnos.
+        gpu_call_enter();
         var rb = gpu_readback_shm_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return rb;
     }
@@ -12880,7 +12987,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # wh=(h<<16)|w, dstxy=(dy<<16)|dx. Rejects either rect off-screen — the compositor owns clipping.
         # ⚠ LINUX COLLISION: #91 = fchmod(fd,mode); srcxy=(0,0) packs to fd 0 = stdin and would SUCCEED
         # off-agnos, so the file-level #ifdef CYRIUS_TARGET_AGNOS gate in cyrius/lib/syscalls.cyr is load-bearing.
+        gpu_call_enter();
         var bb = gpu_blit_bb_sys(arg1, arg2, arg3);
+        gpu_call_leave();
         stack_canary_check(canary);
         return bb;
     }
@@ -12900,7 +13009,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # gpu_modeset_op by MD-4 (2026-07-23) — modeset is a distinct capability class from compositing and
         # earns its own number; see the #93 handler header. So the band's destructive-collision surface is
         # #92 (chown) + #93 (fchown), not one row — still far below the original four.
+        gpu_call_enter();                         # held from the copy-in: the per-CPU op buffer and the slots it names
         var so = gpu_shader_op_sys(arg1, arg2);
+        gpu_call_leave();
         stack_canary_check(canary);
         return so;
     }
@@ -12911,7 +13022,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # rather than clips; no MC address crosses the boundary. Returns 0 or -((idx<<8)|reason).
         # ⚠ LINUX: #93 = fchown(fd,uid,gid); arg1 is a userland VA so a stray off-agnos call is ~always
         # EBADF. The file-level #ifdef CYRIUS_TARGET_AGNOS gate in cyrius/lib/syscalls.cyr is the barrier.
+        gpu_call_enter();
         var mo = gpu_modeset_op_sys(arg1, arg2);
+        gpu_call_leave();
         stack_canary_check(canary);
         return mo;
     }
@@ -12956,8 +13069,14 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # ⚠ arm A's PRIMARY oracle is rung 4's bracket, NOT whether recovery succeeds. Those are
         # different claims; collapsing them would let a failed recovery hide a working
         # instrument, and the instrument is what every later rung depends on.
+        # ⭐ 1.58.2: under gpu_lock like every GPU arm; a dispatch that times out returns through gpu_leave like any other.
+        # GPU_LOCK_SELFTEST: the arm GPU_LK_REPORT_ARM prints the lock's counters instead (gpu_lk_report; 0 in production).
+        gpu_call_enter();
+        var g94_r = 0;
+        if (gpu_lk_report(arg1) == 0) { g94_r = gpu_recover_op_sys(arg1); }
+        gpu_call_leave();
         stack_canary_check(canary);
-        return gpu_recover_op_sys(arg1);
+        return g94_r;
     }
     if (num == 40) {
         # uptime_ms() — monotonic milliseconds since boot, returned in rax (no

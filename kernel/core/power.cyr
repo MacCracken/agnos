@@ -135,10 +135,14 @@ fn power_quiesce_devices() {
     # It is opt-in because the shutdown pop is still the A4 sub-arc's only sink-side
     # instrument, and a silent unconditional teardown would remove it before A4 closes.
     #ifdef BURN_AUDIO_TEARDOWN
+    gpu_enter();                    # 1.58.2: the AZ index / data pair a #93 modeset op also drives
     gpu_hdmi_audio_disable();
+    gpu_leave();
     #endif
     hda_quiesce_all();
+    gpu_enter();                    # 1.58.2: never while another CPU's GPU call is between ring write and completion
     gpu_quiesce();
+    gpu_leave();
     r8169_quiesce();
     power_storage_quiesce();
     xhci_stop();

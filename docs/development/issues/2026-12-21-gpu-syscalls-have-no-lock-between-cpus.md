@@ -1,6 +1,11 @@
 # 2026-12-21 — GPU system calls have no lock between CPUs, so two programs can interleave one command ring
 
-**Status:** 🔴 OPEN. Found by reading, in the 1.58.0 hardening sweep. Not observed, and it cannot be on QEMU, which has no GPU this kernel drives.
+**Status:** 🟡 FIXED in agnos **1.58.2** (2026-12-21, the operator's ruling the same day), **open until the iron run confirms it.** One lock, `gpu_lock`, held by every
+GPU system call from its first ring write to its completion check, by `shm_write`#72 / `shm_read`#73 on a GPU buffer, and by the scanout hand-back of a death; a death in
+the timer interrupt and the console's pan only try it and leave their work owed to the holder ([`gpu-lock.md`](../../architecture/gpu-lock.md)). All three asks are met.
+QEMU still drives no GPU: `gpu-lock-smoke.sh` checks the lock itself on a `GPU_LOCK_SELFTEST` build (no two holders, shootdowns answered, owed hand-backs), and three
+mutants fail it. The ring itself is checked by **`gplk iron`** (`tests/gpulock`) on the desktop machine — the check below — on 1.58.1 and on 1.58.2.
+Found by reading, in the 1.58.0 hardening sweep.
 **Checked against:** agnos 1.58.0. `gpu_dispatch`#82 to `gpu_recover_op`#94, `kernel/core/gpu.cyr` and the arms in `kernel/core/syscall.cyr`.
 **Severity:** medium on real hardware with two or more CPUs. Wrong pixels, or a dispatch that times out. The damage stays in the GPU's own memory window.
 

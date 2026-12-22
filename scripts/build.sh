@@ -439,6 +439,10 @@ else
         # ⚠ VALIDATE BEFORE TRUSTING: run at -smp 1 (which passes) and confirm every page reports
         # MATCH. A probe that reports MISMATCH on a healthy boot is broken and its -smp 4 output
         # means nothing. Build: ELF_PDE_PROBE=1 sh scripts/build.sh ; read with run /bin/klug.
+        # GPU_LOCK_SELFTEST=1 — 1.58.2: gpu_lock (gpu.cyr § THE GPU LOCK) checks itself — no two holders, a 200 us hold, a TLB
+        # shootdown from inside every 16th hold, a scanout owner faked where there is no display — and #94's arm 'LKRE'
+        # prints the counters. scripts/smoke/gpu-lock-smoke.sh with tests/gpulock.
+        [ -n "$GPU_LOCK_SELFTEST" ]  && echo '#define GPU_LOCK_SELFTEST'
         [ -n "$TLB_SHOOT_PROBE" ]    && echo '#define TLB_SHOOT_PROBE'
         [ -n "$ELF_PDE_PROBE" ]      && echo '#define ELF_PDE_PROBE'
         # ⛔ AETHERSAFHA_SETU_SELFTEST removed 2026-08-03 — the hook assigned net_ip = 0x7F000001 in the

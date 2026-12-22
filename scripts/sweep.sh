@@ -863,6 +863,8 @@ run_gate "1.58.0 ring-3 hardening: output buffers in read-only pages, malformed 
 run_gate "1.58.0 event / IPC / fd-table syscalls against bad arguments and races: shm create + free under a writer, CH_MINT, CH_CLOSE by a terminal's program, close#6 of a channel, one-shot + far timerfd, fork's code read-only (ring 3; -smp 1 + 4)" "" "evt-hard-smoke.sh"
 run_gate "1.58.0 AO_APPEND on ext2, ZFS, FAT and exFAT: the end of the file inside the write, two fds and two processes; what each access mode refuses (1.58.1) (ring 3 + e2fsck / fsck; -smp 1 + 4)" "" "append-smoke.sh"
 run_gate "1.58.1 FAT / exFAT files in place: an open keeps the file, read-write, seek, 64 MiB beside ext2, fragmentation, a full volume, removal and rename under an fd; every disk write as the last one (FAT16 / FAT32 / exFAT; -smp 1 + 4)" "" "fat-rw-smoke.sh"
+# 1.58.2 — the GPU lock. The smoke builds its own GPU_LOCK_SELFTEST kernel (QEMU drives no GPU: the build checks the lock itself).
+run_gate "1.58.2 the GPU lock: one holder (overlap 0), contended, TLB shootdowns answered while spinning, scanout hand-backs owed by timer-interrupt deaths that found it busy (GPU_LOCK_SELFTEST; -smp 1 + 4)" "" "gpu-lock-smoke.sh"
 run_gate "1.58.0 a disk that lies: volumes longer than their partition, a root past the end, impossible group geometry, stale journal transactions" "" "fs-hostile-smoke.sh"
 run_gate "1.58.0 hostile devices and tables: EP0/bulk STALL, ring wrap, stolen completion, LBA past 2^32, rollover, Babble, late HDA verb, 4Kn, wild XSDT (-smp 1 + 4); empty reader first, NVMe 512+8 / 64K LBA, virtio-blk behind a root port" "" "dev-hostile-smoke.sh"
 run_gate "1.58.0 DNS stub: parse, cache, only the server's answer to our question" "DNS_SELFTEST=1" "dns-smoke.sh"

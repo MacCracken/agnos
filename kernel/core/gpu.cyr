@@ -11295,7 +11295,20 @@ var gpu_pan_mc    = 0;   # MC side — what the HUBP fetches
 # ⛔ Does NOT wait for vblank. A scroll happens per console line and a 60 Hz wait would throttle the console
 # to 60 lines/s — far slower than the software scroll it replaces. Tearing on a text console is a partially
 # updated line for one frame; the trade is deliberate.
+# ⭐ 1.58.2 — THE CONSOLE'S FORM (fb_console.cyr fb_scroll_up, under console_lock). It may only TRY gpu_lock: a GPU holder
+# kprints, so a spin here would close a console_lock / gpu_lock cycle. The pan is published first (gpu_pan_owed) and the
+# offset is read again when it is committed, so a scroll that meets a busy GPU is committed by the holder's gpu_leave with
+# the newest offset — never a stale one, and never over an app that took the screen meanwhile (gpu_pan_commit_locked).
 fn gpu_pan_commit(off) {
+    if (gpu_pan_armed != 1) { return 0; }
+    gpu_pan_owed = 1;                               # publish BEFORE the try (gpu_leave looks after its release)
+    if (gpu_spin_trylock() != 0) { return 0; }
+    gpu_lk_took();
+    gpu_leave();                                    # commits fb_pan_bytes_get() through gpu_owed_run, then releases
+    return 1;
+}
+# Under gpu_lock: the register write itself. `off` is the console's pan offset in bytes.
+fn gpu_pan_commit_locked(off) {
     if (gpu_pan_armed != 1) { return 0; }
     if (gpu_display_pipe < 0) { return 0; }
     # ⛔⛔ NEVER STEAL THE SCANOUT FROM A FULL-SCREEN APP. fb_scroll_up calls this on EVERY console scroll,
@@ -11358,7 +11371,7 @@ fn gpu_pan_arm() {
     gpu_pan_armed = 1;
     # Flip scanout to the pan buffer at offset 0, then move the console's paint base to match. Order
     # matters: the buffer already holds the seeded image, so the flip is invisible.
-    gpu_pan_commit(0);
+    gpu_pan_commit_locked(0);                        # gpu_pan_arm runs under gpu_lock (#93's mdo_pan)
     gpu_display_wait_vblank(gpu_display_pipe);
     fb_set_scanout_base(gpu_pan_phys);
     fb_pan_arm(vis * (GPU_FB_PAN_HEIGHT_MUL - 1));   # slack bytes = the rows beyond the visible screenful
@@ -11404,7 +11417,7 @@ fn gpu_blit_target(fb_direct) {
 # takes it at the next blank (tear-free, and vsync-paces the caller) → the other buffer becomes the render
 # target. Records the owning pid so exit() can hand the screen back.
 fn gpu_blit_present(pid) {
-    if (gpu_bb_armed != 1) { return 0; }
+    if (gpu_bb_armed != 1) { return gpu_lk_fake_owner(pid); }   # 0 (GPU_LOCK_SELFTEST: names the caller the owner)
     var tgt = gpu_bb_a_mc;
     if (gpu_bb_back != 0) { tgt = gpu_bb_b_mc; }
     var slo = GPU_R_HUBP_SURF_ADDR    + gpu_display_pipe * GPU_DCN_HUBP_STRIDE;
@@ -11488,7 +11501,7 @@ fn gpu_fill_sys(color, y0, h) {
 # nothing is scanning.
 fn gpu_display_restore_console() {
     if (gpu_scanout_pid < 0) { return 0; }     # console already owns it
-    if (gpu_display_ok != 1) { return 0; }
+    if (gpu_display_ok != 1) { return gpu_lk_fake_restore(); }   # 0 (GPU_LOCK_SELFTEST: hands a faked owner back)
     if (gpu_display_pipe < 0) { return 0; }
     if (gpu_display_surf == 0) { return 0; }
     # ⛔ 1.56.36: RESTORE TO WHERE THE CONSOLE ACTUALLY PAINTS, which is not always gpu_display_surf.
@@ -11502,7 +11515,7 @@ fn gpu_display_restore_console() {
         # this is the one caller that must get through — releasing ownership after the commit would make
         # the restore itself a no-op and leave the console painting somewhere nothing scans.
         gpu_scanout_pid = 0 - 1;
-        gpu_pan_commit(fb_pan_bytes_get());
+        gpu_pan_commit_locked(fb_pan_bytes_get());
         gpu_display_wait_vblank(gpu_display_pipe);
         gpu_bb_back = 0;
         return 1;
@@ -13444,6 +13457,10 @@ fn gpu_quiesce() {
     gpu_reg32_write(GPU_BASE_GC_0, GPU_R_CP_ME_CNTL, me | GPU_CP_GFX_HALT_MASK);
 
     kprintln("gpu: compute engines halted", 27);
+    # ⭐ 1.58.2 (review): NO GPU CALL AFTER THIS. The quiesce runs under gpu_lock (power.cyr); once it lets go, another CPU's
+    # call would ring the halted engines, wait out its 100 ms watchdog and spill the log to a disk that may be stopped
+    # already. Every GPU call refuses on gpu_present == 0 first, and shared-buffer copies stop taking the lock.
+    gpu_present = 0;
     return 1;
 }
 
@@ -13824,12 +13841,170 @@ fn gpu_az_dump_ord(ir, dr, ordinal, label) {
 }
 #endif
 
+# ════════════════════════════════════════ 1.58.2 — THE GPU LOCK ════════════════════════════════════════
+# docs/architecture/gpu-lock.md. Issue 2026-12-21-gpu-syscalls-have-no-lock-between-cpus: a system call runs IF=0, so
+# nothing on ITS CPU comes between two ring writes, but another CPU did — the compositor and a client each read
+# gpu_ring_wptr, wrote their packets over each other and rang the doorbell; the fixed arena slots (done markers, shader
+# blobs), the GRBM select register, gpu_batch_active and the back-buffer flip had the same problem. Now every user of that
+# machine-wide state holds gpu_lock (smp.cyr) from its first write to its completion check, through these two functions.
+# Prior art: radeon's ring_lock (held from ring alloc to commit), DRI1's one hardware lock per device, amdgpu's srbm_mutex
+# for the GRBM select; agnos holds it through the completion wait too, because the next call reuses the same slots.
+#
+# ⚠ WORK THAT CANNOT WAIT FOR THE LOCK IS OWED, NOT DROPPED. Two callers may only TRY it: a death from the timer interrupt
+# (gpu_release_pid_isr) and the console's pan commit (gpu_pan_commit, under console_lock — a GPU holder kprints, so a
+# spin there would close a cycle). Each PUBLISHES its work first (gpu_owed_pid / gpu_pan_owed), then tries. gpu_enter runs
+# owed work as soon as it holds the lock, gpu_leave runs it before AND after its release: a try that failed did so while
+# somebody held the lock, and that holder's release comes after the failed try, so its look after the release sees the work.
+# (x86: the publish is ordered before the try's xchg, the release's xchg before the look — neither side can miss both.)
+# Running owed work at gpu_enter also means a recycled pid cannot present before its predecessor's hand-back has run.
+var gpu_owed_pid = 0 - 1;    # a timer-interrupt death that found the lock busy: its scanout hand-back
+var gpu_pan_owed = 0;        # a console scroll that found the lock busy: re-commit the pan offset
+
+# Under gpu_lock. The hand-back an interrupt could not run, and the pan a scroll could not commit. Never kprints and never
+# takes fs_lock: it may run under console_lock (gpu_pan_commit's won try) or in the timer interrupt (gpu_release_pid_isr).
+fn gpu_owed_run() {
+    var op = gpu_owed_pid;
+    if (op >= 0) {
+        gpu_owed_pid = 0 - 1;
+        if (gpu_scanout_pid == op) {
+            gpu_display_restore_console();
+            klug_spill_owed = 1;                    # the disk spill runs at the next syscall exit (klug.cyr)
+        }
+    }
+    if (gpu_pan_owed != 0) {
+        gpu_pan_owed = 0;
+        gpu_pan_commit_locked(fb_pan_bytes_get());
+    }
+    return 0;
+}
+fn gpu_owed_pending() {
+    if (gpu_owed_pid >= 0) { return 1; }
+    if (gpu_pan_owed != 0) { return 1; }
+    return 0;
+}
+# Take the GPU. Holding no other spinlock (the lock banner in smp.cyr); a syscall may hold its process lock.
+fn gpu_enter() {
+    gpu_lk_acquire();
+    gpu_lk_took();
+    gpu_lk_hold();
+    gpu_owed_run();
+    return 0;
+}
+# Give it back, and run whatever a try published while it was held (see the banner).
+fn gpu_leave() {
+    gpu_owed_run();
+    gpu_lk_giving();
+    gpu_spin_unlock();
+    while (gpu_owed_pending() == 1) {
+        if (gpu_spin_trylock() != 0) { return 0; }   # held again: that holder's gpu_leave runs it
+        gpu_lk_took();
+        gpu_owed_run();
+        gpu_lk_giving();
+        gpu_spin_unlock();
+    }
+    return 0;
+}
+
+# The GPU_LOCK_SELFTEST hooks (scripts/smoke/gpu-lock-smoke.sh, tests/gpulock). QEMU drives no GPU, so the build checks the
+# lock itself: no two holders at once (overlap), a hold long enough that the other CPUs contend, a TLB shootdown sent from
+# inside the hold every 16th entry (the spinners must answer it: tlb_shoot_timeouts stays 0), and a scanout owner faked
+# where there is no display, so a death from the timer interrupt meets a busy lock and leaves its hand-back owed.
+# Production builds get the empty forms below.
+#ifdef GPU_LOCK_SELFTEST
+var gpu_lk_inside = 0;
+var gpu_lk_enters = 0;
+var gpu_lk_contended = 0;
+var gpu_lk_overlap = 0;
+var gpu_lk_shoots = 0;
+var gpu_lk_isr_busy = 0;
+var gpu_lk_isr_won = 0;
+var gpu_lk_restores = 0;
+var GPU_LK_HOLD_US = 200;
+var GPU_LK_REPORT_ARM = 0x4C4B5245;     # 'LKRE': gpu_recover_op#94 with this arm prints the counters
+fn gpu_lk_acquire() {
+    var lc = 0;
+    if (gpu_spin_trylock() != 0) {
+        lc = 1;
+        gpu_spin_lock();
+    }
+    gpu_lk_contended = gpu_lk_contended + lc;       # counted under the lock: no increment is lost
+    return 0;
+}
+# Every acquisition, the tries included: a second holder shows as an overlap.
+fn gpu_lk_took() {
+    if (gpu_lk_inside != 0) { gpu_lk_overlap = gpu_lk_overlap + 1; }
+    gpu_lk_inside = 1;
+    return 0;
+}
+# gpu_enter's only (never in the timer interrupt or under console_lock): a hold the other CPUs contend, with a shootdown
+# inside it every 16th time.
+fn gpu_lk_hold() {
+    gpu_lk_enters = gpu_lk_enters + 1;
+    if ((gpu_lk_enters & 15) == 0) {
+        tlb_shootdown_all();                        # every other CPU must answer while some of them spin on gpu_lock
+        gpu_lk_shoots = gpu_lk_shoots + 1;
+    }
+    gpu_udelay(GPU_LK_HOLD_US);
+    return 0;
+}
+fn gpu_lk_giving() { gpu_lk_inside = 0; return 0; }
+# A scanout owner where there is no display: gpu_blit_present's refusal names the caller the owner, and
+# gpu_display_restore_console's hands it back, so the death paths have something to release.
+fn gpu_lk_fake_owner(pid) { gpu_scanout_pid = pid; return 0; }
+fn gpu_lk_fake_restore() {
+    if (gpu_scanout_pid < 0) { return 0; }
+    gpu_scanout_pid = 0 - 1;
+    gpu_lk_restores = gpu_lk_restores + 1;
+    return 1;
+}
+fn gpu_lk_report(arm) {
+    if (arm != GPU_LK_REPORT_ARM) { return 0; }
+    kprint("gpu-lock: enters=", 17); kprint_num(gpu_lk_enters);
+    kprint(" contended=", 11); kprint_num(gpu_lk_contended);
+    kprint(" overlap=", 9); kprint_num(gpu_lk_overlap);
+    kprint(" shoots=", 8); kprint_num(gpu_lk_shoots);
+    kprint(" tlb_timeouts=", 14); kprint_num(tlb_shoot_timeouts);
+    kprint(" isr_busy=", 10); kprint_num(gpu_lk_isr_busy);
+    kprint(" isr_won=", 9); kprint_num(gpu_lk_isr_won);
+    kprint(" restores=", 10); kprint_num(gpu_lk_restores);
+    kprint(" owner=", 7); kprint_num(gpu_scanout_pid);
+    kprint(" shm_deferred=", 14); kprint_num(shm_thaw_released);
+    kprintln("", 0);
+    return 1;
+}
+fn gpu_lk_isr_note(won) {
+    if (won == 1) { gpu_lk_isr_won = gpu_lk_isr_won + 1; } else { gpu_lk_isr_busy = gpu_lk_isr_busy + 1; }
+    return 0;
+}
+#else
+fn gpu_lk_acquire() { gpu_spin_lock(); return 0; }
+fn gpu_lk_took() { return 0; }
+fn gpu_lk_hold() { return 0; }
+fn gpu_lk_giving() { return 0; }
+fn gpu_lk_fake_owner(pid) { return 0; }
+fn gpu_lk_fake_restore() { return 0; }
+fn gpu_lk_report(arm) { return 0; }
+fn gpu_lk_isr_note(won) { return 0; }
+#endif
+
 # gpu_release_pid — the display half of the per-pid release chain (cf. flock_release_pid / snd_release_pid):
 # if this process owned the scanout, hand the screen back to the console as it exits. A process that never
 # presented is a no-op, and a long-running compositor simply never exits — so it keeps the screen.
+# ⭐ 1.58.2: under gpu_lock, and the ownership test is repeated there. The look before it needs no lock: the dying process
+# has no thread left in the kernel (the last thread out runs this chain, docs/architecture/threads.md), so nothing can make
+# it the owner now, and a present by anyone else makes the answer "not the owner" either way.
 fn gpu_release_pid(pid) {
     if (gpu_scanout_pid != pid) { return 0; }
-    var r = gpu_display_restore_console();
+    var r = 0;
+    var owned = 0;
+    gpu_enter();
+    if (gpu_scanout_pid == pid) {
+        owned = 1;
+        r = gpu_display_restore_console();
+    }
+    gpu_leave();
+    if (owned == 0) { return 0; }
+    # ⛔ The spill runs AFTER gpu_leave: it takes fs_lock (klug.cyr), which a GPU holder may take but must not need here.
     # ⛔⛔ AND SPILL THE LOG, BECAUSE THIS PROCESS'S OUTPUT WAS NEVER VISIBLE. A full-screen app owns the
     # panel, so every `println` it made — and every kernel line printed while it ran — landed on a console
     # UNDERNEATH its frames. Nothing read them and nothing wrote them anywhere: `klug_spill()` is called
@@ -13853,9 +14028,16 @@ fn gpu_release_pid(pid) {
 # Ownership is dropped AT ONCE (bounded vblank waits, as the fault path already does) so it can never leak to a recycled
 # pid; the disk spill and its kprint are DEFERRED to the next B1 of any process (klug_spill_owed, klug.cyr) — an ext2
 # write and a console print have no business in an interrupt body.
+# ⭐ 1.58.2: an interrupt may not spin on gpu_lock — the holder can be in a 100 ms completion wait on another CPU. It
+# publishes the hand-back (gpu_owed_pid) and TRIES: won, it runs it here through gpu_leave; lost, the holder runs it at its
+# gpu_leave, before any later gpu_enter can present (gpu_lock's banner above). Either way the screen goes back before a
+# recycled pid can take it. Returns 1 when the hand-back ran here, 0 when it is owed or there was none.
 fn gpu_release_pid_isr(pid) {
     if (gpu_scanout_pid != pid) { return 0; }
-    var ri_r = gpu_display_restore_console();
-    klug_spill_owed = 1;
-    return ri_r;
+    gpu_owed_pid = pid;                             # publish BEFORE the try (the holder looks after its release)
+    if (gpu_spin_trylock() != 0) { gpu_lk_isr_note(0); return 0; }
+    gpu_lk_isr_note(1);
+    gpu_lk_took();
+    gpu_leave();                                    # runs the hand-back just published (unless a holder before us did)
+    return 1;
 }

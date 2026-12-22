@@ -1,0 +1,448 @@
+# gplk — the RING-3 half of agnos 1.58.2's GPU lock (kernel/core/gpu.cyr § THE GPU LOCK, docs/architecture/gpu-lock.md).
+#
+# Issue: 2026-12-21-gpu-syscalls-have-no-lock-between-cpus. Seeded as /bin/agnsh AND /bin/gplk by
+# scripts/smoke/gpu-lock-smoke.sh, which boots a GPU_LOCK_SELFTEST kernel at -smp 1 and -smp 4. QEMU drives no GPU, so every
+# GPU call there returns early — but inside the lock, and that build checks the lock itself: no two holders, each hold 200 us,
+# a TLB shootdown sent from inside every 16th hold, and a scanout owner faked where there is no display. Raw
+# syscall(N, a1, a2, a3, a4) with explicit zeros. A pass prints GPLK-<PHASE>-OK, a failure GPLK-FAIL-<PHASE> v=...; the
+# driver ends GPLK-DONE pass=P fail=F and exits 0.
+#
+#   CALLS    each GPU call once (blit#39 deferred, #82-#94, and shm_write#72 / shm_read#73 on a #71 buffer): every one returns
+#   RACE     three hammers, every GPU call 150 times each, all at once
+#   OWNERS   while two hammers run until told to stop: 12 scanout owners killed while they spin in ring 3 (the timer
+#            interrupt's death, which may only TRY the lock and leaves the hand-back owed when it is busy) and 6 that exit
+#            (the death that waits for the lock)
+#   CHURN    two processes create, write, check and free #71 buffers beside two hammers, whose GPU calls freeze the buffer
+#            table: every value reads back, and afterwards all 16 slots can be created again (frees during a call are deferred)
+#   REPORT   #94 with the arm 'LKRE': a GPU_LOCK_SELFTEST kernel prints `gpu-lock: enters=... overlap=... owner=...`
+#
+# `gplk iron [seconds]` (or the driver, where gpu_caps#89 says a GPU, its back buffer and its carveout are there): the issue's
+# own check for the desktop machine. Two painters, each filling its own 64 x 64 rectangle in its own colour with
+# gpu_fill_rect#88 and reading it back with gpu_readback_shm#90 into its own #86 buffer, for 5 s: every pixel read back must
+# be its own colour, and no call may fail. Without the lock the two programs' packets interleave in the one command ring.
+# It never presents, so run it from agnsh with no compositor. GPLK-IRON-OK / GPLK-FAIL-IRON.
+
+# Module-scope `var X[N]` is N u64 = 8N BYTES.
+var g_lb[32];
+var G_LN = 0;
+var G_PASS = 0;
+var G_FAIL = 0;
+var g_line[64];         # 512 B: #43 command lines
+var g_caps[8];          # 64 B: gpu_caps#89
+var g_px[8];            # 64 B: an 8 x 2 block of pixels for blit#39 (only 8 x 1 is read)
+var g_desc[8];          # 64 B: one #92 / #93 record, all zero
+var g_sb[8];            # 64 B: shm scratch
+var g_fds[2];
+var g_pids[8];
+var g_rb[2048];         # 16 KiB: one 64 x 64 rectangle read back
+
+fn g_flush() { if (G_LN > 0) { syscall(1, 1, &g_lb, G_LN, 0); } G_LN = 0; return 0; }
+fn g_putc(ch) {
+    if (G_LN >= 250) { g_flush(); }
+    store8(&g_lb + G_LN, ch);
+    G_LN = G_LN + 1;
+    if (ch == 10) { g_flush(); }
+    return 0;
+}
+fn g_out(s) { var i = 0; while (load8(s + i) != 0) { g_putc(load8(s + i)); i = i + 1; } return 0; }
+fn g_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { g_putc(45); n = 0 - n; }
+    if (n == 0) { g_putc(48); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; g_putc(load8(&b + i)); }
+    return 0;
+}
+fn g_kv(k, v) { g_out(" "); g_out(k); g_out("="); g_num(v); return 0; }
+fn g_len(s) { var n = 0; while (load8(s + n) != 0) { n = n + 1; } return n; }
+fn g_eq(a, b) {
+    if (a == 0) { return 0; }
+    var i = 0;
+    while (1) {
+        var ca = load8(a + i);
+        if (ca != load8(b + i)) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn g_atoi(s) {
+    var v = 0;
+    var i = 0;
+    if (s == 0) { return 0; }
+    while (load8(s + i) >= 48) {
+        if (load8(s + i) > 57) { break; }
+        v = v * 10 + (load8(s + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+fn g_check(cond, name, v) {
+    if (cond != 0) { g_out("GPLK-"); g_out(name); g_out("-OK"); G_PASS = G_PASS + 1; }
+    else { g_out("GPLK-FAIL-"); g_out(name); G_FAIL = G_FAIL + 1; }
+    g_kv("v", v);
+    g_out("\n");
+    return 0;
+}
+fn g_us() { return syscall(95, 0, 0, 0, 0); }
+fn g_wait(pid) { return syscall(4, 0x100 | pid, 0, 0, 0); }      # waitpid#4 WAIT_BLOCK
+fn g_cat(off, s) { var l = g_len(s); var i = 0; while (i < l) { store8(&g_line + off + i, load8(s + i)); i = i + 1; } return off + l; }
+fn g_catnum(off, n) {
+    var b[24];
+    var i = 0;
+    if (n == 0) { store8(&g_line + off, 48); return off + 1; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; store8(&g_line + off, load8(&b + i)); off = off + 1; }
+    return off;
+}
+# "/bin/gplk <role> <a> <b> <c> <d>" (the line form: the child inherits every fd).
+fn g_spawn(role, a, b, c, d) {
+    var o = g_cat(0, "/bin/gplk ");
+    o = g_cat(o, role);
+    store8(&g_line + o, 32); o = g_catnum(o + 1, a);
+    store8(&g_line + o, 32); o = g_catnum(o + 1, b);
+    store8(&g_line + o, 32); o = g_catnum(o + 1, c);
+    store8(&g_line + o, 32); o = g_catnum(o + 1, d);
+    store8(&g_line + o, 0);
+    return syscall(43, &g_line, o, 0, 0);
+}
+
+# Every GPU call once, with arguments that cannot draw on a real screen's console: blit#39 is deferred (bit 40, no present),
+# #84 is NOT here (a caller of it owns the scanout). Returns the number of calls made.
+fn g_all_calls(shm) {
+    var wh = (8 << 16) | 8;
+    syscall(39, &g_px, 8, 1, 0x10000000000);
+    syscall(82, 0, 0, 0, 0);
+    syscall(83, 0, 0, 0, 0);
+    syscall(85, 0x102030, 0, 0, 0);
+    syscall(87, 1, wh, 0, 0);
+    syscall(88, 0x203040, wh, 0, 0);
+    syscall(89, &g_caps, 64, 0, 0);
+    syscall(90, 1, wh, 0, 0);
+    syscall(91, 0, wh, 16, 0);
+    syscall(92, &g_desc, 64, 0, 0);
+    syscall(93, &g_desc, 0, 0, 0);
+    syscall(94, 0, 0, 0, 0);
+    var n = 12;
+    if (shm > 0) {
+        syscall(72, shm, &g_sb, 8, 0);
+        syscall(73, shm, &g_sb, 8, 0);
+        n = n + 2;
+    }
+    return n;
+}
+
+# hammer <rounds> <stop shm id>: every GPU call, `rounds` times — or, with rounds 0, until the first u64 of the stop buffer
+# is non-zero. Exit 0.
+fn role_hammer(rounds, stop) {
+    var shm = syscall(71, 4096, 0, 0, 0);
+    var i = 0;
+    var t0 = g_us();
+    while (1) {
+        if (rounds > 0) { if (i >= rounds) { break; } }
+        else {
+            store64(&g_sb, 0);
+            syscall(73, stop, &g_sb, 8, 0);
+            if (load64(&g_sb) != 0) { break; }
+            if (g_us() - t0 > 60000000) { break; }       # never forever
+        }
+        g_all_calls(shm);
+        i = i + 1;
+    }
+    if (shm > 0) { syscall(74, shm, 0, 0, 0); }
+    return 0;
+}
+# churn <rounds>: create a #71 buffer, write a value, read it back, free it — `rounds` times, while hammers' GPU calls freeze the
+# buffer table. Exit = the number of creates refused plus values read back wrong (capped at 255).
+fn role_churn(rounds) {
+    var bad = 0;
+    var i = 0;
+    var v[8];
+    while (i < rounds) {
+        var id = syscall(71, 4096, 0, 0, 0);
+        if (id <= 0) { bad = bad + 1; }
+        else {
+            store64(&v, 0x5A5A0000 + i);
+            if (syscall(72, id, &v, 8, 0) != 0) { bad = bad + 1; }
+            store64(&v, 0);
+            if (syscall(73, id, &v, 8, 0) != 0) { bad = bad + 1; }
+            if (load64(&v) != 0x5A5A0000 + i) { bad = bad + 1; }
+            if (syscall(74, id, 0, 0, 0) != 0) { bad = bad + 1; }
+        }
+        i = i + 1;
+    }
+    if (bad > 255) { bad = 255; }
+    return bad;
+}
+# owner <wfd> <mode>: present (#84: the caller owns the scanout — on a GPU_LOCK_SELFTEST kernel with no display, a faked
+# ownership), tell the driver, then mode 0: spin in ring 3 until killed (15 s at most); mode 1: exit.
+fn role_owner(wfd, mode) {
+    syscall(84, 0, 0, 0, 0);
+    var b[1];
+    store8(&b, 80);
+    syscall(1, wfd, &b, 1, 0);
+    if (mode == 1) { return 0; }
+    # ⚠ No system call for 2^28 rounds at a time (a second or more): a kill must meet this process in ring 3 at a tick, the
+    # death that runs in the timer interrupt. A clock read every millisecond let every kill land at that call's exit instead.
+    var t0 = g_us();
+    var k = 0;
+    while (1) {
+        k = k + 1;
+        if ((k & 0xFFFFFFF) == 0) { if (g_us() - t0 > 15000000) { return 7; } }
+    }
+    return 7;
+}
+
+# paint <colour> <x> <y> <ms>: the iron check, one painter. Exit 0 when every pixel read back was its colour and every call
+# answered 0.
+fn role_paint(colour, x, y, ms) {
+    var wh = (64 << 16) | 64;
+    var xy = (y << 16) | x;
+    var id = syscall(86, 16384, 0, 0, 0);
+    if (id <= 0) { g_out("GPLK-PAINT no #86 buffer\n"); return 2; }
+    var rounds = 0;
+    var wrong = 0;
+    var errs = 0;
+    var t0 = g_us();
+    while (g_us() - t0 < ms * 1000) {
+        if (syscall(88, colour, wh, xy, 0) != 0) { errs = errs + 1; }
+        if (syscall(90, id, wh, xy, 0) != 0) { errs = errs + 1; }
+        if (syscall(73, id, &g_rb, 16384, 0) != 0) { errs = errs + 1; }
+        var p = 0;
+        while (p < 4096) {
+            if ((load32(&g_rb + p * 4) & 0xFFFFFF) != (colour & 0xFFFFFF)) { wrong = wrong + 1; }
+            p = p + 1;
+        }
+        rounds = rounds + 1;
+    }
+    syscall(74, id, 0, 0, 0);
+    g_out("GPLK-PAINT"); g_kv("colour", colour); g_kv("rounds", rounds); g_kv("wrong_px", wrong); g_kv("errors", errs); g_out("\n");
+    if (wrong != 0) { return 1; }
+    if (errs != 0) { return 1; }
+    return 0;
+}
+
+fn t_calls() {
+    var shm = syscall(71, 4096, 0, 0, 0);
+    var n = g_all_calls(shm);
+    syscall(84, 0, 0, 0, 0);                              # the driver presents once: it owns the scanout until OWNERS
+    n = n + 1;
+    if (shm > 0) { syscall(74, shm, 0, 0, 0); }
+    g_check(n == 15, "CALLS", n);
+    return 0;
+}
+fn t_race() {
+    var t0 = g_us();
+    var i = 0;
+    while (i < 3) { store64(&g_pids + i * 8, g_spawn("hammer", 150, 0, 0, 0)); i = i + 1; }
+    var bad = 0;
+    i = 0;
+    while (i < 3) {
+        var p = load64(&g_pids + i * 8);
+        if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
+        i = i + 1;
+    }
+    g_out("GPLK-RACE"); g_kv("us", g_us() - t0); g_out("\n");
+    g_check(bad == 0, "RACE", bad);
+    return 0;
+}
+var g_pl[128];          # 1 KiB: proclist#99, 16 records of 64 bytes
+var g_si[16];           # 128 B: sysinfo#35
+# #99's state of `pid` (+8: 1 ready, 2 running, 6 blocked ...), or -1.
+fn g_state(pid) {
+    var n = syscall(99, &g_pl, 16, 0, 0);
+    var i = 0;
+    while (i < n) {
+        if (load64(&g_pl + i * 64) == pid) { return load64(&g_pl + i * 64 + 8); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn g_ncpu() { if (syscall(35, &g_si, 128, 0, 0) != 0) { return 1; } return load64(&g_si + 32); }
+fn t_owners() {
+    var ncpu = g_ncpu();
+    var on_cpu = 0;
+    var stop = syscall(71, 4096, 0, 0, 0);
+    store64(&g_sb, 0);
+    syscall(72, stop, &g_sb, 8, 0);
+    # TWO hammers, not three: a CPU spinning on the GPU lock does so at IF=0 and takes no tick, so three would hold three of
+    # four CPUs and leave the driver and the owner one to share — the owner could never be RUNNING when it is killed.
+    var nh = 2;
+    var i = 0;
+    while (i < nh) { store64(&g_pids + i * 8, g_spawn("hammer", 0, stop, 0, 0)); i = i + 1; }
+    var kills = 0;
+    var exits = 0;
+    var bad = 0;
+    var r = 0;
+    while (r < 18) {
+        var mode = 0;
+        if (r >= 12) { mode = 1; }
+        if (syscall(25, &g_fds, 0, 0, 0) != 0) { bad = bad + 1; break; }
+        var rfd = load64(&g_fds);
+        var wfd = load64(&g_fds + 8);
+        var op = g_spawn("owner", wfd, mode, 0, 0);
+        if (op < 0) { bad = bad + 1; }
+        else {
+            var b[1];
+            if (syscall(5, rfd, &b, 1, 0) != 1) { bad = bad + 1; }
+            if (mode == 0) {
+                # ⚠ Kill it while it RUNS: the pipe write handed this driver its CPU, and a kill of a process that is not
+                # on a CPU is run by the killer (via=claim), never by the timer interrupt this phase is about. On one CPU it
+                # cannot run while the driver does: there the claim is the only death.
+                if (ncpu > 1) {
+                    var t1 = g_us();
+                    while (g_state(op) != 2) {
+                        if (g_us() - t1 > 2000000) { break; }
+                        syscall(44, 0, 0, 0, 0);
+                    }
+                    if (g_state(op) == 2) { on_cpu = on_cpu + 1; }
+                }
+                if (syscall(16, op, 9, 0, 0) != 0) { bad = bad + 1; }
+                kills = kills + 1;
+            } else { exits = exits + 1; }
+            g_wait(op);
+        }
+        syscall(6, rfd, 0, 0, 0);
+        syscall(6, wfd, 0, 0, 0);
+        r = r + 1;
+    }
+    store64(&g_sb, 1);
+    syscall(72, stop, &g_sb, 8, 0);
+    i = 0;
+    while (i < nh) {
+        var p = load64(&g_pids + i * 8);
+        if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
+        i = i + 1;
+    }
+    syscall(74, stop, 0, 0, 0);
+    g_out("GPLK-OWNERS"); g_kv("kills", kills); g_kv("exits", exits); g_kv("killed_on_cpu", on_cpu); g_kv("ncpu", ncpu); g_out("\n");
+    g_check(bad == 0 && kills == 12 && exits == 6, "OWNERS", bad);
+    return 0;
+}
+var g_klog[4096];       # 32 KiB: the klug#36 tail
+# The kernel log's lifecycle kill lines (`lifecycle: #N kill pid=0x.. sig=0x9 via=<how>`): the smoke counts the interrupt
+# deaths among the owners' ends (via=tick) from these.
+fn t_klog() {
+    var n = syscall(36, &g_klog, 32767, 0, 0);
+    var i = 0;
+    var st = 0;
+    while (i < n) {
+        if (load8(&g_klog + i) == 10) {
+            if (i - st > 16) {
+                if (load8(&g_klog + st) == 108 && load8(&g_klog + st + 1) == 105 && load8(&g_klog + st + 11) == 35) {   # "li" ... "#"
+                    var j = st;
+                    g_out("GPLK-KLOG ");
+                    while (j < i) { g_putc(load8(&g_klog + j)); j = j + 1; }
+                    g_putc(10);
+                }
+            }
+            st = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+# CHURN: two churners beside two hammers, then every one of the 16 buffer slots must be creatable again — a slot freed during a
+# GPU call that was never given back would be missing.
+fn t_churn() {
+    var stop = syscall(71, 4096, 0, 0, 0);
+    store64(&g_sb, 0);
+    syscall(72, stop, &g_sb, 8, 0);
+    store64(&g_pids, g_spawn("hammer", 0, stop, 0, 0));
+    store64(&g_pids + 8, g_spawn("hammer", 0, stop, 0, 0));
+    store64(&g_pids + 16, g_spawn("churn", 400, 0, 0, 0));
+    store64(&g_pids + 24, g_spawn("churn", 400, 0, 0, 0));
+    var bad = 0;
+    var cr = 0;
+    var p = load64(&g_pids + 16);
+    if (p < 0) { bad = bad + 1; } else { cr = g_wait(p); if (cr != 0) { bad = bad + 1; } }
+    p = load64(&g_pids + 24);
+    if (p < 0) { bad = bad + 1; } else { cr = g_wait(p); if (cr != 0) { bad = bad + 1; } }
+    store64(&g_sb, 1);
+    syscall(72, stop, &g_sb, 8, 0);
+    var i = 0;
+    while (i < 2) {
+        p = load64(&g_pids + i * 8);
+        if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
+        i = i + 1;
+    }
+    syscall(74, stop, 0, 0, 0);
+    var got = 0;
+    var ids[128];                                       # 16 ids x 8 bytes (a function-local [N] is N bytes)
+    i = 0;
+    while (i < 16) {
+        var id = syscall(71, 4096, 0, 0, 0);
+        store64(&ids + i * 8, id);
+        if (id > 0) { got = got + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 16) { if (load64(&ids + i * 8) > 0) { syscall(74, load64(&ids + i * 8), 0, 0, 0); } i = i + 1; }
+    g_out("GPLK-CHURN"); g_kv("slots_after", got); g_out("\n");
+    g_check(bad == 0 && got == 16, "CHURN", bad * 100 + got);
+    return 0;
+}
+fn t_report() {
+    t_klog();
+    var r = syscall(94, 0x4C4B5245, 0, 0, 0);
+    g_check(r == 0, "REPORT", r);
+    return 0;
+}
+# 1 when gpu_caps#89 says there is a GPU (bit 0), its double buffer is armed (bit 1) and the carveout serves #86 (bit 2).
+fn g_have_gpu() {
+    store32(&g_caps, 0);
+    if (syscall(89, &g_caps, 64, 0, 0) != 0) { return 0; }
+    if ((load32(&g_caps) & 7) == 7) { return 1; }
+    return 0;
+}
+fn t_iron(secs) {
+    var w = load32(&g_caps + 8);
+    var h = load32(&g_caps + 12);
+    g_out("GPLK-IRON"); g_kv("bb_w", w); g_kv("bb_h", h); g_kv("secs", secs); g_out("\n");
+    if (w < 400 || h < 200) { g_check(0, "IRON", w); return 0; }
+    var a = g_spawn("paint", 0xFF0000, 100, 100, secs * 1000);
+    var b = g_spawn("paint", 0x00FF00, 300, 100, secs * 1000);
+    var ra = 0 - 1;
+    var rb = 0 - 1;
+    if (a >= 0) { ra = g_wait(a); }
+    if (b >= 0) { rb = g_wait(b); }
+    g_check(ra == 0 && rb == 0, "IRON", ra * 256 + rb);
+    return 0;
+}
+
+fn g_child(role) {
+    if (g_eq(role, "hammer") == 1) { return role_hammer(g_atoi(argv(2)), g_atoi(argv(3))); }
+    if (g_eq(role, "churn") == 1) { return role_churn(g_atoi(argv(2))); }
+    if (g_eq(role, "owner") == 1) { return role_owner(g_atoi(argv(2)), g_atoi(argv(3))); }
+    if (g_eq(role, "paint") == 1) { return role_paint(g_atoi(argv(2)), g_atoi(argv(3)), g_atoi(argv(4)), g_atoi(argv(5))); }
+    if (g_eq(role, "iron") == 1) {
+        var secs = 5;
+        if (argc() >= 3) { secs = g_atoi(argv(2)); }
+        if (g_have_gpu() == 0) { g_out("GPLK-IRON-SKIP no GPU, back buffer and carveout here\n"); return 0; }
+        t_iron(secs);
+        g_out("GPLK-DONE"); g_kv("pass", G_PASS); g_kv("fail", G_FAIL); g_out("\n");
+        return G_FAIL;
+    }
+    g_out("usage: gplk iron [seconds]\n");
+    return 2;
+}
+fn main(): i64 {
+    if (argc() >= 2) { return g_child(argv(1)); }
+    if (g_eq(argv(0), "/bin/agnsh") == 0) { return g_child("usage"); }
+    g_out("GPLK-ALIVE\n");
+    if (g_have_gpu() == 1) {
+        t_iron(5);
+    } else {
+        g_out("GPLK-IRON-SKIP no GPU, back buffer and carveout here\n");
+        t_calls();
+        t_race();
+        t_owners();
+        t_churn();
+        t_report();
+    }
+    g_out("GPLK-DONE"); g_kv("pass", G_PASS); g_kv("fail", G_FAIL); g_out("\n");
+    return 0;
+}
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();
