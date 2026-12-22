@@ -10,6 +10,13 @@ type: state
 >
 >
 >
+> ### Roadmap review (2026-12-21, after the 1.58.2 tag)
+>
+> ✅ **`development/roadmap.md`** rewritten: every row checked against the kernel source and the sibling repos, finished rows removed, the rest grouped by
+> subject (74 KB → 18 KB). Rows that had been finished without leaving: the `mmap` low-arena cursor (1.56.36), the user stack (1.56.46), epoll on accepted
+> connections and the readiness probe (1.57.17), the `VFS_CHAN` close leak and the 16-process cap (1.58.0). ✅ `state.md` and **`CLAUDE.md`** — pointers and
+> two outdated lines (waits that hold their CPU; a "Completed" section the roadmap does not have).
+>
 > ### 1.58.2 (2026-12-21) — the GPU lock
 >
 > ✅ **`CHANGELOG.md` [1.58.2]** — new. ✅ New **`architecture/gpu-lock.md`**; amended **overview** (the GPU section). ✅ **`development/agnos-userland-abi.md`** — rows #72 / #73 / #74 / #82.

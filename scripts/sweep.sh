@@ -648,7 +648,7 @@ run_gate "1.57.17 closed-state RST + 1.58.0 a closed connection resets a peer th
 # 1.57.7 (S4) — inbound TCP served in interrupt context, #49 EOF after the peer's FIN, FIN-before-accept half-close,
 # and a cross-CPU loopback mix: tests/tcpin as /bin/agnsh on a PLAIN kernel, three GATED variants.
 run_gate "1.57.7 inbound TCP in interrupt context (+ #49 EOF, half-close; -smp 1 msix/vectors0 + -smp 4)" "" "tcp-inbound-smoke.sh" "hostport"
-# 1.57.14 — sandhi's cooperative server booted on agnos (roadmap § "Recorded by cyrius 6.6.19"): tests/sandhi as /bin/agnsh on
+# 1.57.14 — sandhi's cooperative server booted on agnos (CHANGELOG 1.57.14): tests/sandhi as /bin/agnsh on
 # a PLAIN kernel serves through sandhi_server_run_async with no stop flag, so its idle path is async_await_readable — the
 # cyrius 6.6.19 readiness STASH (pre-accept + sleep_ms backoff), verified until now only under cyrius's fake kernel.
 # Group `hostport`: it picks its host port by bind(0) and releases it before QEMU binds, as tcp-inbound does.

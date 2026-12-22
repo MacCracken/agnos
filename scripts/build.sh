@@ -950,7 +950,7 @@ else
     # expression over a variable) AFTER the top-level program — and this kernel's program never returns, so the global
     # reads 0 forever (`var X = "…";` is a NULL pointer). Constants and enum-named initializers are baked into the image
     # since 6.6.16 and do not warn. At the 6.6.20 move two such gvars were dropped (`_AGNOS_VERSION`, `kernel_hostname` —
-    # nothing read either: roadmap § "Recorded by cyrius 6.6.16"), and the warning became this refusal, so a new one is
+    # nothing read either: CHANGELOG 1.57.14 § Changed), and the warning became this refusal, so a new one is
     # stopped at the build that adds it instead of shipping a global that silently reads 0. The fix is a constant, an
     # accessor fn (version.cyr's agnos_version_str), or an assignment in the program. Same disposition as the arity
     # warning check.sh promotes: the compiler's warning is the evidence, the build is where it must stop.

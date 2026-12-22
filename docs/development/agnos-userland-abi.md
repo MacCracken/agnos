@@ -27,7 +27,7 @@
 > each row moves to 🔒 FROZEN as 1.41.1/1.41.3 implement it.
 >
 > Companion: agnosticos [`shell-separation-prior-art.md`](https://github.com/MacCracken/agnosticos/blob/main/docs/development/shell-separation-prior-art.md)
-> (why this ABI is needed — the boundary audit) · [`roadmap.md`](roadmap.md) § *1.41.x — Shell Separation Arc*.
+> (why this ABI is needed — the boundary audit) · CHANGELOG 1.41.x.
 
 ## 0. Decisions (settled 2026-05-31, agnos-side)
 

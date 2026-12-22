@@ -1,7 +1,7 @@
 #!/bin/bash
 # sandhi-async-smoke — agnos 1.57.14: sandhi's cooperative server (`sandhi_server_run_async`) BOOTED on agnos.
 #
-# Why: roadmap § "Recorded by cyrius 6.6.19". agnos has no readiness probe that leaves data in place, so cyrius
+# Why: CHANGELOG 1.57.14. agnos has no readiness probe that leaves data in place, so cyrius
 # 6.6.19 (A2) built `async_await_readable` on agnos over a STASH in its socket adapter (`_agnos_fd_ready`
 # pre-accepts a listener's pending conn, `sys_sock_accept` hands it out before issuing #57; `sleep_ms`#41 backoff
 # 1 -> 32 ms). That was verified only under cyrius's PTRACE_SYSEMU fake kernel; this gate is the boot test cyrius
