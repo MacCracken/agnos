@@ -9,8 +9,11 @@
 #                only TRIES the lock and leaves the hand-back owed when it is busy — and 6 that exit
 #   CHURN        two processes create / write / check / free #71 buffers beside two hammers whose GPU calls freeze the buffer
 #                table: values intact, all 16 slots creatable afterwards, and (-smp 4) frees landed during a call and were deferred
+#   SILENT       (-smp 4) one CPU answers nothing for 300 ms, three times, while two hammers' calls send shootdowns: each has to
+#                be waited for. Through 1.58.3 a sender gave up after 2,000,000 turns of a pause loop, 47 ms on the desktop machine
 #   REPORT       #94's arm 'LKRE' prints the kernel's counters:
 #                `gpu-lock: enters= contended= overlap= shoots= tlb_timeouts= isr_busy= isr_won= restores= owner= shm_deferred=`
+#   DEAD         (-smp 4, last) the same with one silence of 4,000 ms: the sender gives up after a second and the machine goes on
 # Verdicts per boot: overlap 0 (no two holders), tlb_timeouts 0 (a CPU spinning on the lock answers the holder's shootdown),
 # restores 18 and owner -1 (every owner's screen went back, the owed ones included), shootdowns sent; at -smp 4 the lock was
 # contended and at least one interrupt death found it busy (the owed path ran); at -smp 1 nothing contended (a holder is
@@ -52,6 +55,8 @@ ring3_seed_image "$WORK/G.img" "$KERNEL" "$SEED" "AGNOS-GPULOCK" || { echo "  ER
 pass=0; fail=0; void=0
 ok()  { echo "  PASS: $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL: $1"; fail=$((fail + 1)); }
+# twait <phase> <name>: name= on the first tlb-wait: line after that phase's own (what the shootdowns' senders saw in it).
+twait() { strings "$LOG" | awk "/GPLK-$1 times=/{f=1;next} f&&/tlb-wait:/{print;exit}" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 # kv <name>: the value of name= on the kernel's gpu-lock: line (empty when there is none).
 kv() { strings "$LOG" | grep -oE 'gpu-lock: enters=.*' | tail -1 | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 for SMP in ${GPLK_SMP:-1 4}; do
@@ -63,14 +68,16 @@ for SMP in ${GPLK_SMP:-1 4}; do
     ring3_seed_boot "$WORK/G-$SMP.img" "$LOG" "GPLK-DONE" "${QEMU_TIMEOUT:-300}" "$WORK" -smp "$SMP"
     brc=$?
     if [ "$brc" -eq 2 ]; then echo "  VOID: -smp $SMP never booted"; void=$((void + 1)); continue; fi
-    strings "$LOG" | grep -E "GPLK-|gpu-lock:|gpu: lock|PANIC|kybernet: (emergency|shell)" | sed 's/^/    /'
+    strings "$LOG" | grep -E "GPLK-|gpu-lock:|tlb-wait:|gpu: lock|PANIC|kybernet: (emergency|shell)" | sed 's/^/    /'
     echo "  -- -smp $SMP verdicts --"
     if strings "$LOG" | grep -q "gpu: lock primitives OK"; then ok "[$SMP] the lock's hand-asm primitives move the real global"; else bad "[$SMP] the lock's hand-asm primitives move the real global"; fi
-    for p in CALLS RACE OWNERS CHURN REPORT; do
+    PHASES="CALLS RACE OWNERS CHURN REPORT"; [ "$SMP" = 1 ] || PHASES="CALLS RACE OWNERS CHURN SILENT REPORT DEAD"
+    NPH=$(echo "$PHASES" | wc -w)
+    for p in $PHASES; do
         if strings "$LOG" | grep -qE "GPLK-$p-OK"; then ok "[$SMP] $p"; else bad "[$SMP] $p ($(strings "$LOG" | grep -E "GPLK-(FAIL-)?$p" | head -1))"; fi
     done
     if strings "$LOG" | grep -q "GPLK-IRON-SKIP"; then ok "[$SMP] no GPU here: the iron check is skipped, as it must be"; else bad "[$SMP] the iron check was not skipped"; fi
-    if strings "$LOG" | grep -qE "GPLK-DONE pass=5 fail=0"; then ok "[$SMP] the driver finished, 5 of 5"; else bad "[$SMP] the driver finished, 5 of 5"; fi
+    if strings "$LOG" | grep -qE "GPLK-DONE pass=$NPH fail=0"; then ok "[$SMP] the driver finished, $NPH of $NPH"; else bad "[$SMP] the driver finished, $NPH of $NPH"; fi
     E="$(kv enters)"; C="$(kv contended)"; O="$(kv overlap)"; SH="$(kv shoots)"; T="$(kv tlb_timeouts)"
     IB="$(kv isr_busy)"; IW="$(kv isr_won)"; R="$(kv restores)"; OW="$(kv owner)"; SD="$(kv shm_deferred)"
     if [ -z "$E" ]; then bad "[$SMP] the kernel printed its gpu-lock: counters"
@@ -79,9 +86,16 @@ for SMP in ${GPLK_SMP:-1 4}; do
         [ "$E" -ge 5400 ] && ok "[$SMP] $E holds (>= 5,400: 3 x 150 x 12 GPU calls in RACE alone)" || bad "[$SMP] only $E holds (>= 5,400 expected)"
         [ "$O" = 0 ] && ok "[$SMP] no two holders at once (overlap 0)" || bad "[$SMP] overlap=$O: two CPUs held the GPU lock at once"
         [ "$SH" -ge 1 ] && ok "[$SMP] $SH TLB shootdowns sent from inside a hold" || bad "[$SMP] no shootdown was sent from inside a hold"
-        [ "$T" = 0 ] && ok "[$SMP] every shootdown was answered (tlb_timeouts 0: a CPU spinning on the lock serves it)" || bad "[$SMP] tlb_timeouts=$T: a shootdown sent under the GPU lock went unanswered"
+        [ "$T" = 0 ] && ok "[$SMP] every shootdown before the DEAD phase was answered (tlb_timeouts 0)" || bad "[$SMP] tlb_timeouts=$T: a shootdown sent under the GPU lock went unanswered"
         [ "$R" = 18 ] && ok "[$SMP] 18 owners' screens handed back (12 killed in ring 3, 6 exits)" || bad "[$SMP] restores=$R (18 expected: a hand-back was lost or doubled)"
         [ "$OW" = -1 ] && ok "[$SMP] the console owns the scanout at the end (owner -1)" || bad "[$SMP] owner=$OW at the end: a dead process still owns the screen"
+        if [ "$SMP" != 1 ]; then
+            ST="$(twait SILENT timeouts)"; SL="$(twait SILENT longest_us)"; DT="$(twait DEAD timeouts)"; DL="$(twait DEAD longest_us)"
+            [ "${ST:-x}" = 0 ] && [ "${SL:-0}" -ge 200000 ] && ok "[$SMP] a CPU silent for 300 ms was waited for (longest wait $SL us, 0 gave up)" \
+                || bad "[$SMP] a CPU silent for 300 ms: longest wait ${SL:-none} us, ${ST:-no count} gave up"
+            [ "${DT:-0}" -ge 1 ] && [ "${DL:-0}" -ge 1000000 ] && ok "[$SMP] a CPU silent for 4,000 ms was given up on after $DL us, and the machine went on" \
+                || bad "[$SMP] a CPU silent for 4,000 ms: longest wait ${DL:-none} us, ${DT:-no count} gave up"
+        fi
         if [ "$SMP" = 1 ]; then
             [ "$C" = 0 ] && ok "[$SMP] nothing contended on one CPU (a holder is never switched out)" || bad "[$SMP] contended=$C on one CPU: a holder was switched out"
             [ "$IB" = 0 ] && ok "[$SMP] no interrupt death found the lock busy on one CPU" || bad "[$SMP] isr_busy=$IB on one CPU: the lock was held across a tick"

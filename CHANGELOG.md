@@ -54,11 +54,18 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
   Exits 84 to 89 name the step; 106 means the screen is under 660 rows and the arm did not run. On a model whose neighbouring rows overlap in
   time, whose 257th row is lost, or whose last row is lost, the previous `gpucopy` answered 95.
 
-### Verification
+### Closeout
 
-- `check.sh` **39/40** (the `syscall ABI` gate red by design, as at 1.58.0). `agnsh-smoke`, `gpu-lock-smoke` 39/39, `ktest-smoke` 2/2. The full sweep was
-  not run.
-- x86_64 image 1,952,664 B; `aarch64` compiles.
+- **Full sweep** on this kernel **100/101** (cyrius 6.7.24, 4 workers, 3,197 s; row 1 KNOWN RED on the ABI gate alone; no serial retry). Row 82,
+  `gpu-lock-smoke`, passed on its second attempt: at `-smp 4` the first counted 3 shootdowns that timed out. The shootdown wait is a count of
+  `pause` loops, and a virtual CPU the host has stopped can outlast it. With QEMU held to 2 host CPUs the 1.58.2 kernel does the same in 5 of 8
+  runs and this one in 4 of 8, with no two holders in any.
+- `gpu-lock-smoke`, second attempt, **39/39**. `-smp 1`: 19,107 holds, 0 waits. `-smp 4`: 21,351 holds, 21,103 waits, 0 overlaps, 1,334 shootdowns, 0 timed
+  out, 12 hand-backs owed, 18 screens handed back.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**; aarch64 compiles with 0 unresolved calls.
+- Not run: real hardware. That a GPU keeps rows sent back to back in order is `gpucopy`'s arm C to show.
+- `build/agnos` **1,952,664 B** (+6,392), **674,968 B** under the image bound.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
 
 ## [1.58.2] — 2026-12-21 — the GPU lock
 

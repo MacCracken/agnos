@@ -13876,6 +13876,18 @@ fn gpu_lk_report(arm) {
     kprintln("", 0);
     return 1;
 }
+# A CPU that does not answer: `ms` at IF=0, outside gpu_lock and without tlb_service_self, as a long GPU call is. ms = 0
+# prints what the senders saw since the last report. 1 when `arm` was this one.
+var GPU_LK_SILENT_ARM = 0x4C4B534C;     # 'LKSL'
+fn gpu_lk_silent(arm, ms) {
+    if (arm != GPU_LK_SILENT_ARM) { return 0; }
+    if (ms > 0) { if (ms <= 5000) { gpu_udelay(ms * 1000); } return 1; }
+    kprint("tlb-wait: timeouts=", 19); kprint_num(tlb_shoot_timeouts);
+    kprint(" longest_us=", 12); kprint_num(tlb_shoot_longest_us);
+    kprintln("", 0);
+    tlb_shoot_longest_us = 0;
+    return 1;
+}
 fn gpu_lk_isr_note(won) {
     if (won == 1) { gpu_lk_isr_won = gpu_lk_isr_won + 1; } else { gpu_lk_isr_busy = gpu_lk_isr_busy + 1; }
     return 0;
@@ -13888,6 +13900,7 @@ fn gpu_lk_giving() { return 0; }
 fn gpu_lk_fake_owner(pid) { return 0; }
 fn gpu_lk_fake_restore() { return 0; }
 fn gpu_lk_report(arm) { return 0; }
+fn gpu_lk_silent(arm, ms) { return 0; }
 fn gpu_lk_isr_note(won) { return 0; }
 #endif
 

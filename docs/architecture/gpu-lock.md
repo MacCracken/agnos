@@ -77,8 +77,14 @@ holds, 100 ms completion watchdogs), and a dispatch that times out returns throu
 
 The spin answers TLB shootdowns (`tlb_service_self`), as `tlb_shoot_spin_lock` does. A holder that remaps a GPU window
 (`shm_create_gpu`, `gpu_blit_arm`) sends a shootdown and waits for every CPU. A CPU spinning at IF=0 takes no IPI, so without
-the service every such shootdown waited out `TLB_SHOOT_WAIT` and gave up, leaving a stale-TLB risk. `tlb_shoot_timeouts`
-counts those since 1.58.2.
+the service every such shootdown waited out its limit and gave up, leaving a stale-TLB risk. `tlb_shoot_timeouts` counts
+those since 1.58.2.
+
+A CPU inside a GPU call answers when the call returns: up to 100 ms of waiting for the device, and about half a second more when a
+timeout spills the log. A sender therefore waits one second of real time (`TLB_SHOOT_WAIT_US`) and at least 2,000,000 turns of its
+loop, so that a sender a hypervisor had stopped looks again before it gives up. Through 1.58.3 it waited the turns alone, which is
+47 ms on archaemenid, less than one of those calls. No other lock is held while a shootdown is sent, so nobody who spins without
+answering can be what the sender waits for.
 
 ⚠ **What it costs.** A CPU waiting for the lock spins at IF=0 and takes no tick, as a CPU waiting for `fs_lock` does. Under
 the self-test's 200 µs holds, three spinners held three of four CPUs. Real GPU calls are much shorter, except on a hang, when
@@ -123,20 +129,23 @@ itself:
 
 - no two holders at once (`overlap`)
 - a 200 µs hold, so the other CPUs contend
-- a TLB shootdown sent from inside every 16th hold (`tlb_timeouts` must stay 0)
+- a TLB shootdown sent from inside every 16th hold (`tlb_timeouts` must stay 0), also while another CPU stays silent for 300 ms
+- one CPU silent for 4 s, at the end: the sender gives up after a second, and every process still finishes
 - a scanout owner faked where there is no display (`gpu_blit_present` names the caller, `gpu_display_restore_console` hands
   it back)
 - the buffers freed during a GPU call (`shm_deferred`): two processes create, write, check and free buffers beside the hammers,
   and afterwards all 16 slots must be creatable again
 
-`gpu_recover_op#94` with the arm `'LKRE'` prints the counters. `gpu-lock-smoke.sh` boots it at `-smp 1` and `-smp 4`. At
+`gpu_recover_op#94` with the arm `'LKRE'` prints the counters; `'LKSL'` keeps the calling CPU silent for `arg2` ms, or with 0 prints
+the longest wait and the give-ups. `gpu-lock-smoke.sh` boots it at `-smp 1` and `-smp 4`. At
 `-smp 4`, twelve owners are killed while they run in ring 3, each meets a busy lock, and every hand-back runs owed (`restores=18`,
-`owner=-1`). Three mutants fail it:
+`owner=-1`). Four mutants fail it:
 
 | Mutant | What the smoke saw |
 |---|---|
 | no lock | 10,711 overlaps |
 | no TLB service in the spin | 650 shootdowns timed out |
+| the sender's limit in turns alone | 4 gave up on the CPU silent for 300 ms |
 | no owed work | the run never finished, and the dead owner kept the screen |
 
 ⚠ **Not shown here:**

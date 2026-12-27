@@ -13063,7 +13063,9 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # different claims; collapsing them would let a failed recovery hide a working
         # instrument, and the instrument is what every later rung depends on.
         # ⭐ 1.58.2: under gpu_lock like every GPU arm; a dispatch that times out returns through gpu_leave like any other.
-        # GPU_LOCK_SELFTEST: the arm GPU_LK_REPORT_ARM prints the lock's counters instead (gpu_lk_report; 0 in production).
+        # GPU_LOCK_SELFTEST: the arm GPU_LK_REPORT_ARM prints the lock's counters instead (gpu_lk_report; 0 in production),
+        # and GPU_LK_SILENT_ARM keeps this CPU from answering for arg2 ms, outside the lock (gpu_lk_silent; the same).
+        if (gpu_lk_silent(arg1, arg2) == 1) { stack_canary_check(canary); return 0; }
         gpu_call_enter();
         var g94_r = 0;
         if (gpu_lk_report(arg1) == 0) { g94_r = gpu_recover_op_sys(arg1); }
