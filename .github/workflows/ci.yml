@@ -355,7 +355,7 @@ jobs:
         #
         # ⚠ This wires the ORACLE RUNNER specifically, not check.sh as a whole. check.sh hard-requires
         # llvm-mc/llvm-objcopy (shader-blob.sh:29-31 exits 2 without them) and would need LLVM
-        # installed on the runner — a bigger, separate change. The 18 host oracles need only the
+        # installed on the runner — a bigger, separate change. The 19 host oracles need only the
         # cyrius toolchain already installed above, so they go in now rather than waiting for it.
         #
         # ⚠ edgeasm/asmagree include mabda from a SIBLING checkout, which CI does not have; the

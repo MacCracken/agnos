@@ -120,6 +120,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 
 | Item | What is left | Target | Waits on |
 |---|---|---|---|
+| **Does one wait per 256 rows hold on iron?** | Built and unreleased (`CHANGELOG`): the rows of a `#87`, `#88`, `#90` or `#91` rectangle share one completion marker. First `run /bin/gpucopy`, exit 95: its arm C is the only on-hardware check that rows sent back to back keep their order. Then the desktop: on 2026-08-22, with one terminal up throughout, aethersafha took 150.4 ms for about 1,430 rows, 105 µs each. Its `per GPU frame` log line now gives fill time and fill packets; near 105 µs a packet the change bought nothing. aethersafha's burn card has the steps | unslotted | the desktop burn |
 | **Derive the carveout layout from the card's memory** | Every region is a fixed offset for archaemenid's 3,072 MB. On any other size the audit fails and render targets are refused. Put the render targets at the top and scale the slots; `check-carveout.sh` needs a run-time twin | unslotted | a second GPU to check it |
 | **5K and 8K displays** | 58,982,400 and 132,710,400 bytes a frame, over the 32 MB slot. Slot count against slot size is an operator call. Keep the slots uniform: the index is the address | unslotted | the row above |
 | **The `#92` op table, and a gate for it** | The ABI doc stops at op `0x08` and reason 20; the kernel ships `0x10` and 29. The lasting fix is a check that compares the two, as `syscall-abi-check.sh` does for numbers | unslotted | — |

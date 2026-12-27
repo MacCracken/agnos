@@ -102,6 +102,7 @@ include "core/hda.cyr"          # HD-Audio (Azalia) output driver — 1.52.x aud
 include "core/gpu_regs.cyr"     # GPU register-base table (Renoir/gfx9 IP segments) — 1.54.x GPU arc
 include "core/mode_raster.cyr"  # raster registers computed from a mode description (1.56.33 cold modeset)
 include "core/gpu.cyr"          # kernel GPU arc — F0 probe + register-aperture ID dump (1.54.x)
+include "core/gpu_cpdma.cyr"    # CP-DMA fill and copy on the compute ring — after gpu.cyr, whose ring it uses
 include "core/atom.cyr"         # sovereign ATOM BIOS interpreter — HDMI transmitter bring-up (1.55.x)
 include "core/net.cyr"          # L2/L3 core: eth/arp/ipv4/udp transport + UDP listener table
 include "core/net_dhcp.cyr"      # net.cyr split (1.36.1) — order preserved → byte-identical

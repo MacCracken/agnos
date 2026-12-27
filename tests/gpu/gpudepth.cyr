@@ -143,8 +143,8 @@ fn main(): i64 {
         puts2("gpudepth:   Both clears returned 0, so the ABI path works. Suspects, in order:");
         puts2("gpudepth:   (1) something ONE-TIME landed inside a timed loop -- that is what the");
         puts2("gpudepth:       warm-up above exists to prevent, and it is how this gate first fired;");
-        puts2("gpudepth:   (2) gpu_cp_dma_fill's byte count is wrong or masked (BYTE_COUNT is 26");
-        puts2("gpudepth:       bits and gpu_cpdma_submit MASKS rather than rejects);");
+        puts2("gpudepth:   (2) gpu_cp_dma_fill's byte count is wrong (BYTE_COUNT is 26 bits;");
+        puts2("gpudepth:       gpu_cpdma_submit refuses more, and through 1.58.2 masked it);");
         puts2("gpudepth:   (3) gpu_rt_handle_mc returned 0 and the fill went nowhere.");
         return 94;
     }

@@ -20,6 +20,46 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [Unreleased] — one GPU wait per 256 rows
+
+**Built, gated on QEMU and on a host model of the ring, NOT burned**: QEMU drives no GPU. No number minted.
+
+### Changed — rectangle fills and copies
+
+- **`#87`, `#88`, `#90` and `#91` wait for the GPU once per 256 rows.** Each row was its own submission with its own wait, 108.2 µs a row on
+  1.56.30's burn. The rows of a rectangle now go into the ring one after another behind one completion marker. The packets are the same,
+  7 dwords a row, each with CP_SYNC, and a chunk is 1,797 of the ring's 16,384 dwords.
+- **`#88` sends touching rows as one packet**, as `#87` has since 1.56.44: a rectangle as wide as the back buffer's pitch.
+- The wait for a fill or copy polls continuously (`gpu_wait_done`) instead of every 100 µs. Its limit is still 100 ms, and a timeout now
+  prints the forensic block.
+- The code is in `kernel/core/gpu_cpdma.cyr`, moved from `gpu.cyr`.
+
+### Changed — for callers
+
+- After a fill or copy times out, `#85`, `#87`, `#88`, `#90` and `#91` answer `-1` at once, without queueing anything, until its rows have
+  landed. `#86` answers `-1` meanwhile, so a late copy cannot write a buffer that has a new owner. No other argument or answer changed.
+
+### Fixed
+
+- **`#85` on a back buffer over 64 MiB** (`0x03FFFFFF` bytes, a screen past 5K) filled part of it and answered `0`: the packet's 26-bit byte count was
+  masked. Such a fill now goes out in rows, and a single packet over the limit is refused.
+- **The GPU forensic block printed the wrong ring dwords**: `rptr` counts dwords and was divided by 4. It also reported "executed nothing"
+  or "not fetched" in every build but `GPU_RECOVER`, the only one that queues a breadcrumb.
+
+### Added — gates
+
+- **`cpdmagate`**, the 19th host GPU oracle, includes `gpu_cpdma.cyr` itself and runs what it puts in the ring on a model of the command
+  processor: 197 checks, 3 seeded faults, and 25 edits of the file that all turn it red.
+- **`/bin/gpucopy` arm C**: a 600-row `#88`, 600 painted rows moved by one row down and up with `#91`, and a 603-row `#87`, every pixel read back.
+  Exits 84 to 89 name the step; 106 means the screen is under 660 rows and the arm did not run. On a model whose neighbouring rows overlap in
+  time, whose 257th row is lost, or whose last row is lost, the previous `gpucopy` answered 95.
+
+### Verification
+
+- `check.sh` **39/40** (the `syscall ABI` gate red by design, as at 1.58.0). `agnsh-smoke`, `gpu-lock-smoke` 39/39, `ktest-smoke` 2/2. The full sweep was
+  not run.
+- x86_64 image 1,952,664 B; `aarch64` compiles.
+
 ## [1.58.2] — 2026-12-21 — the GPU lock
 
 The last issue 1.58.0 left open (operator, 2026-12-21). No number minted; the next free is **#121**. The `syscall ABI` gate stays red by design until

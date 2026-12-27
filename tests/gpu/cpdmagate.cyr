@@ -1,0 +1,364 @@
+# cpdmagate — runs what kernel/core/gpu_cpdma.cyr puts in the command ring.
+#
+# It INCLUDES the kernel file, so there is one implementation. Around it are the globals and helpers that file uses, a
+# ring in memory, and a small command processor: a write to the queue's write pointer makes it read the ring, masked
+# as the hardware masks it, and carry the packets out on a block of memory standing in for the framebuffer aperture.
+# Every picture is compared, padding included, with one drawn by a plain loop here.
+#
+# ⚠ THE MODEL'S ONE OPINION ABOUT HARDWARE: a DMA_DATA without CP_SYNC has no order. It is run after the marker, last
+# first, which the hardware may do, so an emission that leans on the order without asking for it fails here.
+# The stubs are strict: a register at the wrong base, a marker that is not last, a kick before the fence or a wait of
+# another length counts as bad.
+# What it cannot show: that the CP on a real part agrees, or that gpu_blit_bb_sys computes the right addresses.
+# /bin/gpucopy's arm C does both (600 rows, and moves by one row, every pixel read back).
+#
+# Build:  cd tests/gpu && CYRIUS_ALLOW_PARENT_INCLUDES=1 cyrius build cpdmagate.cyr build/cpdmagate
+# Run:    ./build/cpdmagate   -> exit 95 every check passed and all three seeded faults were caught; 90 otherwise
+include "lib/io.cyr"
+include "tricore.cyr"                      # ps / pn / nl
+include "../../kernel/core/gpu_regs.cyr"   # packet headers, offsets, BYTE_COUNT — the kernel's own
+
+# ---- the memory: 2 MB behind MC address MC0. The arena (ring, marker) is its first 256 KB, pictures start at WORK ----
+var MC0  = 0xF400000000;
+var MEMB = 2097152;
+var WORK = 262144;
+var MEM[262144];                           # module scope: x 8 bytes
+var REF[262144];
+
+# ---- what gpu.cyr gives gpu_cpdma.cyr ----
+var gpu_present = 1;
+var gpu_fence_ok = 1;
+var gpu_arena_mc = 0;
+var gpu_arena_phys = 0;
+var gpu_ring_wptr = 0;
+var unfenced = 0;                          # ring words written since the last gpu_mfence
+fn gpu_mfence() { unfenced = 0; return 0; }
+fn gpu_ring_put(val) {
+    unfenced = 1;
+    store32(gpu_arena_phys + ((gpu_ring_wptr & GPU_RING_DW_MASK) << 2), val & 0xFFFFFFFF);
+    gpu_ring_wptr = gpu_ring_wptr + 1;
+    return 0;
+}
+
+# ---- the command processor ----
+var cp_rptr = 0;      # dwords read so far, never masked
+var cp_wlo = 0;
+var cp_stuck = 0;     # 1 = fetches nothing
+var cp_dry = 0;       # 1 = adds up fills, touches no memory (screens larger than MEM)
+var cp_sel = 0;       # GRBM_GFX_CNTL
+var cp_fault = 0;
+var cp_fcntl = 0x3FFFFFFC;   # VM_L2_PROTECTION_FAULT_CNTL as the boot code leaves it: the fault defaults are armed
+var cp_wait = 0;      # 1 from a kick to the wait after it
+var n_kick = 0;
+var n_pkt = 0;
+var n_bad = 0;        # a packet, address or register write that should not exist
+var n_most = 0;       # the most dwords ever outstanding at a kick
+var n_wait0 = 0;      # waits that ended without the marker
+var dry_bytes = 0;
+var dry_most = 0;
+var late[2048];       # unsynchronised packets, by ring position
+var late_n = 0;
+
+fn cp_dw(i): i64 { return load32(gpu_arena_phys + ((i & GPU_RING_DW_MASK) << 2)) & 0xFFFFFFFF; }
+fn cp_at(mc, bytes): i64 {
+    if ((mc < MC0) || (mc + bytes > MC0 + MEMB)) { cp_fault = 1; return 0; }
+    return &MEM + (mc - MC0);
+}
+fn cp_dma(p): i64 {
+    var ctl = cp_dw(p + 1);
+    var src = cp_dw(p + 2) | (cp_dw(p + 3) << 32);
+    var dst = cp_dw(p + 4) | (cp_dw(p + 5) << 32);
+    var n = cp_dw(p + 6);
+    if (n > GPU_CPDMA_MAX) { n_bad = n_bad + 1; return 0; }
+    if (cp_dry == 1) { dry_bytes = dry_bytes + n; if (n > dry_most) { dry_most = n; } return 0; }
+    var d = cp_at(dst, n);
+    if (d == 0) { return 0; }
+    var i = 0;
+    if ((ctl & 0x60000000) == 0x40000000) {
+        if (cp_dw(p + 3) != 0) { n_bad = n_bad + 1; }
+        while (i < n) { store32(d + i, src & 0xFFFFFFFF); i = i + 4; }
+        return 0;
+    }
+    var s = cp_at(src, n);
+    if (s == 0) { return 0; }
+    while (i < n) { store32(d + i, load32(s + i)); i = i + 4; }
+    return 0;
+}
+fn cp_drain(): i64 {
+    while (late_n > 0) { late_n = late_n - 1; cp_dma(load64(&late + late_n * 8)); }
+    return 0;
+}
+fn cp_run(w): i64 {
+    n_kick = n_kick + 1;
+    if (w - cp_rptr > n_most) { n_most = w - cp_rptr; }
+    if (cp_sel != GPU_GRBM_SEL_MEC1_P0_Q0) { n_bad = n_bad + 1; }
+    if (cp_stuck == 1) { return 0; }
+    cp_drain();
+    while (cp_rptr < w) {
+        var h = cp_dw(cp_rptr);
+        if (h == GPU_PM4_DMA_DATA_HDR) {
+            n_pkt = n_pkt + 1;
+            if ((cp_dw(cp_rptr + 1) & 0x80000000) != 0) { cp_dma(cp_rptr); }
+            else { store64(&late + late_n * 8, cp_rptr); late_n = late_n + 1; }
+            cp_rptr = cp_rptr + 7;
+        } elif (h == GPU_PM4_WRITE_DATA_HDR) {
+            var m = cp_at(cp_dw(cp_rptr + 2) | (cp_dw(cp_rptr + 3) << 32), 4);
+            if (m != 0) { store32(m, cp_dw(cp_rptr + 4)); }
+            cp_rptr = cp_rptr + 5;
+            if (cp_rptr != w) { n_bad = n_bad + 1; }   # the marker is not the last packet
+        } else { n_bad = n_bad + 1; cp_rptr = w; }
+    }
+    return 0;
+}
+fn gpu_reg32(base, reg) {
+    if (base != GPU_BASE_GC_0) { n_bad = n_bad + 1; }
+    if (reg == GPU_R_VM_L2_PROT_FAULT_STATUS) { if (cp_wait == 1) { n_bad = n_bad + 1; } return cp_fault; }
+    if (reg == GPU_R_VM_L2_PROT_FAULT_CNTL) { return cp_fcntl; }
+    n_bad = n_bad + 1;
+    return 0;
+}
+fn gpu_reg32_write(base, reg, val) {
+    if (base != GPU_BASE_GC_0) { n_bad = n_bad + 1; }
+    if (reg == GPU_R_VM_L2_PROT_FAULT_CNTL) { cp_fcntl = val; if ((val & 1) == 1) { cp_fault = 0; } return 0; }
+    if (reg == GPU_R_GRBM_GFX_CNTL) { cp_sel = val; return 0; }
+    if (reg == GPU_R_CP_HQD_PQ_WPTR_LO) { cp_wlo = val; return 0; }
+    if (reg == GPU_R_CP_HQD_PQ_WPTR_HI) {
+        if (val != 0) { n_bad = n_bad + 1; }
+        if (unfenced != 0) { n_bad = n_bad + 1; }
+        if (cp_fcntl != 0x3FFFFFFC) { n_bad = n_bad + 1; }
+        cp_wait = 1;
+        cp_run(cp_wlo);
+        return 0;
+    }
+    n_bad = n_bad + 1;
+    return 0;
+}
+fn gpu_wait_done(phys, expect, us) {
+    cp_wait = 0;
+    if (us != 100000) { n_bad = n_bad + 1; }
+    if ((load32(phys) & 0xFFFFFFFF) == expect) { return 1; }
+    n_wait0 = n_wait0 + 1;
+    return 0;
+}
+
+include "../../kernel/core/gpu_cpdma.cyr"  # ⭐ THE FILE ITSELF, not a copy of it
+
+# ---- the checks ----
+var n_chk = 0;
+var n_red = 0;
+fn chk(ok, what): i64 {
+    n_chk = n_chk + 1;
+    if (ok != 1) { n_red = n_red + 1; ps("  FAIL "); ps(what); nl(); }
+    return ok;
+}
+fn eq(a, b): i64 { if (a == b) { return 1; } return 0; }
+fn seed(): i64 {                            # both pictures the same, no two words alike
+    var i = WORK;
+    while (i < MEMB) { store32(&MEM + i, i * 7 + 13); store32(&REF + i, i * 7 + 13); i = i + 4; }
+    n_kick = 0; n_pkt = 0;
+    return 0;
+}
+fn same(): i64 {
+    var i = WORK;
+    while (i < MEMB) { if (load32(&MEM + i) != load32(&REF + i)) { return 0; } i = i + 4; }
+    return 1;
+}
+fn ref_fill(off, stride, val, rb, rows): i64 {
+    var y = 0;
+    while (y < rows) { var x = 0; while (x < rb) { store32(&REF + off + y * stride + x, val); x = x + 4; } y = y + 1; }
+    return 0;
+}
+# A move as memmove does it: every source word is read before any is written.
+var TMP[262144];
+fn ref_move(d, ds, s, ss, rb, rows): i64 {
+    var y = 0;
+    while (y < rows) { var x = 0; while (x < rb) { store32(&TMP + y * rb + x, load32(&REF + s + y * ss + x)); x = x + 4; } y = y + 1; }
+    y = 0;
+    while (y < rows) { var z = 0; while (z < rb) { store32(&REF + d + y * ds + z, load32(&TMP + y * rb + z)); z = z + 4; } y = y + 1; }
+    return 0;
+}
+fn chunks(rows): i64 { return (rows + 255) / 256; }
+
+# ---- three emissions that are wrong on purpose; the comparison has to say so ----
+fn bad_nosync(d, ds, s, ss, rb, rows): i64 {
+    gpu_cpdma_begin();
+    var y = 0;
+    while (y < rows) { gpu_cpdma_put(0, s + y * ss, d + y * ds, rb); y = y + 1; }
+    return gpu_cpdma_end();
+}
+fn bad_halfsync(d, ds, s, ss, rb, rows): i64 {
+    gpu_cpdma_begin();
+    var y = 0;
+    while (y < rows) { gpu_cpdma_put((y & 1) << 31, s + y * ss, d + y * ds, rb); y = y + 1; }
+    return gpu_cpdma_end();
+}
+fn bad_stride(d, ds, val, rb, rows): i64 {
+    return gpu_cpdma_rows(GPU_CPDMA_CTL_FILL, val, 0, d, ds + 4, rb, rows);
+}
+
+fn main(): i64 {
+    ps("cpdmagate -- what gpu_cpdma.cyr puts in the ring, run"); nl();
+    gpu_arena_phys = &MEM;
+    gpu_arena_mc = MC0;
+    var w = MC0 + WORK;
+
+    # [1] one packet: the twelve dwords agnos has run on iron since 1.55.31
+    seed();
+    gpu_ring_wptr = 8; cp_rptr = 8;
+    chk(gpu_cp_dma_fill(w + 64, 0x1122334455667788, 4096), "a one-packet fill answers 1");
+    ref_fill(WORK + 64, 0, 0x55667788, 4096, 1);
+    chk(same(), "  ...and fills its bytes and no others");
+    chk(eq(gpu_ring_wptr, 20), "  ...in 12 dwords");
+    var g[96];
+    store64(&g, 0xC0055000); store64(&g + 8, 0xC0000000); store64(&g + 16, 0x55667788); store64(&g + 24, 0);
+    store64(&g + 32, (w + 64) & 0xFFFFFFFF); store64(&g + 40, 0xF4); store64(&g + 48, 4096);
+    store64(&g + 56, 0xC0033700); store64(&g + 64, 0x00100500); store64(&g + 72, 0x3A000); store64(&g + 80, 0xF4);
+    store64(&g + 88, 0x0CDD0A7E);
+    var gi = 0; var gok = 1;
+    while (gi < 12) { if (cp_dw(8 + gi) != load64(&g + gi * 8)) { gok = 0; } gi = gi + 1; }
+    chk(gok, "  ...which are, one for one, the twelve of 1.58.2");
+    ps("[1] one packet: "); pn(n_chk); ps(" checks"); nl();
+
+    # [2] rows with a gap between them, at every way of straddling a chunk and from cursors that straddle the ring's end
+    var rset[72];
+    store64(&rset, 1); store64(&rset + 8, 2); store64(&rset + 16, 255); store64(&rset + 24, 256); store64(&rset + 32, 257);
+    store64(&rset + 40, 511); store64(&rset + 48, 512); store64(&rset + 56, 513); store64(&rset + 64, 1440);
+    var c0 = n_chk; var ri = 0; var cur = 0;
+    while (ri < 9) {
+        var rows = load64(&rset + ri * 8);
+        cur = 0;
+        while (cur < 4) {
+            seed();
+            gpu_ring_wptr = 16384 * 3 + 16384 - cur * 5 - 1; cp_rptr = gpu_ring_wptr;
+            var ok = gpu_cp_dma_fill_rect(w + 8, 1028, 0xABCDEF01 + cur, 1000, rows);
+            ref_fill(WORK + 8, 1028, 0xABCDEF01 + cur, 1000, rows);
+            chk(ok, "a gapped fill answers 1");
+            chk(same(), "a gapped fill draws its rows and leaves the gaps");
+            chk(eq(n_pkt, rows), "  ...one packet a row");
+            chk(eq(n_kick, chunks(rows)), "  ...and one wait for up to 256 of them");
+            cur = cur + 1;
+        }
+        ri = ri + 1;
+    }
+    ps("[2] gapped fills: 9 heights x 4 ring positions, "); pn(n_chk - c0); ps(" checks"); nl();
+
+    # [3] rows that touch: one packet, until BYTE_COUNT cannot hold them
+    c0 = n_chk;
+    seed();
+    chk(gpu_cp_dma_fill_rect(w, 1024, 0x00336699, 1024, 1440), "a full-width fill answers 1");
+    ref_fill(WORK, 1024, 0x00336699, 1024, 1440);
+    chk(same(), "  ...and draws the same rows");
+    chk(eq(n_pkt, 1), "  ...in one packet");
+    cp_dry = 1; dry_bytes = 0; dry_most = 0; n_kick = 0;
+    chk(gpu_cp_dma_fill_rect(w, 10240, 0, 10240, 1440), "2560x1440 answers 1");
+    chk(eq(n_kick, 1), "  ...one wait");
+    chk(eq(dry_bytes, 14745600), "  ...every byte");
+    dry_bytes = 0; dry_most = 0; n_kick = 0;
+    chk(gpu_cp_dma_fill_rect(w, 24064, 0, 24064, 3384), "6016x3384, past BYTE_COUNT, answers 1");
+    chk(eq(dry_bytes, 81432576), "  ...every byte: nothing is cut short");
+    chk(eq(n_kick, chunks(3384)), "  ...in chunks");
+    cp_dry = 0;
+    var p0 = gpu_ring_wptr;
+    chk(eq(gpu_cp_dma_fill(w, 0, 0x04000000), 0), "one packet past BYTE_COUNT is refused");
+    chk(eq(gpu_cp_dma(w, w, 0x04000000), 0), "  ...a copy too");
+    chk(eq(gpu_cp_dma_fill(w, 0, 0), 0), "  ...and an empty one");
+    chk(eq(gpu_cp_dma_blit(w, 0, w, 0, 0, 4), 0), "  ...and empty rows");
+    chk(eq(gpu_ring_wptr, p0), "  ...with nothing put in the ring");
+    chk(eq(gpu_cp_dma_fill_rect(w, 1024, 0, 1000, 0), 1), "no rows is nothing to do");
+    ps("[3] touching rows and sizes: "); pn(n_chk - c0); ps(" checks"); nl();
+
+    # [4] copies: strides that differ, and moves that overlap themselves
+    c0 = n_chk;
+    seed();
+    chk(gpu_cp_dma_blit(w + 700000, 600, w, 1100, 500, 600), "a copy between strides answers 1");
+    ref_move(WORK + 700000, 600, WORK, 1100, 500, 600);
+    chk(same(), "  ...and copies its rows");
+    chk(eq(n_kick, chunks(600)), "  ...three waits for 600 rows");
+    seed();
+    chk(gpu_cp_dma_blit(w, 1024, w + 1024, 1024, 1024, 700), "a scroll up by one full-width row answers 1");
+    ref_move(WORK, 1024, WORK + 1024, 1024, 1024, 700);
+    chk(same(), "  ...and reads each row before it is written");
+    chk(eq(n_pkt, 700), "  ...as 700 packets: a copy that overlaps itself is never merged");
+    seed();
+    chk(gpu_cp_dma_blit(w + 32 * 1024 + 699 * 1024, 0 - 1024, w + 699 * 1024, 0 - 1024, 800, 700),
+      "a move down by 32 rows, bottom row first, answers 1");
+    ref_move(WORK + 32 * 1024, 1024, WORK, 1024, 800, 700);
+    chk(same(), "  ...and reads each row before it is written");
+    ps("[4] copies and overlapping moves: "); pn(n_chk - c0); ps(" checks"); nl();
+
+    # [5] a command processor that stops
+    c0 = n_chk;
+    seed();
+    cp_stuck = 1;
+    p0 = gpu_ring_wptr;
+    chk(eq(gpu_cp_dma_fill_rect(w, 1024, 7, 1000, 1440), 0), "a stuck GPU answers 0");
+    chk(eq(gpu_ring_wptr - p0, 1797), "  ...after one chunk of 1,797 dwords, not six");
+    p0 = gpu_ring_wptr; n_kick = 0;
+    var t = 0;
+    while (t < 50) { gpu_cp_dma_fill_rect(w, 1024, 7, 1000, 1440); t = t + 1; }
+    chk(eq(gpu_ring_wptr, p0), "fifty more calls queue nothing on top of it");
+    chk(eq(n_kick, 50), "  ...and only offer it the same write pointer again");
+    chk(eq(cp_wlo, p0), "  ...the one it already had");
+    chk(eq(gpu_cpdma_owed(), 1), "  ...while its rows are owed, which holds #86 back");
+    cp_stuck = 0;
+    chk(eq(gpu_cp_dma_fill(w, 1, 64), 0), "a kick that was only lost is made good by the next call, which still refuses");
+    ref_fill(WORK, 1024, 7, 1000, 256);
+    chk(same(), "  ...and the chunk it was given is finished, nothing else");
+    chk(eq(gpu_cpdma_owed(), 0), "  ...so nothing is owed");
+    chk(gpu_cp_dma_fill_rect(w, 1024, 9, 1000, 300), "  ...and the next call works");
+    ref_fill(WORK, 1024, 9, 1000, 300);
+    chk(same(), "  ...and draws");
+    cp_stuck = 1;
+    chk(eq(gpu_cp_dma_fill_rect(w, 1024, 1, 1000, 9), 0), "nine rows on a stuck GPU answer 0 too");
+    chk(eq(gpu_cp_dma_fill(w, 1, 64), 0), "  ...and a marker that never comes keeps it shut");
+    cp_stuck = 0;
+    gpu_ring_wptr = 0; cp_rptr = 0; gpu_cpdma_reset();
+    chk(gpu_cp_dma_fill(w, 1, 64), "  ...until the recovery ladder empties the ring");
+    chk(eq(gpu_cp_dma_fill(MC0 + MEMB, 1, 64), 0), "a faulting address answers 0");
+    chk(gpu_cp_dma_fill(w, 1, 64), "  ...and does not poison the next call");
+    chk(eq(gpu_cp_dma_fill_rect(MC0 + MEMB, 1024, 1, 1000, 9), 0), "nine rows at a faulting address answer 0");
+    chk(eq(gpu_cp_dma_fill_rect(MC0 - 300 * 1024, 1024, 1, 1000, 512), 0), "so do 512 whose first chunk alone faults");
+    gpu_present = 0; p0 = gpu_ring_wptr;
+    chk(eq(gpu_cp_dma_fill_rect(w, 1024, 7, 1000, 9), 0), "no GPU: 0");
+    chk(eq(gpu_ring_wptr, p0), "  ...and an untouched ring");
+    gpu_present = 1; gpu_fence_ok = 0;
+    chk(eq(gpu_cp_dma_fill(w, 1, 64), 0), "no proven ring: 0");
+    gpu_fence_ok = 1; gpu_arena_mc = 0;
+    chk(eq(gpu_cp_dma_fill(w, 1, 64), 0), "no arena: 0");
+    chk(eq(gpu_ring_wptr, p0), "  ...and nothing queued by either");
+    gpu_arena_mc = MC0;
+    ps("[5] a GPU that stops, faults or is absent: "); pn(n_chk - c0); ps(" checks"); nl();
+
+    # [6] over the whole run
+    c0 = n_chk;
+    chk(eq(n_bad, 0), "no packet, register or queue-select the kernel should not have used");
+    chk(eq(n_most, 1797), "never more than one chunk outstanding in the ring");
+    chk(eq(cp_sel, 0), "the queue select is put back");
+    ps("[6] the ring over the whole run: "); pn(n_chk - c0); ps(" checks, most outstanding "); pn(n_most); nl();
+
+    # [7] the comparison can fail
+    var caught = 0;
+    seed();
+    bad_nosync(w, 1024, w + 1024, 1024, 1000, 200);
+    ref_move(WORK, 1024, WORK + 1024, 1024, 1000, 200);
+    if (same() == 0) { caught = caught + 1; ps("[7] a scroll without CP_SYNC is caught"); nl(); }
+    cp_drain();
+    seed();
+    bad_halfsync(w, 1024, w + 1024, 1024, 1000, 200);
+    ref_move(WORK, 1024, WORK + 1024, 1024, 1000, 200);
+    if (same() == 0) { caught = caught + 1; ps("[7] a scroll with CP_SYNC on every other row is caught"); nl(); }
+    cp_drain();
+    seed();
+    bad_stride(w, 1024, 5, 1000, 300);
+    ref_fill(WORK, 1024, 5, 1000, 300);
+    if (same() == 0) { caught = caught + 1; ps("[7] a stride 4 bytes out is caught"); nl(); }
+
+    if (n_chk != 197) { ps("cpdmagate: FAIL -- ran "); pn(n_chk); ps(" checks, not 197"); nl(); return 90; }
+    if (caught != 3) { ps("cpdmagate: FAIL -- a seeded fault passed"); nl(); return 90; }
+    if (n_red != 0) { ps("cpdmagate: FAIL -- "); pn(n_red); ps(" of "); pn(n_chk); nl(); return 90; }
+    ps("cpdmagate: PASS -- "); pn(n_chk); ps(" checks, 3 seeded faults caught"); nl();
+    return 95;
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

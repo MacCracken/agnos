@@ -16,8 +16,8 @@
 # way out (gnoboot's `efi_clear` + handoff banner) so the kernel log is
 # the only thing on the framebuffer once shell comes up.
 #
-# Font: IBM VGA BIOS 8x16 ROM font (public domain, IBM 1981; same byte
-# table Linux's lib/fonts/font_8x16.c carries). Covers CP437 0x20..0xFF plus kashi's
+# Font: VGA-style 8x16, the glyphs of Linux's lib/fonts/font_8x16.c (a GPL-2.0 file that names no author; what
+# using them rests on is in kashi's ADR 0004, amendment). Covers CP437 0x20..0xFF plus kashi's
 # extension cells (U+2026, U+FFFD) since kashi 1.1.0. Each glyph is 16 bytes top-to-bottom;
 # bit 7 = leftmost pixel of that row. As of agnos 1.37.5 the glyph data
 # + accessors live in the **kashi** freestanding font-data core

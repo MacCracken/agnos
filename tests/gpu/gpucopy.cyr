@@ -6,14 +6,17 @@
 #
 # Arc (2026-07-23): burn1 exit84 (ambiguous) -> burn2 exit76 (source read wrong; #91 exonerated) -> burn3
 # exit51 (a REUSED readback slot returned a STALE ghost — gpu.md C2g-1) -> burn4 exit95 (a wbinvd in #90
-# fixed it). This build runs on the SCOPED fix (per-line clflush) and PROVES the whole surface with SPATIAL
-# discrimination (per-row colour bands, not a solid fill) so a shift / short-copy / wrong-stride / wrong
-# row-order cannot pass unseen:
+# fixed it). This build runs on the SCOPED fix (per-line clflush). Arms A and B use colour bands, not a solid fill,
+# and sample them; arm C compares every pixel of 600 rows, each its own colour, and of the frame around them:
 #   A  (#90 fresh):  green square @ (100,100) — green inside, blue outside.
 #   A2 (#90 REUSE):  4-band source @ (300,100) read into the SAME slot — proves the clflush coherence fix.
 #   B-flat (#91):    top-down NON-overlap move (300,100)->(420,100) [dy==sy] — bands preserved.
 #   B-down (#91):    bottom-up OVERLAPPING move (300,100)->(300,132) [dy>sy, 32-row overlap] — the memmove
 #                    row-order case the bottom-up loop EXISTS for; a top-down bug smears the lower bands.
+#   C  (many rows behind one wait): the kernel sends up to 256 rows of a rectangle in one submission, so this uses 600.
+#      C1 one #88 of 600 rows. C2 600 rows painted one by one. C3 #91 moves them DOWN by one row and C4 back UP by one,
+#      where each row writes what its neighbour has just read: rows that overlap in time smear here and nowhere above.
+#      C5 #87 copies 603 rows from the slot. C is read back 14 x 603, so a lost, extra or shifted row or column shows.
 #
 # Source @ (300,100), 64 wide, four 16-row bands (so row position is identifiable):
 #   rows 0-15 RED 0xFF0000 · 16-31 GREEN 0x00FF00 · 32-47 YELLOW 0xFFFF00 · 48-63 CYAN 0x00FFFF
@@ -25,6 +28,8 @@
 #   A2:     74 #90 nonzero · 75 shm_read nonzero · 76 REUSED read bands wrong (⇒ coherence fix regressed)
 #   B-flat: 77 #91 nonzero · 78 verify readback failed · 79 top-down dest bands wrong
 #   B-down: 80 #91 nonzero · 81 verify readback failed · 82 bottom-up dest bands wrong · 83 over-copy past dest
+#   C:      84 a call in it was refused, timed out or faulted (read the log) · 85 C1 wrong · 86 C2 wrong · 87 C3 wrong ·
+#           88 C4 wrong · 89 C5 wrong · 106 screen under 660 rows: A and B passed, C did not run
 
 var cap_pix[8192];                 # module-global ⇒ N x u64 = 65536 B = 128*128*4 (readback landing buffer)
 
@@ -46,6 +51,32 @@ fn check_bands(): i64 {
     if (cap_px(10, 20, 64) != 0x0000FF00) { return 2; }   # B1 green  (rows 16-31)
     if (cap_px(10, 40, 64) != 0x00FFFF00) { return 3; }   # B2 yellow (rows 32-47)
     if (cap_px(10, 60, 64) != 0x0000FFFF) { return 4; }   # B3 cyan   (rows 48-63)
+    return 0;
+}
+
+# Arm C's rows: 12 wide at (20,30), captured 14 x 603 from (19,29) so there is background on every side.
+fn row_col(r): i64 { return 0x00400000 | (r * 113); }              # 600 different colours, none the background
+# What capture row `y` holds after step `mode`: 1 one colour, 2 painted, 3 moved down by one, 4 moved back up by one.
+# A move leaves the row it moved away from as it was, so 3 has the first row twice and 4 the last.
+fn row_want(mode, y): i64 {
+    if ((y == 0) || (y == 602)) { return 0x00000080; }
+    if (mode == 3) { if (y == 1) { return row_col(0); } return row_col(y - 2); }
+    if (y == 601) { if (mode == 4) { return row_col(599); } return 0x00000080; }
+    if (mode == 1) { return 0x00C06030; }
+    return row_col(y - 1);
+}
+fn rows_check(mode): i64 {
+    var y = 602;
+    while (y >= 0) {
+        var x = 0;
+        while (x < 14) {
+            var want = row_want(mode, y);
+            if ((x == 0) || (x == 13)) { want = 0x00000080; }
+            if ((cap_px(x, y, 14) & 0xFFFFFF) != want) { return 1; }
+            x = x + 1;
+        }
+        y = y - 1;
+    }
     return 0;
 }
 
@@ -104,6 +135,31 @@ fn gpucopy_main(): i64 {
     # Over-copy guard: the move wrote dst rows [132,196); row 196 must be untouched blue background.
     var ro = cap_read(id, 300, 196, 64, 4);
     if (ro == 0) { if (cap_px(10, 0, 64) != 0x00000080) { syscall(74, id); return 83; } }
+
+    # C — 600 rows. Every rectangle above fits in one submission; these take three, and the moves are by one row.
+    if (bbh < 660) { syscall(74, id); return 106; }
+    var at = (30 * 65536) + 20;
+    var down = (31 * 65536) + 20;
+    var size = (600 * 65536) + 12;
+    if (syscall(88, 0x00C06030, size, at) != 0) { syscall(74, id); return 84; }
+    if (cap_read(id, 19, 29, 14, 603) != 0) { syscall(74, id); return 84; }
+    if (rows_check(1) != 0) { syscall(74, id); return 85; }
+    var r = 0;
+    while (r < 600) {
+        if (syscall(88, row_col(r), 65536 + 12, ((30 + r) * 65536) + 20) != 0) { syscall(74, id); return 84; }
+        r = r + 1;
+    }
+    if (cap_read(id, 19, 29, 14, 603) != 0) { syscall(74, id); return 84; }
+    if (rows_check(2) != 0) { syscall(74, id); return 86; }
+    if (syscall(91, at, size, down) != 0) { syscall(74, id); return 84; }
+    if (cap_read(id, 19, 29, 14, 603) != 0) { syscall(74, id); return 84; }
+    if (rows_check(3) != 0) { syscall(74, id); return 87; }
+    if (syscall(91, down, size, at) != 0) { syscall(74, id); return 84; }
+    if (cap_read(id, 19, 29, 14, 603) != 0) { syscall(74, id); return 84; }
+    if (rows_check(4) != 0) { syscall(74, id); return 88; }
+    if (syscall(87, id, (603 * 65536) + 14, (29 * 65536) + 60) != 0) { syscall(74, id); return 84; }
+    if (cap_read(id, 60, 29, 14, 603) != 0) { syscall(74, id); return 84; }
+    if (rows_check(4) != 0) { syscall(74, id); return 89; }
 
     sys_gpu_present();                                 # optional glance-check; exit code is the verdict
     syscall(74, id);

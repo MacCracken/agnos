@@ -2703,6 +2703,7 @@ fn shm_create_gpu(size) {
     if (gpu_present == 0) { return 0 - 1; }
     if (gpu_arena_mc == 0) { return 0 - 1; }
     if (gpu_arena_phys == 0) { return 0 - 1; }
+    if (gpu_cpdma_owed() != 0) { return 0 - 1; }        # a timed-out copy may still write a window it was given
     # Carveout bases, derived from the arena globals (arena = base + GPU_VM_ARENA_OFF on both sides).
     var cpu_carve = gpu_arena_phys - GPU_VM_ARENA_OFF;
     var mc_carve  = gpu_arena_mc   - GPU_VM_ARENA_OFF;
@@ -2775,10 +2776,9 @@ fn gpu_blit_shm_sys(id, wh, dstxy) {
     if (gpu_bb_back != 0) { tgt = gpu_bb_b_mc; }
     var dst_mc = tgt + dy * gpu_bb_pitch + dx * 4;
     # ⛔⛔ ONE PACKET WHEN THE BLIT IS CONTIGUOUS — 1.56.44. `gpu_cp_dma_blit` issues ONE CP-DMA PACKET
-    # PER ROW, each arming a fence, kicking the ring and spin-waiting. The 1.56.30 burn measured that
-    # shape exactly (`gpu.cyr:884-888`): an 800x600 clear = 600 packets = **89 ms**, a two-point fit
-    # isolating **91.5 us PER ROW** — dispatch-shaped, not bandwidth-shaped.
-    # ⛔ At 1440 rows that is ~132 ms for a fullscreen composite, against the ~10.58 ms CPU fallback it
+    # PER ROW, and through 1.58.2 waited for each: 108 us a row on the 1.56.30 burn, dispatch-shaped and not
+    # bandwidth-shaped.
+    # ⛔ At 1440 rows that was ~155 ms for a fullscreen composite, against the ~10.58 ms CPU fallback it
     # is supposed to beat. Raising the slot to 16 MB let a fullscreen surface THROUGH this path for the
     # first time, so without this the multi-page work would have made the case it exists for **12x
     # worse** while every gate still read green.
@@ -2788,9 +2788,8 @@ fn gpu_blit_shm_sys(id, wh, dstxy) {
     # collapsed to one packet; `#87` never did.
     # ⚠ Guarded on ALL THREE conditions, not just dx: a partial-width window is a real rect and MUST
     # keep the per-row path, or its rows would be written over the destination's stride as one run.
-    # ⚠ CP-DMA BYTE_COUNT is 26 bits (~64 MiB) and is MASKED, not checked, at `gpu_cpdma_submit`
-    # (`bytes & GPU_CPDMA_MAX`) — so a count above it would silently wrap. 16 MB is well inside, and
-    # the check below is explicit rather than trusting the slot cap to stay smaller than the field.
+    # ⚠ CP-DMA BYTE_COUNT is 26 bits (~64 MiB) and `gpu_cpdma_submit` refuses more, so a larger surface takes the
+    # row path below instead of failing.
     if (dx == 0) {
         if (row == gpu_bb_pitch) {
             if ((row * h) <= GPU_CPDMA_MAX) {
@@ -2911,15 +2910,9 @@ fn gpu_blit_bb_sys(srcxy, wh, dstxy) {
     # Downward overlapping move ⇒ copy rows bottom-up so each source row is read before the destination row
     # one place above it (which shares its pixels) is overwritten. Upward/non-overlapping is safe top-down.
     if (dy > sy) {
-        var i = h;
-        var s = 0;
-        var d = 0;
-        while (i > 0) {
-            i = i - 1;
-            s = tgt + (sy + i) * gpu_bb_pitch + sx * 4;
-            d = tgt + (dy + i) * gpu_bb_pitch + dx * 4;
-            if (gpu_cp_dma(d, s, row) != 1) { return 0 - 1; }
-        }
+        var s = tgt + (sy + h - 1) * gpu_bb_pitch + sx * 4;
+        var d = tgt + (dy + h - 1) * gpu_bb_pitch + dx * 4;
+        if (gpu_cp_dma_blit(d, 0 - gpu_bb_pitch, s, 0 - gpu_bb_pitch, row, h) != 1) { return 0 - 1; }
         return 0;
     }
     var src_mc = tgt + sy * gpu_bb_pitch + sx * 4;

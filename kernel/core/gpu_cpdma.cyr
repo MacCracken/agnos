@@ -1,0 +1,149 @@
+# gpu_cpdma.cyr — CP-DMA: the GPU's memory fill and copy, submitted on the compute ring. Included right after
+# gpu.cyr, whose ring, lock and wait it uses. tests/gpu/cpdmagate.cyr includes THIS file and runs what it emits.
+#
+# A PM4 DMA_DATA packet (op 0x50) on the MEC compute ring. CONTROL's CP_SYNC holds the ME until the packet's writes
+# are acknowledged, and SRC_SEL / DST_SEL address memory directly, past GL2, so no ACQUIRE_MEM is needed. BYTE_COUNT
+# is raw bytes in 26 bits. ENGINE is ME: the MEC has no PFP. (The shader side emits the ACQUIRE_MEM packets a change
+# of engine needs, before each dispatch and after the last.) A WRITE_DATA marker (DST_SEL=5) after the last packet is
+# what the CPU waits for; CP_SYNC orders it behind the writes, so a visible marker means they are in memory.
+# WEDGE-SAFE: the wait is bounded, and bus-master is off, so no system RAM is reachable. ⚠ ONLY AN ADDRESS OUTSIDE THE
+# FRAMEBUFFER APERTURE FAULTS. A wrong one inside it writes real memory and answers 1: the callers' bounds are the
+# only guard.
+#
+# ⭐ ONE WAIT FOR MANY ROWS. A rectangle is one packet per row, since its rows are not one run of memory. Through
+# 1.58.2 each row was its own submission with its own wait, 108 us apiece on iron (1.56.30). The rows now go in one
+# after another behind one marker, GPU_CPDMA_ROWS at a time.
+# ⛔ EVERY ROW KEEPS CP_SYNC. The overlapping moves of #91 read rows that a later row writes, so a row must be
+# finished before the next one starts. For the same reason a copy is never merged into one packet here, however
+# contiguous it is.
+#
+# Two limits set the chunk. The ring holds 16,384 dwords and a row is 7: 256 rows and their marker are 1,797, and
+# the ring is drained between chunks. And the wait gives up after 100 ms: at 108 us a row, 256 rows end in 28 ms.
+var GPU_CPDMA_ROWS = 256;
+
+# 1 = the last submission's marker had not come when its wait ended, so its packets may still be unread in the ring. No
+# more CP-DMA is queued until it does: a caller that ignores the failure would otherwise overwrite them within ten
+# calls. (Shader dispatches share the ring and do not look at this.) A long #92 batch ahead in the ring sets it on a
+# healthy GPU, and it clears when the ring catches up.
+var gpu_cpdma_stuck = 0;
+# The recovery ladder emptied the ring (gpu_recover_escalate, which only a GPU_RECOVER kernel can run).
+fn gpu_cpdma_reset() { gpu_cpdma_stuck = 0; return 0; }
+
+# 1 while packets of a timed-out submission are still owed. They read and write the buffers they were given, whoever has
+# those by then, so #86 hands out no window meanwhile.
+fn gpu_cpdma_owed() {
+    if (gpu_cpdma_stuck == 0) { return 0; }
+    if ((load32(gpu_arena_phys + GPU_SDMA_FENCE_SUBOFF) & 0xFFFFFFFF) != GPU_CPDMA_DONE) { return 1; }
+    gpu_cpdma_stuck = 0;
+    return 0;
+}
+
+# Hand the CP the write pointer: select the queue, then LO before HI, which is what it latches on. The caller deselects.
+fn gpu_cpdma_kick() {
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_GRBM_GFX_CNTL, GPU_GRBM_SEL_MEC1_P0_Q0);
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_CP_HQD_PQ_WPTR_LO, gpu_ring_wptr);
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_CP_HQD_PQ_WPTR_HI, 0);
+    return 0;
+}
+
+# Arm the marker and clear the sticky fault status, so a fault read afterwards is this submission's. 1 / 0.
+fn gpu_cpdma_begin() {
+    if (gpu_present == 0) { return 0; }
+    if (gpu_fence_ok == 0) { return 0; }
+    if (gpu_arena_mc == 0) { return 0; }
+    if (gpu_cpdma_owed() != 0) {
+        gpu_cpdma_kick();                                # the same pointer again, in case the first kick was lost
+        gpu_reg32_write(GPU_BASE_GC_0, GPU_R_GRBM_GFX_CNTL, 0);
+        return 0;
+    }
+    store32(gpu_arena_phys + GPU_SDMA_FENCE_SUBOFF, GPU_C2E_NOTYET);
+    gpu_mfence();
+    var fc0 = gpu_reg32(GPU_BASE_GC_0, GPU_R_VM_L2_PROT_FAULT_CNTL);
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_VM_L2_PROT_FAULT_CNTL, fc0 | 0x1);
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_VM_L2_PROT_FAULT_CNTL, fc0);
+    return 1;
+}
+
+# One DMA_DATA packet, 7 dwords. ctl = GPU_CPDMA_CTL_COPY: `src` is an MC address. GPU_CPDMA_CTL_FILL: `src` is the
+# 32-bit value itself. ⚠ `bytes` must fit BYTE_COUNT; both callers check it.
+fn gpu_cpdma_put(ctl, src, dst_mc, bytes) {
+    gpu_ring_put(GPU_PM4_DMA_DATA_HDR);
+    gpu_ring_put(ctl);
+    gpu_ring_put(src & 0xFFFFFFFF);
+    gpu_ring_put((src >> 32) & 0xFFFFFFFF);
+    gpu_ring_put(dst_mc & 0xFFFFFFFF);
+    gpu_ring_put((dst_mc >> 32) & 0xFFFFFFFF);
+    gpu_ring_put(bytes);
+    return 0;
+}
+
+# The marker, the kick and the wait. 1 = done, no fault. A timeout prints gpu_wait_done's forensic block, where
+# (rptr - the chunk's first dword) / 7 is the row the CP had fetched.
+fn gpu_cpdma_end() {
+    var fence_mc = gpu_arena_mc + GPU_SDMA_FENCE_SUBOFF;
+    gpu_ring_put(GPU_PM4_WRITE_DATA_HDR);
+    gpu_ring_put(GPU_PM4_WRITE_DATA_CTL);
+    gpu_ring_put(fence_mc & 0xFFFFFFFF);
+    gpu_ring_put((fence_mc >> 32) & 0xFFFFFFFF);
+    gpu_ring_put(GPU_CPDMA_DONE);
+    gpu_mfence();
+    gpu_cpdma_kick();
+    var done = gpu_wait_done(gpu_arena_phys + GPU_SDMA_FENCE_SUBOFF, GPU_CPDMA_DONE, 100000);
+    gpu_reg32_write(GPU_BASE_GC_0, GPU_R_GRBM_GFX_CNTL, 0);
+    gpu_mfence();
+    if (done != 1) { gpu_cpdma_stuck = 1; return 0; }
+    if (gpu_reg32(GPU_BASE_GC_0, GPU_R_VM_L2_PROT_FAULT_STATUS) != 0) { return 0; }
+    return 1;
+}
+
+# One packet, waited for. Refuses a size BYTE_COUNT cannot hold: through 1.58.2 it was masked, and a short transfer
+# answered 1.
+fn gpu_cpdma_submit(ctl, src, dst_mc, bytes) {
+    if (bytes < 1) { return 0; }
+    if (bytes > GPU_CPDMA_MAX) { return 0; }
+    if (gpu_cpdma_begin() != 1) { return 0; }
+    gpu_cpdma_put(ctl, src, dst_mc, bytes);
+    return gpu_cpdma_end();
+}
+
+# `rows` packets of `row_bytes`, in order, GPU_CPDMA_ROWS to a wait. The strides may be negative (a bottom-up move).
+# 1 when every row landed; 0 at the first chunk that failed, with the chunks before it in memory.
+fn gpu_cpdma_rows(ctl, src, src_stride, dst_mc, dst_stride, row_bytes, rows) {
+    if (row_bytes < 1) { return 0; }
+    if (row_bytes > GPU_CPDMA_MAX) { return 0; }
+    var y = 0;
+    while (y < rows) {
+        var end = y + GPU_CPDMA_ROWS;
+        if (end > rows) { end = rows; }
+        if (gpu_cpdma_begin() != 1) { return 0; }
+        while (y < end) {
+            gpu_cpdma_put(ctl, src + y * src_stride, dst_mc + y * dst_stride, row_bytes);
+            y = y + 1;
+        }
+        if (gpu_cpdma_end() != 1) { return 0; }
+    }
+    return 1;
+}
+
+# gpu_cp_dma — hardware COPY `bytes` from src_mc to dst_mc (both GPU MC addresses, dword-aligned). 1 ok / 0 fail.
+fn gpu_cp_dma(dst_mc, src_mc, bytes) {
+    return gpu_cpdma_submit(GPU_CPDMA_CTL_COPY, src_mc, dst_mc, bytes);
+}
+# gpu_cp_dma_fill — hardware FILL: write the 32-bit `val` across `bytes` at dst_mc. No source read. 1 ok / 0 fail.
+fn gpu_cp_dma_fill(dst_mc, val, bytes) {
+    return gpu_cpdma_submit(GPU_CPDMA_CTL_FILL, val & 0xFFFFFFFF, dst_mc, bytes);
+}
+# gpu_cp_dma_fill_rect — hardware RECT FILL: `val` across `row_bytes` on each of `rows` rows, `dst_stride` apart. The
+# primitive behind gpu_fill#85 and gpu_fill_rect#88. Rows that touch are one run, so they are one packet while it can
+# hold them. 1 / 0.
+fn gpu_cp_dma_fill_rect(dst_mc, dst_stride, val, row_bytes, rows) {
+    if ((row_bytes == dst_stride) && (rows > 0)) {
+        if (row_bytes * rows <= GPU_CPDMA_MAX) { return gpu_cp_dma_fill(dst_mc, val, row_bytes * rows); }
+    }
+    return gpu_cpdma_rows(GPU_CPDMA_CTL_FILL, val & 0xFFFFFFFF, 0, dst_mc, dst_stride, row_bytes, rows);
+}
+# gpu_cp_dma_blit — hardware 2D rect BLIT: copy `rows` rows of `row_bytes` from src_mc to dst_mc with independent row
+# strides, in row order. Moves a window or a region FB->FB, and scrolls. 1 / 0. All MC addresses.
+fn gpu_cp_dma_blit(dst_mc, dst_stride, src_mc, src_stride, row_bytes, rows) {
+    return gpu_cpdma_rows(GPU_CPDMA_CTL_COPY, src_mc, src_stride, dst_mc, dst_stride, row_bytes, rows);
+}

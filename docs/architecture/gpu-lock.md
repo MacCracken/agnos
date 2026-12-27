@@ -68,7 +68,7 @@ The shutdown quiesce sets `gpu_present = 0` under the lock, so no GPU call rings
 - `console_lock` (every `kprint`)
 - `slot_lock` (`shm_hold`)
 - `tlb_shoot_lock` and heap / pmm (a write-combining remap)
-- `fs_lock` (`klug_spill`, from a dispatch timeout's forensic dump, the arena audit and the HDMI modeset)
+- `fs_lock` (`klug_spill`, from a dispatch or CP-DMA timeout's forensic dump, the arena audit and the HDMI modeset)
 
 So `gpu_lock < fs_lock`, and nothing may wait for `gpu_lock` while holding `fs_lock`.
 

@@ -8,7 +8,8 @@
 # cannot fail in practice.
 #
 # ⚠ SCOPE, STATED HONESTLY: this runs texlist, bigate, bimodel, texgate, rtaudit, depthgate, perspbits, perspdiv, perspgate, perspmodel,
-# depthmodel, depthdiv, moderaster and — added 1.56.44 — edgeasm, asmagree, shaderasm, shaderexec and pm4lint. It
+# depthmodel, depthdiv, moderaster, — added 1.56.44 — edgeasm, asmagree, shaderasm, shaderexec, pm4lint, and
+# cpdmagate. It
 # does NOT run doomcol, doomwall, edgemodel or refraster — those are equally host-runnable and
 # equally unwired, and adding them is a separate bite rather than something smuggled in beside a rung.
 # ⚠ This line has gone stale twice as oracles were added; it is the drift the tree keeps finding in
@@ -62,6 +63,10 @@
 # to that function would not move it. Do not cite it as a gate on dispatch emission — that gate does
 # not exist, and building one needs a host-side ring stub the kernel's kmode build cannot currently
 # provide.
+#
+# ⭐ cpdmagate IS THAT GATE FOR THE CP-DMA HALF: it includes kernel/core/gpu_cpdma.cyr itself, stubs the ring and the
+# registers around it, and runs what the file emits on a small command processor, comparing memory with a plain loop.
+# The dispatch emission above is still unobserved.
 #
 # ⚠ Their pass is the first empirical answer to the mabda/agnos pin question: mabda pins cyrius
 # 6.5.3, agnos's manifests pin 6.4.78, and `gfx9_encode.cyr` compiles inside agnos's test tree
@@ -243,7 +248,7 @@ rc=0
 #   gutted oracle prints. Healthy volumes that day, in list order: texlist 25, bigate 11, bimodel 15,
 #   texgate 33, rtaudit 13, depthgate 30, depthmodel 38, depthdiv 19, perspbits 27, perspdiv 32,
 #   perspgate 18, perspmodel 30, moderaster 66, edgeasm 30, asmagree 78, shaderasm 7, shaderexec 14,
-#   pm4lint 20. Re-measure after a run with:
+#   pm4lint 20. cpdmagate, added 2026-12-26, prints 10. Re-measure after a run with:
 #       for f in build/check-logs/host-gpu-*.log; do printf '%s %s\n' "$f" "$(LC_ALL=C grep -ac . "$f")"; done
 #   A floor that trips after a prose edit is reporting that the measurement is stale: RE-MEASURE and
 #   raise it in the same edit. Deleting the number to make the gate quiet puts the hole back.
@@ -262,11 +267,11 @@ rc=0
 # ⚠ NAME AND FLOOR TRAVEL TOGETHER as `name:floor` on one line. A parallel array of floors is the
 #   drift shape this file's own header warns about twice ("this line has gone stale twice as oracles
 #   were added"); a pair that must be edited as one cannot half-rot.
-ORACLE_FLOOR_TOTAL=18
+ORACLE_FLOOR_TOTAL=19
 N_ORACLES=0
 for spec in texlist:16 bigate:7 bimodel:10 texgate:22 rtaudit:8 depthgate:20 depthmodel:25 \
             depthdiv:12 perspbits:18 perspdiv:21 perspgate:12 perspmodel:20 moderaster:44 \
-            edgeasm:20 asmagree:52 shaderasm:6 shaderexec:9 pm4lint:13; do
+            edgeasm:20 asmagree:52 shaderasm:6 shaderexec:9 pm4lint:13 cpdmagate:7; do
     t="${spec%%:*}"
     floor="${spec##*:}"
     N_ORACLES=$((N_ORACLES + 1))

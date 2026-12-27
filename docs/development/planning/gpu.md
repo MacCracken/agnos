@@ -231,8 +231,8 @@ Shader blobs (dwords — the committed `*_write()` table in `gpu.cyr` is the aut
 - **CP-DMA** (all three 2D primitives green in one boot, `cpdma-copy-fill-blit-verified-iron-0722.txt`): hardware copy (4 KB, dst==src) · fill
     (4 KB, all=pattern) · blit (8 rows, strides deliberately different 256→320 B, untouched padding asserted ⇒ real per-row stride addressing).
     7-dword PM4 `DMA_DATA` (op 0x50) on the MEC compute ring; MC-direct `SRC/DST_SEL=0` gives CPU-visible DRAM with no `ACQUIRE_MEM`. BYTE_COUNT
-    is 26 bits (~64 MiB), so a 32 MB clear fits ONE packet. ⚠ `gpu_cpdma_submit` **masks** an over-large byte count rather than rejecting it —
-    silently truncates and reports success.
+    is 26 bits (~64 MiB), so a 32 MB clear fits ONE packet. `gpu_cpdma_submit` refuses a larger byte count (through 1.58.2 it masked it,
+    cut the transfer short and reported success).
 - **Coherence (S3, all four arms, two burns)**: CP-DMA and shaders are in different coherence domains and BOTH packets are required at EVERY
     transition in EITHER direction. CP-DMA neither snoops GL2 on read nor invalidates on write. Measured negative evidence: **4096-of-4096
     dwords stale** without the post-dispatch write-back. ⚠ **Keep BOTH captures** — the INV=off arm is NOT stable across runs: run 1 read `S3-D
