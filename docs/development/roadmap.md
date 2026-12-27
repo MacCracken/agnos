@@ -3,7 +3,7 @@
 <!-- TOOLING ANCHOR: scripts/version-bump.sh seds ONLY the version numbers in `> **Current**: vX.Y.Z`
      and `Built with cyrius X.Y.Z`. Delete either anchor and that sed becomes a silent no-op. -->
 
-> **Current**: v1.58.2 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
+> **Current**: v1.58.3 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
 
 Forward only: an item that ships leaves this file, and [`../../CHANGELOG.md`](../../CHANGELOG.md) carries it. The syscall contract is
 [`agnos-userland-abi.md`](agnos-userland-abi.md). GPU and display work is planned in [`planning/gpu.md`](planning/gpu.md) and nowhere else. The ship
@@ -25,7 +25,7 @@ The agnosticos ship ladder (operator, 2026-12-10) puts three things next, in thi
 
 | Line | What it is | State |
 |---|---|---|
-| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2). Left: fixes from the hardware run · cyrius 6.8.1 with the `#117`–`#120` peers · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
+| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3). Left: fixes from the hardware run · cyrius 6.8.1 with the `#117`–`#120` peers · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
 | **1.59.x** Intel platform (templemount i9) | First deliverable: the **i225-V ethernet driver**. Also the first machine that can test VT-d on a real unit (archaemenid is AMD) | after 1.58.x (operator, 2026-12-21) |
 | **1.6x** aarch64 / Pi | Compiles and links, never booted: [the port's starting list](#aarch64-the-ports-starting-list) | after Intel |
 | **1.7x** radios | WiFi (firmware, MLME, a WPA2/3 supplicant) and USB Bluetooth (HCI, L2CAP, RFCOMM / GATT). Nothing exists yet, on purpose. To confirm: one cycle or two | — |
@@ -42,7 +42,8 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 
 | Check | What it settles |
 |---|---|
-| **`gplk iron`** on 1.58.1, then on 1.58.2 | Closes the last open issue, [`2026-12-21-gpu-syscalls-have-no-lock-between-cpus`](issues/2026-12-21-gpu-syscalls-have-no-lock-between-cpus.md). Two programs fill their own rectangles in their own colours. Run from agnsh with no compositor; `tests/gpulock` has to be on the image |
+| **`gplk iron`** on 1.58.1, then on 1.58.2 or later | Closes the last open issue, [`2026-12-21-gpu-syscalls-have-no-lock-between-cpus`](issues/2026-12-21-gpu-syscalls-have-no-lock-between-cpus.md). Two programs fill their own rectangles in their own colours. Run from agnsh with no compositor; `tests/gpulock` has to be on the image |
+| **`/bin/gpucopy`, then the desktop** (1.58.3) | `gpucopy` must exit 95 before any other GPU program runs: its arm C is the only on-hardware check that rows sent back to back keep their order (87 or 88 = they do not). Then aethersafha 0.18.4's `per GPU frame` line gives fill time and fill packets. On 2026-08-22, with one terminal up throughout, a frame took 150.4 ms for about 1,430 rows, 105 µs each; still near 105 µs a packet means the wait was not the cost. Steps: aethersafha `docs/development/burn-card-next.md` §1a |
 | **It boots** (1.57.12) | The image now carries the first stack, so only a boot proves the firmware left its span free (`gnoboot: fail @ AP` otherwise). Read the two `boot: … OK` lines; no `PANIC: BSP boot stack red zone` |
 | **Waits, switches and deaths** (1.57.6 – 1.58.0) | `int 0xE0` / `0xE1`, the idle park, a death in the timer interrupt, the `#44` / `#108` kicks, threads: on Zen, not TCG |
 | **Drivers through the direct map** (1.57.8 – 1.57.10) | xHCI, NVMe, AHCI, HDA, r8169. AHCI port recovery on a real controller. The USB-storage bounce page |
@@ -120,7 +121,6 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 
 | Item | What is left | Target | Waits on |
 |---|---|---|---|
-| **Does one wait per 256 rows hold on iron?** | Built and unreleased (`CHANGELOG`): the rows of a `#87`, `#88`, `#90` or `#91` rectangle share one completion marker. First `run /bin/gpucopy`, exit 95: its arm C is the only on-hardware check that rows sent back to back keep their order. Then the desktop: on 2026-08-22, with one terminal up throughout, aethersafha took 150.4 ms for about 1,430 rows, 105 µs each. Its `per GPU frame` log line now gives fill time and fill packets; near 105 µs a packet the change bought nothing. aethersafha's burn card has the steps | unslotted | the desktop burn |
 | **Derive the carveout layout from the card's memory** | Every region is a fixed offset for archaemenid's 3,072 MB. On any other size the audit fails and render targets are refused. Put the render targets at the top and scale the slots; `check-carveout.sh` needs a run-time twin | unslotted | a second GPU to check it |
 | **5K and 8K displays** | 58,982,400 and 132,710,400 bytes a frame, over the 32 MB slot. Slot count against slot size is an operator call. Keep the slots uniform: the index is the address | unslotted | the row above |
 | **The `#92` op table, and a gate for it** | The ABI doc stops at op `0x08` and reason 20; the kernel ships `0x10` and 29. The lasting fix is a check that compares the two, as `syscall-abi-check.sh` does for numbers | unslotted | — |

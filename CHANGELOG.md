@@ -20,7 +20,7 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
-## [Unreleased] — one GPU wait per 256 rows
+## [1.58.3] — 2026-12-26 — one GPU wait per 256 rows
 
 **Built, gated on QEMU and on a host model of the ring, NOT burned**: QEMU drives no GPU. No number minted.
 
