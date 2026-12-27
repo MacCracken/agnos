@@ -20,6 +20,40 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [Unreleased] — a TLB shootdown waits for a busy CPU
+
+No number minted.
+
+### Fixed — a CPU in a long system call was given up on
+
+- **A shootdown's sender waits one second of real time** (`TLB_SHOOT_WAIT_MS`), and at least 2,000,000 turns of its loop. It waited the turns
+  alone, which is 47 ms on archaemenid. A system call runs with interrupts off, so a CPU inside one answers when it returns, and a GPU call can
+  wait 100 ms for the device. A sender that gave up freed the pages while that CPU could still hold their old translations.
+- **A CPU that waits for `fs_lock` or a disk's lock answers shootdowns** from the spin (`fs_spin_lock`, `nvme_spin_lock`, `ahci_spin_lock`,
+  `vblk_spin_lock` and `msc_spin_lock` call `tlb_service_self`). `fs_lock` is held for whole ZFS commits, and a flush holds the disk's lock for up
+  to 30 s; a system call waits for either with interrupts off.
+- **Requests are numbered.** The answers were one shared count, so an answer that arrived after its sender had given up counted for the next
+  request, which could return before every CPU had flushed. The interrupt handler also takes the request before it flushes, not after.
+- **A CPU that owes an answer is not waited for again** until it has looked at a request: it gets 1 ms (`TLB_SHOOT_OWED_MS`). `munmap` sends one
+  shootdown for each 2 MB page: 16 MB beside a silent CPU takes 0.01 s, and took 3.7 s with the full wait for every page.
+
+A sender holds its CPU with interrupts off while it waits, up to a second for a CPU that is dead. On CPU 0 no tick runs meanwhile. The
+measuring operations of `gpu_modeset_op#93` hold their CPU for 2 s and 5 s, so a shootdown sent during one still gives up.
+
+### Changed — gates
+
+- `gpu-lock-smoke`, `-smp 4`, has six new phases: `SILENT` (a CPU answers nothing for 300 ms and is waited for), `FSWAIT` and `DISKWAIT` (a CPU
+  waits 1.5 s for `fs_lock` or the disk's lock and answers), `DEAD` (silent for 5 s: one sender gives up, the later ones go on), `UNMAP` (16 MB
+  unmapped meanwhile in less than 2.5 s) and `BACK` (that CPU is waited for in full again). `gpu_recover_op#94`'s arm `'LKSL'` drives them,
+  in a `GPU_LOCK_SELFTEST` kernel only. 51 checks over both boots; `gpu-lock.md` lists the broken
+  kernels that fail them.
+- The boot self-test covers the request numbers and the give-up rule, and every smoke that denies latched invariant lines now denies its
+  `tlb: HANDSHAKE PRIMITIVES BROKEN`. No gate read that line.
+
+### Docs
+
+- `gpu-lock.md` and `smp.cyr` said that a GPU window's write-combining remap sends a shootdown. It flushes only the calling CPU.
+
 ## [1.58.3] — 2026-12-26 — one GPU wait per 256 rows
 
 **Built, gated on QEMU and on a host model of the ring, NOT burned**: QEMU drives no GPU. No number minted.

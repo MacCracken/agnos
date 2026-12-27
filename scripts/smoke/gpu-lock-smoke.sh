@@ -11,9 +11,14 @@
 #                table: values intact, all 16 slots creatable afterwards, and (-smp 4) frees landed during a call and were deferred
 #   SILENT       (-smp 4) one CPU answers nothing for 300 ms, three times, while two hammers' calls send shootdowns: each has to
 #                be waited for. Through 1.58.3 a sender gave up after 2,000,000 turns of a pause loop, 47 ms on the desktop machine
+#   FSWAIT       (-smp 4) one process holds the file-system lock for 1,500 ms, as a long ZFS commit does; another opens files,
+#                so it waits for that lock with interrupts off, and no shootdown may give up on it
+#   DISKWAIT     (-smp 4) the same with the NVMe disk's lock, as a flush holds it
 #   REPORT       #94's arm 'LKRE' prints the kernel's counters:
 #                `gpu-lock: enters= contended= overlap= shoots= tlb_timeouts= isr_busy= isr_won= restores= owner= shm_deferred=`
-#   DEAD         (-smp 4, last) the same with one silence of 4,000 ms: the sender gives up after a second and the machine goes on
+#   DEAD UNMAP   (-smp 4) SILENT with one silence of 5,000 ms: one sender gives up after a second, the later ones do not wait for
+#                that CPU again, and 16 MB unmapped meanwhile (one shootdown per 2 MB) takes less than 2.5 s
+#   BACK         (-smp 4) SILENT again, on the CPU that was silent in DEAD: it is waited for in full
 # Verdicts per boot: overlap 0 (no two holders), tlb_timeouts 0 (a CPU spinning on the lock answers the holder's shootdown),
 # restores 18 and owner -1 (every owner's screen went back, the owed ones included), shootdowns sent; at -smp 4 the lock was
 # contended and at least one interrupt death found it busy (the owed path ran); at -smp 1 nothing contended (a holder is
@@ -71,7 +76,7 @@ for SMP in ${GPLK_SMP:-1 4}; do
     strings "$LOG" | grep -E "GPLK-|gpu-lock:|tlb-wait:|gpu: lock|PANIC|kybernet: (emergency|shell)" | sed 's/^/    /'
     echo "  -- -smp $SMP verdicts --"
     if strings "$LOG" | grep -q "gpu: lock primitives OK"; then ok "[$SMP] the lock's hand-asm primitives move the real global"; else bad "[$SMP] the lock's hand-asm primitives move the real global"; fi
-    PHASES="CALLS RACE OWNERS CHURN REPORT"; [ "$SMP" = 1 ] || PHASES="CALLS RACE OWNERS CHURN SILENT REPORT DEAD"
+    PHASES="CALLS RACE OWNERS CHURN REPORT"; [ "$SMP" = 1 ] || PHASES="CALLS RACE OWNERS CHURN SILENT FSWAIT DISKWAIT REPORT DEAD UNMAP BACK"
     NPH=$(echo "$PHASES" | wc -w)
     for p in $PHASES; do
         if strings "$LOG" | grep -qE "GPLK-$p-OK"; then ok "[$SMP] $p"; else bad "[$SMP] $p ($(strings "$LOG" | grep -E "GPLK-(FAIL-)?$p" | head -1))"; fi
@@ -91,10 +96,24 @@ for SMP in ${GPLK_SMP:-1 4}; do
         [ "$OW" = -1 ] && ok "[$SMP] the console owns the scanout at the end (owner -1)" || bad "[$SMP] owner=$OW at the end: a dead process still owns the screen"
         if [ "$SMP" != 1 ]; then
             ST="$(twait SILENT timeouts)"; SL="$(twait SILENT longest_us)"; DT="$(twait DEAD timeouts)"; DL="$(twait DEAD longest_us)"
+            FT="$(twait FSWAIT timeouts)"; BT="$(twait BACK timeouts)"; BL="$(twait BACK longest_us)"; DP="$(twait DEAD passed)"
+            KT="$(twait DISKWAIT timeouts)"; DS="$(twait DEAD shortest_us)"
+            FO="$(strings "$LOG" | grep -oE 'GPLK-OPENER .*longest_us=[0-9]+' | sed 's/.*longest_us=//' | sed -n 1p)"
+            KO="$(strings "$LOG" | grep -oE 'GPLK-OPENER .*longest_us=[0-9]+' | sed 's/.*longest_us=//' | sed -n 2p)"
             [ "${ST:-x}" = 0 ] && [ "${SL:-0}" -ge 200000 ] && ok "[$SMP] a CPU silent for 300 ms was waited for (longest wait $SL us, 0 gave up)" \
                 || bad "[$SMP] a CPU silent for 300 ms: longest wait ${SL:-none} us, ${ST:-no count} gave up"
-            [ "${DT:-0}" -ge 1 ] && [ "${DL:-0}" -ge 1000000 ] && ok "[$SMP] a CPU silent for 4,000 ms was given up on after $DL us, and the machine went on" \
-                || bad "[$SMP] a CPU silent for 4,000 ms: longest wait ${DL:-none} us, ${DT:-no count} gave up"
+            [ "${FT:-x}" = "${ST:-y}" ] && [ "${FO:-0}" -ge 1000000 ] && ok "[$SMP] a CPU waiting $FO us for the file-system lock answered every shootdown" \
+                || bad "[$SMP] a CPU waiting ${FO:-an unknown time} us for the file-system lock: ${FT:-no count} gave up"
+            [ "${KT:-x}" = "${FT:-y}" ] && [ "${KO:-0}" -ge 1000000 ] && ok "[$SMP] a CPU waiting $KO us for the disk's lock answered every shootdown" \
+                || bad "[$SMP] a CPU waiting ${KO:-an unknown time} us for the disk's lock: ${KT:-no count} gave up in all (${FT:-?} before)"
+            # A full wait for each request gives up 4 or 5 times in 5,000 ms. 2 allows a second CPU the host starved.
+            DN=$(( ${DT:-0} - ${KT:-0} ))
+            [ "$DN" -ge 1 ] && [ "$DN" -le 2 ] && [ "${DL:-0}" -ge 1000000 ] && ok "[$SMP] a CPU silent for 5,000 ms was given up on after $DL us, $DN time(s), and the machine went on" \
+                || bad "[$SMP] a CPU silent for 5,000 ms: longest wait ${DL:-none} us, $DN full waits gave up (1 or 2 expected)"
+            [ "${DP:-0}" -ge 1 ] && [ "${DS:-0}" -ge 900 ] && ok "[$SMP] $DP later shootdowns gave it 1 ms each (shortest $DS us), not a full wait" \
+                || bad "[$SMP] later shootdowns past the CPU that owed an answer: ${DP:-none}, shortest wait ${DS:-none} us (1 or more, 900 us expected)"
+            [ "${BT:-x}" = "${DT:-y}" ] && [ "${BL:-0}" -ge 200000 ] && ok "[$SMP] the CPU that came back is waited for again (longest wait $BL us, 0 gave up)" \
+                || bad "[$SMP] after the silence: longest wait ${BL:-none} us, ${BT:-no count} gave up in all (${DT:-?} before)"
         fi
         if [ "$SMP" = 1 ]; then
             [ "$C" = 0 ] && ok "[$SMP] nothing contended on one CPU (a holder is never switched out)" || bad "[$SMP] contended=$C on one CPU: a holder was switched out"

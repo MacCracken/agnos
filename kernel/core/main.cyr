@@ -349,7 +349,7 @@ idt_set_gate(&idt + 240 * 16, &tlb_isr, 0x08, 0x8E);
 # A wrong [rbp-N] here is silent and would make the whole serialisation decorative; see the
 # function header in apic.cyr for the two precedents that make this worth a boot-time check.
 if (tlb_lock_selftest() == 1) { kprintln("tlb: handshake primitives OK", 28); }
-else { kprintln("tlb: HANDSHAKE PRIMITIVES BROKEN - shootdown serialisation is INERT", 67); }
+else { kprintln("tlb: HANDSHAKE PRIMITIVES BROKEN - TLB shootdowns are not reliable", 66); }
 # 1.58.2 — the same proof for gpu_lock (smp.cyr), before any AP exists. "gpu: LOCK PRIMITIVES BROKEN" is in SMOKE_INVARIANT_DENY.
 if (gpu_lock_primitives_ok() == 1) { kprintln("gpu: lock primitives OK", 23); }
 else { kprintln("gpu: LOCK PRIMITIVES BROKEN - GPU calls are not serialised", 58); }

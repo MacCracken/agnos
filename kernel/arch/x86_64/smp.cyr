@@ -664,6 +664,10 @@ var ahci_lock = 0;
 # forward. Never acquire two backend locks at once; nothing does, and nothing should.
 var vblk_lock = 0;
 var msc_lock  = 0;
+# ⭐ The spin answers TLB shootdowns (tlb_service_self), as gpu_spin_lock's does. fs_lock is held for whole ZFS commits, seconds
+# at worst, and a system call waits here at IF=0: without the answer a sender on a third CPU waited for the commit and gave up
+# on this one. The four disk locks below carry it too: a flush holds one for up to 30 s, and sync#12 and fsync#115 flush
+# without fs_lock. ⚠ The other copies of this function do not: their locks are short holds.
 fn fs_spin_lock() {
     preempt_disable();                                  # 1.57.6 (S3.2): a held plain spinlock is NON-PREEMPTIBLE (see smp.cyr's lock banner)
     var old = 1;
@@ -675,6 +679,7 @@ fn fs_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
+        tlb_service_self();                              # answer a shootdown meanwhile
     }
     return 0;
 }
@@ -711,8 +716,8 @@ fn fs_spin_trylock() {
 # ⭐ 1.57.7 (Path 2, S3.5) — flock_lock: the advisory-lock table (vfs.cyr flock_*). fs_lock < flock_lock < sched_lock:
 # the releases run under fs_lock (vfs_close), and wq_wake (sched_lock) is taken under flock_lock. NEVER held across
 # wq_sleep (the #59 arm drops it first) and never taken in an interrupt body (the lifecycle step's tick-path death
-# chain is the one exception, on a CPL3-interrupted frame only — INV-L2, landed 1.57.7 S7). A byte-for-byte copy of fs_spin_lock /
-# fs_spin_unlock with the global renamed: preempt_disable() first / preempt_enable() last, and the hand-asm slots
+# chain is the one exception, on a CPL3-interrupted frame only — INV-L2, landed 1.57.7 S7). A copy of fs_spin_lock (without its
+# tlb_service_self) / fs_spin_unlock with the global renamed: preempt_disable() first / preempt_enable() last, and the hand-asm slots
 # are the proven ones — lock: `old` at [rbp-0x08], `addr` at [rbp-0x10]; unlock: `addr` at [rbp-0x08]
 # (objdump-checked, S3c report). REGISTER CONTRACT (both asm blocks): in — addr from its slot; out — lock: old
 # from the xchg into [rbp-0x08]; clobbers rax, rcx.
@@ -747,13 +752,14 @@ fn flock_spin_unlock() {
 # submission reuses (done markers, shader blobs), the GRBM select register, the batch state and the back-buffer flip are one
 # machine-wide resource. Taken through gpu.cyr's gpu_enter / gpu_leave, never directly. RANK: the OUTERMOST spinlock — it is
 # taken holding no other spinlock (a syscall may hold its process lock, tg_klock, which sleeps and sits outside this order),
-# and under it a GPU path takes console_lock (kprint), slot_lock (shm_hold), tlb_shoot_lock, heap/pmm (a WC remap) and
+# and under it a GPU path takes console_lock (kprint), slot_lock (shm_hold), heap/pmm (a WC remap) and
 # fs_lock (a modeset's log spill): gpu_lock < fs_lock < everything below. A holder never waits on a queue or yields.
 # TRY-ONLY callers: the console's pan commit (under console_lock) and a death from the timer interrupt. A failed try leaves
 # its work owed (gpu_owed_pid / gpu_pan_owed) for the holder's gpu_leave; see gpu.cyr.
-# The spin answers TLB shootdowns while it waits (tlb_service_self, tlb_shoot_spin_lock's shape): a holder that remaps a
-# GPU window (shm_create_gpu, gpu_blit_arm) sends one and waits for every CPU, and a CPU spinning here at IF=0 would never
-# take the IPI — each waited out TLB_SHOOT_WAIT and the shootdown gave up (a stale-TLB risk).
+# The spin answers TLB shootdowns while it waits (tlb_service_self, tlb_shoot_spin_lock's shape): a CPU spinning here at IF=0
+# takes no IPI, so every shootdown another CPU sends meanwhile (munmap, an address space's teardown) would wait for the holder's
+# whole call. ⚠ A GPU window's remap (vmm_remap_wc_2mb) sends none: it flushes only its own CPU. Under gpu_lock only the
+# GPU_LOCK_SELFTEST hold sends one, to check this spin.
 # Byte copies: lock = tlb_shoot_spin_lock with the global renamed; trylock = fs_spin_trylock; unlock = fs_spin_unlock.
 # REGISTER CONTRACT (all three asm blocks): in — addr from its slot; out — lock / trylock: old from the xchg into
 # [rbp-0x08]; clobbers rax, rcx. Slots: lock / trylock `old` [rbp-0x08], `addr` [rbp-0x10]; unlock `addr` [rbp-0x08].
@@ -770,7 +776,7 @@ fn gpu_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
-        tlb_service_self();                              # answer a shootdown the holder may be waiting on
+        tlb_service_self();                              # answer another CPU's shootdown meanwhile
     }
     return 0;
 }
@@ -948,6 +954,7 @@ fn nvme_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
+        tlb_service_self();                              # answer a shootdown meanwhile (fs_spin_lock)
     }
     return 0;
 }
@@ -972,6 +979,7 @@ fn ahci_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
+        tlb_service_self();                              # answer a shootdown meanwhile (fs_spin_lock)
     }
     return 0;
 }
@@ -999,6 +1007,7 @@ fn vblk_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
+        tlb_service_self();                              # answer a shootdown meanwhile (fs_spin_lock)
     }
     return 0;
 }
@@ -1023,6 +1032,7 @@ fn msc_spin_lock() {
             0x48; 0x87; 0x08;                            # xchg [rax], rcx
             0x48; 0x89; 0x4D; 0xF8;                      # mov [rbp-0x08], rcx (old)
         }
+        tlb_service_self();                              # answer a shootdown meanwhile (fs_spin_lock)
     }
     return 0;
 }

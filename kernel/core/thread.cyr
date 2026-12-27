@@ -238,7 +238,7 @@ fn tg_cpu_mask(l) {
     return gm_m;
 }
 # munmap#28 for a multi-threaded process (sys_munmap validated the range and holds the process lock). The single-threaded
-# path frees each page right after a local invlpg; here another CPU may hold the translation, so: (1) under uref_lock,
+# path flushes every CPU and frees, one page at a time; here a sibling's system call may be using the range, so: (1) under uref_lock,
 # refuse if a sibling's syscall uses the range, else make every entry NOT PRESENT, keeping its frame in the entry (bit 9
 # marks it ours); (2) flush the CPUs running a sibling; (3) only then free the frames. A CPU that starts running a sibling
 # after (1) loads CR3 after it, so it never sees the old entry (tlb_shootdown_mask's CR3 reload orders (1) before the

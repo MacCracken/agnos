@@ -16,9 +16,15 @@
 #            table: every value reads back, and afterwards all 16 slots can be created again (frees during a call are deferred)
 #   SILENT   (two CPUs or more) while two hammers run, a third process keeps its CPU from answering anything for 300 ms, as a long GPU
 #            call does, three times: every shootdown the hammers' calls send in that time has to wait for it
+#   FSWAIT   (two CPUs or more) one process holds the file-system lock for 1,500 ms, as a long ZFS commit does, and another
+#            opens and closes a file: it waits for that lock with interrupts off, and the hammers' shootdowns must not give up on it
+#   DISKWAIT (two CPUs or more) the same with the NVMe disk's lock, held as a flush holds it
 #   REPORT   #94 with the arm 'LKRE': a GPU_LOCK_SELFTEST kernel prints `gpu-lock: enters=... overlap=... owner=...`
-#   DEAD     (two CPUs or more, last) the same with one silence of 4,000 ms, longer than a sender waits: the shootdowns give up and
-#            everything still finishes. `tlb-wait: timeouts=... longest_us=...` after each of the two says what the senders saw
+#   DEAD     (two CPUs or more, after REPORT) SILENT with one silence of 5,000 ms, longer than a sender waits: the first shootdown
+#            gives up, the rest do not wait for that CPU again, and everything finishes. UNMAP: 16 MB unmapped meanwhile, one
+#            shootdown per 2 MB, takes less than 2.5 s
+#   BACK     (two CPUs or more) two silences of 300 ms on the CPU that was silent in DEAD: it is waited for in full again
+#            `tlb-wait: timeouts=... longest_us=... passed=... shortest_us=...` after each of these says what the senders saw
 #
 # `gplk iron [seconds]` (or the driver, where gpu_caps#89 says a GPU, its back buffer and its carveout are there): the issue's
 # own check for the desktop machine. Two painters, each filling its own 64 x 64 rectangle in its own colour with
@@ -387,14 +393,60 @@ fn t_churn() {
     g_check(bad == 0 && got == 16, "CHURN", bad * 100 + got);
     return 0;
 }
-# #94 'LKSL': `ms` of silence on this CPU; 0 prints and clears what the shootdowns' senders saw.
+# #94 'LKSL': `ms` of silence on this CPU, or of something else (gpu_lk_silent's `how`: 1 only on the CPU that was silent last, 2
+# holding the file-system lock, 3 the NVMe disk's); 0 prints and clears what the shootdowns' senders saw.
 fn g_silent(ms) { return syscall(94, 0x4C4B534C, ms, 0, 0); }
-fn role_silent(times, ms) {
+fn role_silent(times, ms, how) {
     var i = 0;
-    while (i < times) { if (g_silent(ms) != 0) { return 1; } syscall(41, 20, 0, 0, 0); i = i + 1; }
+    var tries = 0;
+    while (i < times) {
+        if (syscall(94, 0x4C4B534C, ms, how, 0) == 0) { i = i + 1; syscall(41, 20, 0, 0, 0); }
+        else {
+            if (how != 1) { return 1; }
+            tries = tries + 1;
+            if (tries > 2000) { return 2; }             # another CPU: sleep, and wake on whichever is free
+            syscall(41, 5, 0, 0, 0);
+        }
+    }
     return 0;
 }
-fn t_silent(name, times, ms) {
+# opener <stop shm id>: open and close a file until told to stop, and say how long the longest round took.
+fn role_opener(stop) {
+    var n = 0;
+    var longest = 0;
+    var t0 = g_us();
+    while (g_us() - t0 < 60000000) {
+        store64(&g_sb, 0);
+        syscall(73, stop, &g_sb, 8, 0);
+        if (load64(&g_sb) != 0) { break; }
+        var t1 = g_us();
+        var fd = syscall(7, "/bin/gplk", 9, 0, 0);
+        if (fd < 0) { return 1; }
+        syscall(6, fd, 0, 0, 0);
+        if (g_us() - t1 > longest) { longest = g_us() - t1; }
+        n = n + 1;
+    }
+    g_out("GPLK-OPENER"); g_kv("rounds", n); g_kv("longest_us", longest); g_out("\n");
+    return 0;
+}
+# unmap <delay ms>: 16 MB mapped, and unmapped after the delay: one shootdown for each 2 MB page. Exit 0 when that took less
+# than 2.5 s (a full wait for each page would last until the silence ends). ⚠ A process of its own: the driver is /bin/agnsh, which only runs on CPU 0, and the silence may be there.
+fn role_unmap(delay) {
+    var a = syscall(27, 8 * 0x200000, 0, 0, 0);
+    if (a <= 0) { return 2; }
+    var i = 0;
+    while (i < 8) { store64(a + i * 0x200000, i + 1); i = i + 1; }
+    syscall(41, delay, 0, 0, 0);
+    var t0 = g_us();
+    var r = syscall(28, a, 8 * 0x200000, 0, 0);
+    var us = g_us() - t0;
+    g_out("GPLK-UNMAPPER"); g_kv("ret", r); g_kv("us", us); g_out("\n");
+    if (r != 0) { return 3; }
+    if (us >= 2500000) { return 1; }
+    return 0;
+}
+# `how`: role_silent's. With 2 or 3, the third process holding a lock, a fourth opens files. unmap 1: a fourth unmaps 1,500 ms into the silence.
+fn t_silent(name, times, ms, how, unmap) {
     g_silent(0);                                        # start the longest wait from 0
     var stop = syscall(71, 4096, 0, 0, 0);
     if (stop <= 0) { g_check(0, name, stop); return 0; }
@@ -402,7 +454,9 @@ fn t_silent(name, times, ms) {
     syscall(72, stop, &g_sb, 8, 0);
     store64(&g_pids, g_spawn("hammer", 0, stop, 0, 0));
     store64(&g_pids + 8, g_spawn("hammer", 0, stop, 0, 0));
-    store64(&g_pids + 16, g_spawn("silent", times, ms, 0, 0));
+    if (how >= 2) { store64(&g_pids + 24, g_spawn("opener", stop, 0, 0, 0)); }
+    if (unmap == 1) { store64(&g_pids + 24, g_spawn("unmap", 1500, 0, 0, 0)); }
+    store64(&g_pids + 16, g_spawn("silent", times, ms, how, 0));
     var bad = 0;
     var p = load64(&g_pids + 16);
     if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
@@ -413,6 +467,15 @@ fn t_silent(name, times, ms) {
         p = load64(&g_pids + i * 8);
         if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
         i = i + 1;
+    }
+    if (how >= 2) {
+        p = load64(&g_pids + 24);
+        if (p < 0) { bad = bad + 1; } else { if (g_wait(p) != 0) { bad = bad + 1; } }
+    }
+    if (unmap == 1) {
+        p = load64(&g_pids + 24);
+        if (p >= 0) { p = g_wait(p); }
+        g_check(p == 0, "UNMAP", p);
     }
     syscall(74, stop, 0, 0, 0);
     g_out("GPLK-"); g_out(name); g_kv("times", times); g_kv("ms", ms); g_out("\n");
@@ -452,7 +515,9 @@ fn g_child(role) {
     if (g_eq(role, "hammer") == 1) { return role_hammer(g_atoi(argv(2)), g_atoi(argv(3))); }
     if (g_eq(role, "churn") == 1) { return role_churn(g_atoi(argv(2))); }
     if (g_eq(role, "owner") == 1) { return role_owner(g_atoi(argv(2)), g_atoi(argv(3))); }
-    if (g_eq(role, "silent") == 1) { return role_silent(g_atoi(argv(2)), g_atoi(argv(3))); }
+    if (g_eq(role, "silent") == 1) { return role_silent(g_atoi(argv(2)), g_atoi(argv(3)), g_atoi(argv(4))); }
+    if (g_eq(role, "unmap") == 1) { return role_unmap(g_atoi(argv(2))); }
+    if (g_eq(role, "opener") == 1) { return role_opener(g_atoi(argv(2))); }
     if (g_eq(role, "paint") == 1) { return role_paint(g_atoi(argv(2)), g_atoi(argv(3)), g_atoi(argv(4)), g_atoi(argv(5))); }
     if (g_eq(role, "iron") == 1) {
         var secs = 5;
@@ -477,10 +542,10 @@ fn main(): i64 {
         t_race();
         t_owners();
         t_churn();
-        if (g_ncpu() > 1) { t_silent("SILENT", 3, 300); }
+        if (g_ncpu() > 1) { t_silent("SILENT", 3, 300, 0, 0); t_silent("FSWAIT", 1, 1500, 2, 0); t_silent("DISKWAIT", 1, 1500, 3, 0); }
         else { g_out("GPLK-SILENT-SKIP one CPU: nobody to answer\n"); }
         t_report();
-        if (g_ncpu() > 1) { t_silent("DEAD", 1, 4000); }
+        if (g_ncpu() > 1) { t_silent("DEAD", 1, 5000, 0, 1); t_silent("BACK", 2, 300, 1, 0); }
     }
     g_out("GPLK-DONE"); g_kv("pass", G_PASS); g_kv("fail", G_FAIL); g_out("\n");
     return 0;

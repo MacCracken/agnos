@@ -317,12 +317,14 @@ qemu_assert_booted() {
 #   PANIC: room                              (1.57.12) core/room.cyr: the boot carve-out failed (no 2 MB region, not in
 #                                            the direct map, a pointer not its poison), or a moved array was used
 #                                            before room_init (decoded from CR2 by room_pf_say) — halts
+#   tlb: HANDSHAKE PRIMITIVES BROKEN         apic.cyr tlb_lock_selftest at boot: the shootdown lock, the request numbers or the
+#                                            give-up rule do not do what they say
 # ⚠ NOT denied (a test requires it): "execwait: first scheduled child" (S3b's #37 witness — fg-smoke, run37-smp4);
 #   "virtio-net: TX ring full - frame dropped" (S4: a diagnostic latch, a burst
 #   may legitimately fill the ring); "wq: first cross-CPU resume from a kernel wait" (klug-only witness, waitx P8);
 #   "kbd: line owner reclaimed from a dead process" (klug-only, S3d; S7's KBDNEXT asserts its absence in its phase).
 # kstack-smoke denies this whole pattern too (1.57.7; it carried its own shorter list until then).
-SMOKE_INVARIANT_DENY="sched: refused non-ready pick|sched: exec_and_wait entered with|sched: kernel_resume with|syscall: kernel stack is not the caller|PANIC: Double Fault|PANIC: BSP boot stack red zone|boot: BSP boot stack not loader-pinned|boot: BSP not on its boot stack|boot: region 7 not free RAM|wq: wait primitive entered|wq: arm from a non-running|wq: current is not running|wq: sleep resumed in a non-running|PANIC: wq|sched: resched gate misconfigured|IDLE REFUSED A READY PICK|exec: exec_and_wait is boot-only|fg: IF=0 ring-3 caller|fg: kernel_run_child cannot block|fg: execwait cannot block|fg: execwait wait ended abnormally|net: lock overlap|net: lock missing|proc: orphan zombie recycled|lifecycle: park refused|lifecycle: signal point with preempt held|lifecycle: claimed a kernel continuation|vmm: UC remap of the kernel low 4 MB|PANIC: kernel page fault|PANIC: kernel exception|exc: STUB OVERFLOWED|PANIC: room|gpu: LOCK PRIMITIVES BROKEN"
+SMOKE_INVARIANT_DENY="sched: refused non-ready pick|sched: exec_and_wait entered with|sched: kernel_resume with|syscall: kernel stack is not the caller|PANIC: Double Fault|PANIC: BSP boot stack red zone|boot: BSP boot stack not loader-pinned|boot: BSP not on its boot stack|boot: region 7 not free RAM|wq: wait primitive entered|wq: arm from a non-running|wq: current is not running|wq: sleep resumed in a non-running|PANIC: wq|sched: resched gate misconfigured|IDLE REFUSED A READY PICK|exec: exec_and_wait is boot-only|fg: IF=0 ring-3 caller|fg: kernel_run_child cannot block|fg: execwait cannot block|fg: execwait wait ended abnormally|net: lock overlap|net: lock missing|proc: orphan zombie recycled|lifecycle: park refused|lifecycle: signal point with preempt held|lifecycle: claimed a kernel continuation|vmm: UC remap of the kernel low 4 MB|PANIC: kernel page fault|PANIC: kernel exception|exc: STUB OVERFLOWED|PANIC: room|gpu: LOCK PRIMITIVES BROKEN|tlb: HANDSHAKE PRIMITIVES BROKEN"
 
 # smoke_accel <smp> — the QEMU accelerator + CPU model for a boot at `-smp <smp>` (1.57.6, agnos S3).
 #

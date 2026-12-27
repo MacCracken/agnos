@@ -13876,17 +13876,48 @@ fn gpu_lk_report(arm) {
     kprintln("", 0);
     return 1;
 }
-# A CPU that does not answer: `ms` at IF=0, outside gpu_lock and without tlb_service_self, as a long GPU call is. ms = 0
-# prints what the senders saw since the last report. 1 when `arm` was this one.
-var GPU_LK_SILENT_ARM = 0x4C4B534C;     # 'LKSL'
-fn gpu_lk_silent(arm, ms) {
+# 'LKSL': a CPU that does not answer, for gpu-lock-smoke.sh. `how`:
+#   0  `ms` at IF=0, outside gpu_lock and without tlb_service_self, as a long GPU call is
+#   1  the same, only on the CPU of the last silence of 1,000 ms or more (2 elsewhere: the caller tries again)
+#   2  holds fs_lock for `ms` and answers, as a long ZFS commit does; 3 holds nvme_lock, as a disk flush does
+# ms = 0 prints what the senders saw since the last report. 0 when `arm` is not this one, else 1, or 2 = refused.
+var GPU_LK_SILENT_ARM = 0x4C4B534C;
+var gpu_lk_silent_cpu = 0 - 1;
+fn gpu_lk_silent(arm, ms, how) {
     if (arm != GPU_LK_SILENT_ARM) { return 0; }
-    if (ms > 0) { if (ms <= 5000) { gpu_udelay(ms * 1000); } return 1; }
+    if (ms > 5000) { return 2; }
+    if (ms > 0) {
+        if (how >= 2) { gpu_lk_hold_disk(ms, how); return 1; }
+        if (how == 1) { if (pcpu_cpu() != gpu_lk_silent_cpu) { return 2; } }
+        if (ms >= 1000) { gpu_lk_silent_cpu = pcpu_cpu(); }
+        # A request stays in this CPU's slot until this CPU takes it, also after its sender has given up.
+        var seen = 0;
+        var i = 0;
+        while (i < ms) {
+            gpu_udelay(1000);
+            var req = load64(&pcpu_tlb_pending + pcpu_cpu() * 8);
+            if (seen != 0) { if (req == 0) { kprintln("tlb-wait: a request vanished from its slot", 42); return 2; } }
+            seen = req;
+            i = i + 1;
+        }
+        return 1;
+    }
     kprint("tlb-wait: timeouts=", 19); kprint_num(tlb_shoot_timeouts);
     kprint(" longest_us=", 12); kprint_num(tlb_shoot_longest_us);
+    kprint(" passed=", 8); kprint_num(tlb_shoot_passed);
+    if (tlb_shoot_shortest_us == 1000000000) { tlb_shoot_shortest_us = 0; }
+    kprint(" shortest_us=", 13); kprint_num(tlb_shoot_shortest_us);
     kprintln("", 0);
     tlb_shoot_longest_us = 0;
+    tlb_shoot_shortest_us = 1000000000;
     return 1;
+}
+fn gpu_lk_hold_disk(ms, how) {
+    if (how == 2) { fs_spin_lock(); } else { nvme_spin_lock(); }
+    var i = 0;
+    while (i < ms * 10) { gpu_udelay(100); tlb_service_self(); i = i + 1; }
+    if (how == 2) { fs_spin_unlock(); } else { nvme_spin_unlock(); }
+    return 0;
 }
 fn gpu_lk_isr_note(won) {
     if (won == 1) { gpu_lk_isr_won = gpu_lk_isr_won + 1; } else { gpu_lk_isr_busy = gpu_lk_isr_busy + 1; }
@@ -13900,7 +13931,7 @@ fn gpu_lk_giving() { return 0; }
 fn gpu_lk_fake_owner(pid) { return 0; }
 fn gpu_lk_fake_restore() { return 0; }
 fn gpu_lk_report(arm) { return 0; }
-fn gpu_lk_silent(arm, ms) { return 0; }
+fn gpu_lk_silent(arm, ms, how) { return 0; }
 fn gpu_lk_isr_note(won) { return 0; }
 #endif
 

@@ -67,7 +67,7 @@ The shutdown quiesce sets `gpu_present = 0` under the lock, so no GPU call rings
 
 - `console_lock` (every `kprint`)
 - `slot_lock` (`shm_hold`)
-- `tlb_shoot_lock` and heap / pmm (a write-combining remap)
+- heap / pmm (a write-combining remap)
 - `fs_lock` (`klug_spill`, from a dispatch or CP-DMA timeout's forensic dump, the arena audit and the HDMI modeset)
 
 So `gpu_lock < fs_lock`, and nothing may wait for `gpu_lock` while holding `fs_lock`.
@@ -75,16 +75,24 @@ So `gpu_lock < fs_lock`, and nothing may wait for `gpu_lock` while holding `fs_l
 A holder never waits on a queue, yields or sleeps. Every GPU wait is a bounded busy wait (`gpu_udelay`, the vblank and DCN
 holds, 100 ms completion watchdogs), and a dispatch that times out returns through `gpu_leave` like any other.
 
-The spin answers TLB shootdowns (`tlb_service_self`), as `tlb_shoot_spin_lock` does. A holder that remaps a GPU window
-(`shm_create_gpu`, `gpu_blit_arm`) sends a shootdown and waits for every CPU. A CPU spinning at IF=0 takes no IPI, so without
-the service every such shootdown waited out its limit and gave up, leaving a stale-TLB risk. `tlb_shoot_timeouts` counts
-those since 1.58.2.
+The spin answers TLB shootdowns (`tlb_service_self`), as `tlb_shoot_spin_lock`, `fs_spin_lock` and the four disk locks do. A
+CPU spinning at IF=0 takes no IPI, so without the service every shootdown another CPU sends meanwhile (`munmap`, an address
+space's teardown) would wait for the holder's whole call. A GPU window's write-combining remap (`vmm_remap_wc_2mb`) sends none:
+it flushes only the calling CPU. Under `gpu_lock` only the self-test sends one.
 
-A CPU inside a GPU call answers when the call returns: up to 100 ms of waiting for the device, and about half a second more when a
-timeout spills the log. A sender therefore waits one second of real time (`TLB_SHOOT_WAIT_US`) and at least 2,000,000 turns of its
-loop, so that a sender a hypervisor had stopped looks again before it gives up. Through 1.58.3 it waited the turns alone, which is
-47 ms on archaemenid, less than one of those calls. No other lock is held while a shootdown is sent, so nobody who spins without
-answering can be what the sender waits for.
+**How long a sender waits.** A CPU inside a GPU call answers when the call returns: up to 100 ms of waiting for the device, and
+about half a second more when a timeout spills the log. A sender therefore waits one second of real time (`TLB_SHOOT_WAIT_MS`) and
+at least 2,000,000 turns of its loop, so that a sender a hypervisor had stopped looks again before it gives up. Through 1.58.3 it
+waited the turns alone, 47 ms on archaemenid. The exceptions are the operations of `gpu_modeset_op#93` that measure the refresh
+rate: `PIXCLK` and `RECOMMIT` hold their CPU for about 2 s, `VTOTAL` for about 5 s, and `TRANSMIT` for about 2 s in an `HDMI_ATOM`
+build. A shootdown sent during one gives up (`tlb_shoot_timeouts` counts those).
+
+A sender that gave up leaves a stale-TLB risk. The CPU that owes the answer keeps the request and flushes when it takes the next
+interrupt. Until it has taken a request, later senders ask it and give it 1 ms (`TLB_SHOOT_OWED_MS`): `munmap` sends one
+request for each 2 MB page.
+
+A sender holds no spinlock that another CPU can be waiting for (only the self-test sends one under `gpu_lock`, whose waiters
+answer), so it cannot deadlock with a spinner. It does wait for a CPU that spins on any other lock. Those are short holds.
 
 ⚠ **What it costs.** A CPU waiting for the lock spins at IF=0 and takes no tick, as a CPU waiting for `fs_lock` does. Under
 the self-test's 200 µs holds, three spinners held three of four CPUs. Real GPU calls are much shorter, except on a hang, when
@@ -129,23 +137,33 @@ itself:
 
 - no two holders at once (`overlap`)
 - a 200 µs hold, so the other CPUs contend
-- a TLB shootdown sent from inside every 16th hold (`tlb_timeouts` must stay 0), also while another CPU stays silent for 300 ms
-- one CPU silent for 4 s, at the end: the sender gives up after a second, and every process still finishes
+- a TLB shootdown sent from inside every 16th hold (`tlb_timeouts` must stay 0), also while another CPU stays silent for 300 ms,
+  and while one waits 1.5 s for `fs_lock` or for the NVMe disk's lock
+- one CPU silent for 5 s, at the end: one sender gives up after a second, the later ones give it 1 ms each, the request stays in
+  its slot, `munmap` of 16 MB takes less than 2.5 s, and the CPU is waited for in full once it is back
 - a scanout owner faked where there is no display (`gpu_blit_present` names the caller, `gpu_display_restore_console` hands
   it back)
 - the buffers freed during a GPU call (`shm_deferred`): two processes create, write, check and free buffers beside the hammers,
   and afterwards all 16 slots must be creatable again
 
-`gpu_recover_op#94` with the arm `'LKRE'` prints the counters; `'LKSL'` keeps the calling CPU silent for `arg2` ms, or with 0 prints
-the longest wait and the give-ups. `gpu-lock-smoke.sh` boots it at `-smp 1` and `-smp 4`. At
+`gpu_recover_op#94` with the arm `'LKRE'` prints the counters; `'LKSL'` keeps the calling CPU silent for `arg2` ms (or
+holds one of those locks that long, by `arg3`), and with 0 prints what the senders saw. `gpu-lock-smoke.sh` boots it at `-smp 1` and `-smp 4`. At
 `-smp 4`, twelve owners are killed while they run in ring 3, each meets a busy lock, and every hand-back runs owed (`restores=18`,
-`owner=-1`). Four mutants fail it:
+`owner=-1`). These mutants fail it:
 
 | Mutant | What the smoke saw |
 |---|---|
 | no lock | 10,711 overlaps |
-| no TLB service in the spin | 650 shootdowns timed out |
-| the sender's limit in turns alone | 4 gave up on the CPU silent for 300 ms |
+| no TLB service in the spin | `RACE` took 332 s instead of about 1 s, past the smoke's limit |
+| the sender's limit in turns alone | 3 gave up, one for each 300 ms silence |
+| no TLB service in `fs_spin_lock` | 1 gave up on the CPU waiting for `fs_lock` |
+| no TLB service in `nvme_spin_lock` | 1 gave up on the CPU waiting for the disk's lock |
+| a full wait for a CPU that already owes an answer | 5 gave up in 5 s, and `munmap` of 16 MB took 3.7 s |
+| 1 ms for every CPU once one owes an answer | the boot self-test's `tlb: HANDSHAKE PRIMITIVES BROKEN` |
+| no wait at all for a CPU that owes an answer | the shortest of those waits was 0 |
+| the request cleared when its sender gives up | it vanished from the silent CPU's slot |
+| a CPU that owed an answer never waited for again | its 300 ms silences were not waited for |
+| a wrong clock scale for the limit | gave up after 376 ms |
 | no owed work | the run never finished, and the dead owner kept the screen |
 
 ⚠ **Not shown here:**
