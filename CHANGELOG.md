@@ -20,7 +20,7 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
-## [Unreleased] — a TLB shootdown waits for a busy CPU
+## [1.58.4] — 2026-12-27 — a TLB shootdown waits for a busy CPU
 
 No number minted.
 
@@ -53,6 +53,16 @@ measuring operations of `gpu_modeset_op#93` hold their CPU for 2 s and 5 s, so a
 ### Docs
 
 - `gpu-lock.md` and `smp.cyr` said that a GPU window's write-combining remap sends a shootdown. It flushes only the calling CPU.
+
+### Closeout
+
+- **The full sweep was not run.** The sweep's 27 multi-CPU rows ran on this kernel's code: 26 passed, and `wait-ring3-smoke` passed when it ran
+  again alone. Its sound-timing checks fail on a loaded host; on separate cores 1.58.3 and this kernel pass 20 of 20.
+- `gpu-lock-smoke` **51/51**. With QEMU held to 2 host CPUs its `-smp 4` boot passes 4 of 4.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**. `agnsh-smoke` and `ktest-smoke` pass.
+- Not run: real hardware.
+- `build/agnos` **1,954,528 B** (+1,864), **673,080 B** under the image bound.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
 
 ## [1.58.3] — 2026-12-26 — one GPU wait per 256 rows
 

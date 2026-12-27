@@ -3,7 +3,7 @@
 <!-- TOOLING ANCHOR: scripts/version-bump.sh seds ONLY the version numbers in `> **Current**: vX.Y.Z`
      and `Built with cyrius X.Y.Z`. Delete either anchor and that sed becomes a silent no-op. -->
 
-> **Current**: v1.58.3 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
+> **Current**: v1.58.4 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
 
 Forward only: an item that ships leaves this file, and [`../../CHANGELOG.md`](../../CHANGELOG.md) carries it. The syscall contract is
 [`agnos-userland-abi.md`](agnos-userland-abi.md). GPU and display work is planned in [`planning/gpu.md`](planning/gpu.md) and nowhere else. The ship
@@ -25,7 +25,7 @@ The agnosticos ship ladder (operator, 2026-12-10) puts three things next, in thi
 
 | Line | What it is | State |
 |---|---|---|
-| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3). Left: fixes from the hardware run · cyrius 6.8.1 with the `#117`–`#120` peers · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
+| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3), a shootdown that waits for a busy CPU (1.58.4). Left: fixes from the hardware run · cyrius 6.8.1 with the `#117`–`#120` peers · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
 | **1.59.x** Intel platform (templemount i9) | First deliverable: the **i225-V ethernet driver**. Also the first machine that can test VT-d on a real unit (archaemenid is AMD) | after 1.58.x (operator, 2026-12-21) |
 | **1.6x** aarch64 / Pi | Compiles and links, never booted: [the port's starting list](#aarch64-the-ports-starting-list) | after Intel |
 | **1.7x** radios | WiFi (firmware, MLME, a WPA2/3 supplicant) and USB Bluetooth (HCI, L2CAP, RFCOMM / GATT). Nothing exists yet, on purpose. To confirm: one cycle or two | — |
