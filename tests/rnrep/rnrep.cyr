@@ -194,6 +194,39 @@ fn ph_o() {
     return 0;
 }
 
+# ═══ H — the same, held by a process in slot 16 or up (1.59.0) ═══
+# The kernel looks for a file's holders in every process's fd table. Until 1.59.0 it looked in the first 16 of 48, so phase O passed
+# here and failed for any later process. Children fill the low slots; the first one in slot 16 or up runs phase O itself.
+fn ph_h() {
+    var kids: i64[32];
+    var n = 0;
+    var code = 0 - 1;
+    var hp = 0 - 1;
+    while (n < 30) {
+        var k = r_fork();
+        if (k == 0) {
+            if (syscall(2, 0, 0, 0, 0) < 16) { syscall(41, 60000, 0, 0, 0); syscall(0, 0, 0, 0, 0); }
+            R_PASS = 0;
+            R_FAIL = 0;
+            r_unlink("/rr/o");                 # phase O's own, still there: r_put creates only a new name
+            ph_o();
+            var rc = 1;
+            if (R_PASS == 2) { if (R_FAIL == 0) { rc = 0; } }
+            syscall(0, rc, 0, 0, 0);
+        }
+        if (k < 0) { break; }
+        if (k >= 16) { hp = k; code = r_wait(k); break; }
+        store64(&kids + n * 8, k);
+        n = n + 1;
+    }
+    var i = 0;
+    while (i < n) { syscall(16, load64(&kids + i * 8), 9, 0, 0); r_wait(load64(&kids + i * 8)); i = i + 1; }
+    r_out("RNREP-H"); r_kv("slot", hp); r_kv("fillers", n); r_kv("status", code); r_nl();
+    if (hp >= 16 && code == 0) { r_ok("RNREP-HIGH-SLOT-HOLDER-OK"); }
+    else { r_fail("HIGH-SLOT-HOLDER", code); }
+    return 0;
+}
+
 # ═══ R — the refusal matrix, and the successes beside it ═══
 fn ph_r() {
     r_mkdir("/rr/d1");
@@ -340,6 +373,7 @@ fn main(): i64 {
     r_out("RNREP-ALIVE"); r_nl();
     ph_s();
     ph_o();
+    ph_h();
     ph_r();
     ph_l();
     r_sync();

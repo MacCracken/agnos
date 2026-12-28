@@ -1,5 +1,6 @@
-# === ELF Loader ===
-# Load a static ELF64 binary from memory address into a new process.
+# === Program loader: ELF and FAE ===
+# Load a static ELF64 binary from memory address into a new process. ⭐ 1.59.0: or a FAE program (fae.cyr reads its head
+# and writes the two PT_LOAD records the loops below walk, so every check on a segment holds for both formats).
 # Returns pid or -1 on error.
 
 # ELF header + program-header staging buffer (1.40.2 exec-from-disk). Module-
@@ -7,7 +8,7 @@
 # parsing survives the segment loop, which reuses vfs_scratch_buf for the data
 # chunks. A static binary's phdr table is tiny (phoff≈64 + phnum×56), so 4 KB
 # is ample; loads whose phdr table exceeds the first 4 KB are refused.
-# 1.46.8 (#5, pre-burn review): PER-CPU. elf_hdr_buf is filled under fs_lock by vfs_read_file_at but
+# 1.46.8 (#5, pre-burn review): PER-CPU. elf_hdr_buf is filled under fs_lock by vfs_prog_read but
 # PARSED (header validation + the PT_LOAD segment-map loop) WITHOUT a lock held — the "shared FS scratch
 # is serialized by the single-consumer invariant" assumption (syscall.cyr) that smp_sched_aps=1 breaks.
 # Two CPUs in elf_load_from_file at once (#37 on the BSP + #43 on an AP) would let CPU B's header read
@@ -156,27 +157,42 @@ fn elf_load(elf_addr, elf_size) {
     var canary = stack_canary_secret;
     # Verify minimum ELF header size (64 bytes for ELF64)
     if (elf_size < 64) { return 0 - 1; }
-    # Verify ELF magic: 0x7F 'E' 'L' 'F'
-    if (load8(elf_addr) != 0x7F) { return 0 - 1; }
-    if (load8(elf_addr + 1) != 0x45) { return 0 - 1; }
-    if (load8(elf_addr + 2) != 0x4C) { return 0 - 1; }
-    if (load8(elf_addr + 3) != 0x46) { return 0 - 1; }
-    # Must be 64-bit (class = 2)
-    if (load8(elf_addr + 4) != 2) { return 0 - 1; }
+    var fae = fae_is(elf_addr);
+    var fae_ph[112];                # 112 BYTES: two program headers
+    var fae_st[224];                # 224 BYTES: one part's hash (fae.cyr)
+    if (fae == 1) {
+        if (fae_head_check(elf_addr, elf_size, &fae_ph) != 0) { return 0 - 1; }
+    }
+    if (fae == 0) {
+        # Verify ELF magic: 0x7F 'E' 'L' 'F'
+        if (load8(elf_addr) != 0x7F) { return 0 - 1; }
+        if (load8(elf_addr + 1) != 0x45) { return 0 - 1; }
+        if (load8(elf_addr + 2) != 0x4C) { return 0 - 1; }
+        if (load8(elf_addr + 3) != 0x46) { return 0 - 1; }
+        # Must be 64-bit (class = 2)
+        if (load8(elf_addr + 4) != 2) { return 0 - 1; }
+    }
 
     # Read entry point (e_entry at offset 24)
     var entry = load64(elf_addr + 24);
-    # Security: entry must be in userspace, not kernel memory. 1.56.39: the floor is 0x400000
-    # (PD[2]), not 0x200000 — see the PT_LOAD floor below for why PD[1] is not userspace.
-    if (entry < 0x400000) { return 0 - 1; }
-    if (elf_hdr_bad(entry, load64(elf_addr + 32)) == 1) { return 0 - 1; }
-
     # Read program header offset (e_phoff at offset 32)
     var phoff = load64(elf_addr + 32);
     # Read program header entry size (e_phentsize at offset 54)
     var phentsize = load16(elf_addr + 54);
     # Read program header count (e_phnum at offset 56)
     var phnum = load16(elf_addr + 56);
+    var ph0 = elf_addr + phoff;
+    if (fae == 1) {
+        entry = 0x400000 + load32(elf_addr + 24);
+        phoff = 0;
+        phentsize = 56;
+        phnum = 2;
+        ph0 = &fae_ph;
+    }
+    # Security: entry must be in userspace, not kernel memory. 1.56.39: the floor is 0x400000
+    # (PD[2]), not 0x200000 — see the PT_LOAD floor below for why PD[1] is not userspace.
+    if (entry < 0x400000) { return 0 - 1; }
+    if (elf_hdr_bad(entry, phoff) == 1) { return 0 - 1; }
 
     # Security: validate program header table fits within ELF
     if (phentsize < 56) { return 0 - 1; }
@@ -191,7 +207,7 @@ fn elf_load(elf_addr, elf_size) {
     # means a bad ELF returns with ZERO allocations to leak. (The mapping loop
     # keeps the same checks as defensive no-ops for valid input.)
     for (var vphi = 0; vphi < phnum; vphi = vphi + 1) {
-        var vph = elf_addr + phoff + vphi * phentsize;
+        var vph = ph0 + vphi * phentsize;
         if (load32(vph) == 1) {
             var v_offset = load64(vph + 8);
             var v_vaddr  = load64(vph + 16);
@@ -220,7 +236,7 @@ fn elf_load(elf_addr, elf_size) {
     }
 
     # 1.57.7 (S8): the overlap refusal and the memory cap, before anything is allocated (see elf_load_pages).
-    var ld_n = elf_load_pages(elf_addr + phoff, phnum, phentsize);
+    var ld_n = elf_load_pages(ph0, phnum, phentsize);
     if (ld_n < 0) { return 0 - 1; }
     if (elf_cap_refuses(ld_n) != 0) { return 0 - 1; }
 
@@ -230,7 +246,7 @@ fn elf_load(elf_addr, elf_size) {
 
     # Process each program header
     for (var phi = 0; phi < phnum; phi = phi + 1) {
-        var ph = elf_addr + phoff + phi * phentsize;
+        var ph = ph0 + phi * phentsize;
         var p_type = load32(ph);
         if (p_type == 1) {
             # PT_LOAD — map this segment
@@ -320,6 +336,7 @@ fn elf_load(elf_addr, elf_size) {
             var page_end = (p_vaddr + p_memsz + 0x1FFFFF) & 0xFFFFFFFFFFE00000;
             var seg_v1 = p_vaddr + p_filesz;          # end of file-backed data (vaddr)
             var pg = page_start;
+            if (fae == 1) { fae_sha_begin(&fae_st); }
             while (pg < page_end) {
                 var phys = pmm_alloc_2mb();
                 if (phys == 0) { return elf_bail(new_cr3); }
@@ -336,8 +353,15 @@ fn elf_load(elf_addr, elf_size) {
                 var hi = seg_v1;   if (pg + 0x200000 < hi) { hi = pg + 0x200000; }
                 if (hi > lo) {
                     memcpy(kva + (lo - pg), elf_addr + p_offset + (lo - p_vaddr), hi - lo);
+                    if (fae == 1) { fae_sha_add(&fae_st, kva + (lo - pg), hi - lo); }
                 }
                 pg = pg + 0x200000;
+            }
+            if (fae == 1) {
+                if (fae_sha_match(&fae_st, elf_addr + FAE_CODE_HASH + phi * 32) == 0) {
+                    fae_klug_refused(elf_addr, phi);
+                    return elf_bail(new_cr3);
+                }
             }
         }
     }
@@ -402,6 +426,7 @@ fn elf_load(elf_addr, elf_size) {
         # ring-0 0x08/0x10, the latent bug). elf_load_from_file (exec_and_wait) is a
         # separate path that builds its own ring-3 frame via enter_ring3, unaffected.
         proc_set_ring3(new_pid);
+        if (fae == 1) { fae_klug_first(elf_addr); }
         proc_set_state(new_pid, 1);   # 1.46.x #2: fully wired (CR3 + ring-3 selectors) — NOW schedulable
     }
     stack_canary_check(canary);
@@ -415,9 +440,9 @@ fn elf_load(elf_addr, elf_size) {
 # — each chunk is read under the KERNEL page tables into vfs_scratch_buf, then
 # memcpy'd into the mapped process pages under the process CR3 (chunked at the
 # 8 KB scratch size, so no large contiguous buffer is needed). ext2 only
-# (vfs_read_file_at is ext2-only; FAT/exFAT exec is a follow-on). Returns pid
+# and ZFS (vfs_prog_open; FAT/exFAT exec is a follow-on, see the roadmap). Returns pid
 # or, since 1.57.6, -SPAWN_E_* (-2 no slot · -3 no memory · -4 no such file / unreadable ·
-# -5 not a loadable ELF64). CR3-switch idiom mirrors elf_load: assign the target to a var (lands
+# -5 not a loadable ELF64 or FAE · 1.59.0: -8 a FAE part that does not match its hash). CR3-switch idiom mirrors elf_load: assign the target to a var (lands
 # in rax) immediately before `asm { mov cr3, rax; }`.
 # 1.44.19: per-process env arrives via the exec_env_src/exec_env_len GLOBALS — a KERNEL-buffer
 # copy of the caller's flat NUL-separated "KEY=V\0KEY=V\0" blob (already validated by
@@ -458,6 +483,7 @@ fn exec_argv_nul_get() { return load64(&pcpu_exec_argv_nul + pcpu_cpu() * 8); }
 fn elf_load_from_file(path, namelen, argv_src, argv_len) {
     preempt_disable();
     var ef_r = elf_load_from_file_body(path, namelen, argv_src, argv_len);
+    vfs_prog_close();               # 1.59.0: the file the body found, on every way out of it
     preempt_enable();
     return ef_r;
 }
@@ -475,28 +501,46 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
     # ⭐ 1.57.6 — EVERY FAILURE BELOW RETURNS A DISTINCT -SPAWN_E_* CODE (syscall.cyr), not a bare -1:
     # spawn_path#43 hands it to ring 3 unchanged (daimon could not tell a full process table from a
     # missing binary). execwait#37 and every kernel caller still test `< 0` and fold it.
-    var fsize = vfs_file_size(path, namelen);
-    # vfs_file_size answers -1 for missing, not-a-regular-file, or a name > 255 B: the file is not THERE.
+    var fsize = vfs_prog_open(path, namelen);       # ⭐ 1.59.0: found once, held, and read by itself from here on
+    # vfs_prog_open answers -1 for missing, not-a-regular-file, or a name > 255 B: the file is not THERE.
     if (fsize < 0) { return 0 - SPAWN_E_NOENT; }
     if (fsize < 64) { return 0 - SPAWN_E_NOEXEC; }                 # too small for an ELF64 header
-    if (fsize > 0x1000000) { return 0 - SPAWN_E_NOEXEC; }          # E2BIG — cap binaries at 16 MB (1.40.4)
     var hdr = elf_hdr_buf_base();
     var hcap = 4096;
     if (fsize < hcap) { hcap = fsize; }
-    var hgot = vfs_read_file_at(path, namelen, 0, hdr, hcap);
+    var hgot = vfs_prog_read(0, hdr, hcap);
     if (hgot < 64) { return 0 - SPAWN_E_NOENT; }            # it exists, but its header could not be read
-    # ELF magic + 64-bit class
-    if (load8(hdr) != 0x7F) { return 0 - SPAWN_E_NOEXEC; }
-    if (load8(hdr + 1) != 0x45) { return 0 - SPAWN_E_NOEXEC; }
-    if (load8(hdr + 2) != 0x4C) { return 0 - SPAWN_E_NOEXEC; }
-    if (load8(hdr + 3) != 0x46) { return 0 - SPAWN_E_NOEXEC; }
-    if (load8(hdr + 4) != 2) { return 0 - SPAWN_E_NOEXEC; }
+    # ⭐ 1.59.0 — FAE beside ELF. Its head is checked here, whole, before anything is allocated.
+    var fae = fae_is(hdr);
+    var fae_ph[112];                # 112 BYTES: two program headers
+    var fae_st[224];                # 224 BYTES: one part's hash (fae.cyr)
+    if (fae == 1) {
+        if (hgot < FAE_HEAD) { return 0 - SPAWN_E_NOEXEC; }
+        if (fae_head_check(hdr, fsize, &fae_ph) != 0) { return 0 - SPAWN_E_NOEXEC; }
+    }
+    if (fae == 0) {
+        if (fsize > 0x1000000) { return 0 - SPAWN_E_NOEXEC; }          # E2BIG — cap binaries at 16 MB (1.40.4; FAE's own cap is in its head check)
+        # ELF magic + 64-bit class
+        if (load8(hdr) != 0x7F) { return 0 - SPAWN_E_NOEXEC; }
+        if (load8(hdr + 1) != 0x45) { return 0 - SPAWN_E_NOEXEC; }
+        if (load8(hdr + 2) != 0x4C) { return 0 - SPAWN_E_NOEXEC; }
+        if (load8(hdr + 3) != 0x46) { return 0 - SPAWN_E_NOEXEC; }
+        if (load8(hdr + 4) != 2) { return 0 - SPAWN_E_NOEXEC; }
+    }
     var entry = load64(hdr + 24);
-    if (entry < 0x400000) { return 0 - SPAWN_E_NOEXEC; }               # 1.56.39: PD[1] is not userspace
-    if (elf_hdr_bad(entry, load64(hdr + 32)) == 1) { return 0 - SPAWN_E_NOEXEC; }
     var phoff = load64(hdr + 32);
     var phentsize = load16(hdr + 54);
     var phnum = load16(hdr + 56);
+    var ph0 = hdr + phoff;
+    if (fae == 1) {
+        entry = 0x400000 + load32(hdr + 24);
+        phoff = 0;
+        phentsize = 56;
+        phnum = 2;
+        ph0 = &fae_ph;
+    }
+    if (entry < 0x400000) { return 0 - SPAWN_E_NOEXEC; }               # 1.56.39: PD[1] is not userspace
+    if (elf_hdr_bad(entry, phoff) == 1) { return 0 - SPAWN_E_NOEXEC; }
     if (phentsize < 56) { return 0 - SPAWN_E_NOEXEC; }
     if (phnum > 64) { return 0 - SPAWN_E_NOEXEC; }
     # The phdr table must lie within the bytes we staged into the 4 KB buffer.
@@ -507,7 +551,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
     # address space, so a malformed on-disk ELF is rejected with zero allocations
     # to leak (the per-segment checks below run AFTER proc_create_address_space).
     for (var vphi = 0; vphi < phnum; vphi = vphi + 1) {
-        var vph = hdr + phoff + vphi * phentsize;
+        var vph = ph0 + vphi * phentsize;
         if (load32(vph) == 1) {
             var v_offset = load64(vph + 8);
             var v_vaddr  = load64(vph + 16);
@@ -544,14 +588,14 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
     }
 
     # 1.57.7 (S8): two PT_LOADs sharing a 2 MB page -> NOEXEC; an image over the effective memory cap -> LIMIT.
-    var ld_n = elf_load_pages(hdr + phoff, phnum, phentsize);
+    var ld_n = elf_load_pages(ph0, phnum, phentsize);
     if (ld_n < 0) { return 0 - SPAWN_E_NOEXEC; }
     if (elf_cap_refuses(ld_n) != 0) { return 0 - SPAWN_E_LIMIT; }
     var new_cr3 = proc_create_address_space();
     if (new_cr3 == 0) { return 0 - SPAWN_E_NOMEM; }
 
     for (var phi = 0; phi < phnum; phi = phi + 1) {
-        var ph = hdr + phoff + phi * phentsize;
+        var ph = ph0 + phi * phentsize;
         var p_type = load32(ph);
         if (p_type == 1) {
             var p_offset = load64(ph + 8);
@@ -602,6 +646,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
             var page_end = (p_vaddr + p_memsz + 0x1FFFFF) & 0xFFFFFFFFFFE00000;
             var seg_v1 = p_vaddr + p_filesz;          # end of file-backed data (vaddr)
             var pg = page_start;
+            if (fae == 1) { fae_sha_begin(&fae_st); }
             while (pg < page_end) {
                 # pmm_alloc_2mb (NOT pmm_alloc): proc_map_page installs a 2 MB
                 # huge page masked to 2 MB alignment, so the backing phys MUST be
@@ -634,12 +679,21 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
                     while (done < copy_len) {
                         var chunk = copy_len - done;
                         if (chunk > 65536) { chunk = 65536; }
-                        var rn = vfs_read_file_at(path, namelen, file_off + done, kva + phys_off + done, chunk);
+                        var rn = vfs_prog_read(file_off + done, kva + phys_off + done, chunk);
                         if (rn != chunk) { return elf_bail_code(new_cr3, SPAWN_E_NOENT); }
                         done = done + chunk;
                     }
+                    # ⭐ 1.59.0: the hash is of the bytes IN THE PROCESS, after the copy, so a file written in place while it
+                    # loads (the one change vfs_prog_* does not keep out) is refused here.
+                    if (fae == 1) { fae_sha_add(&fae_st, kva + phys_off, copy_len); }
                 }
                 pg = pg + 0x200000;
+            }
+            if (fae == 1) {
+                if (fae_sha_match(&fae_st, hdr + FAE_CODE_HASH + phi * 32) == 0) {
+                    fae_klug_refused(hdr, phi);
+                    return elf_bail_code(new_cr3, SPAWN_E_HASH);
+                }
             }
         }
     }
@@ -825,6 +879,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
         # This is the ONLY point where a path and a pid are both in hand — the
         # loader is handed `path`, and proc_create_user returns the slot.
         proc_set_name(new_pid, path, namelen);
+        if (fae == 1) { fae_klug_first(hdr); }
     }
     stack_canary_check(canary);
     return new_pid;

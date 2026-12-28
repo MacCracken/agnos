@@ -30,9 +30,10 @@ POSIX keeps an open file's contents until its last close. `ext2_inode_last_link`
 i_dtime 0 (Linux ext2's unlinked-but-open inode) and registers it in a 32-slot in-core table; `ext2_orphan_reap` frees
 every registered inode that **no fd slot anywhere names** (`ext2_ino_held` scans the global table and every per-process
 table for `VFS_EXT2_FILE` / `VFS_EXT2_DIR` payload[2] — vfs.cyr's `pipe_buf_referenced` rule, because agnos has no
-open-file description and fd entries are COPIED by inherit / fork).
+open-file description and fd entries are COPIED by inherit / fork). ⭐ 1.59.0: every slot up to `PROC_MAX`; it stopped at 16 after 1.58.0 grew the
+table to 48, and phase H of the smoke is the gate. One holder is not an fd: a **program load** (vfs.cyr's `prog_*` cells, one per CPU).
 
-- **The reap runs** after `vfs_close_inner` clears an ext2 slot and after `proc_destroy_fd_table_held` frees a table. A
+- **The reap runs** after `vfs_close_inner` clears an ext2 slot, after a program load ends (`vfs_prog_close`) and after `proc_destroy_fd_table_held` frees a table. A
   path that clears an ext2 slot any other way (a #43 CLEANFD scrub, a redirect overwrite) does not leak: the orphan is
   freed at the next close or teardown anywhere. ⚠ A new holder of an inode number OUTSIDE fd slots (an in-kernel
   handle kept across syscalls) must be added to `ext2_ino_held`, or its inode can be freed under it.

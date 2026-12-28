@@ -2241,7 +2241,7 @@ fn spawn_kernel_selftest() {
     if (r != 0 - SPAWN_E_NOEXEC) { spk_num("spawnk: FAIL /bin/notelf rc=", r); ok = 0; }
     r = elf_load_from_file("/bin/tiny", 9, "/bin/tiny", 9);
     if (r != 0 - SPAWN_E_NOEXEC) { spk_num("spawnk: FAIL /bin/tiny rc=", r); ok = 0; }
-    r = elf_load_from_file("/bin", 4, "/bin", 4);       # a DIRECTORY: vfs_file_size says -1 -> NOENT
+    r = elf_load_from_file("/bin", 4, "/bin", 4);       # a DIRECTORY: vfs_prog_open says -1 -> NOENT
     if (r != 0 - SPAWN_E_NOENT) { spk_num("spawnk: FAIL /bin (dir) rc=", r); ok = 0; }
     if (ok == 1) { spk("spawnk: elf codes OK"); } else { all = 0; }
 

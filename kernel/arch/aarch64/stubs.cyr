@@ -347,7 +347,7 @@ fn zfs_wp_close(base) { return 0; }
 # subsystem (include/linux/*.h `#else static inline … { return -ENODEV; }`, e.g. of.h / blkdev.h), so the shared callers'
 # own "not mounted / no NIC / not loaded" arms run. A pure byte helper gets the x86 body verbatim instead (a caller never
 # reads a made-up value). ⛔ This makes the port COMPILE AND LINK; it does not make it work: the port (MMU, atomics, SMP,
-# a block driver, ring 3) is the 1.6x arc, and the x86 machine code the shared files still emit into this image (pmm's
+# a block driver, ring 3) is the port's arc, and the x86 machine code the shared files still emit into this image (pmm's
 # xchg locks, cr3_load, klug's and proc's PAUSE) is listed in roadmap.md's aarch64 row — an aarch64 boot would run it.
 #
 # ⛔ THE 40 THE COMPILER DID NOT REPORT (measured 2026-10-13, cyrius 6.6.6, both backends). cycc counts an undefined
@@ -370,7 +370,7 @@ fn zfs_wp_close(base) { return 0; }
 # (0xF10000 +), and pmm.cyr's frames (i * 0x1000 from phys 4 MB, which heap.cyr's slab_grow and kfont map through
 # pmm_kva_for_access). No DIRECTMAP_BASE value fixes that: the LAYOUT is x86's. Inert today — pmm's xchg lock traps
 # before a frame is handed out, and nothing here reads proc_rsp0 or calls kthread_create / proc_rsp0_top — and listed
-# as 1.6x port work in roadmap.md's aarch64 row (a pmm / region map based at this port's RAM).
+# as port work in roadmap.md's aarch64 row (a pmm / region map based at this port's RAM).
 # The page-table-page tripwires (proc.cyr, x86 ELF_PDE_PROBE) have no page tables to guard — their non-probe twins' 0;
 # dm_read_cr3 (klug's covered spill) reads a CR3 this port does not have — 0, as with the MMU off.
 var DIRECTMAP_BASE = 0;
@@ -476,6 +476,8 @@ fn exfat_rename(oldname, oldlen, newname, newlen) { return 0 - 1; }
 fn zfs_reloff(path, len) { return 0; }
 fn zfs_file_size(path, len) { return 0 - 1; }
 fn zfs_read_path_at(path, len, off, dst, n) { return 0 - 1; }
+fn zfs_prog_open(path, len, refp, genp) { return 0 - 1; }
+fn zfs_prog_read(ref, gen, off, dst, n) { return 0 - 1; }
 
 # NETWORK — no NIC (pci_scan / virtio_net_init above find none). The addresses are the x86 vars' pre-DHCP 0; nic_ready is
 # 0 so the shell's net verbs print "no network" first; the rest refuse like x86's no-NIC paths (nic_mac zero-fills as

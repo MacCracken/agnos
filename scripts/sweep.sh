@@ -617,6 +617,9 @@ run_gate "1.57.18 power_source#114 (ACPI namespace scan: no battery or every bat
 # the -smp 4 boot is what caught do_context_switch leaving an AP on a reaped proc's freed page tables.
 # Builds its own kernels, so no buildenv here.
 run_gate "1.57.6 spawn: #43 codes, per-process arms, ARGV/CLEANFD, pipe lifetime (-smp 1 + 4)" "" "spawn-smoke.sh"
+# 1.59.0 — FAE, AGNOS's own executable format, beside ELF: tests/fae as /bin/agnsh with its children packed as FAE, ten files
+# refused by code, spawn#3 from memory, three loaders at once at -smp 4, parts of two 2 MB pages, and the real shell as FAE.
+run_gate "1.59.0 FAE programs: run from disk and memory, damaged ones refused, no memory lost, concurrent loads (-smp 1 + 4), the shell as FAE" "" "fae-smoke.sh"
 # ⭐ 1.57.18 — the kernel working directory (issue 2026-11-06-a-relative-path-has-no-working-directory, operator ruling
 # 2026-11-08): ext2 + the ZFS fixture pool + the ESP FAT, tests/cwd.
 run_gate "1.57.18 working directory: chdir#112/getcwd#113, every path arm relative to the cwd (ext2, ZFS /mnt/zfs, FAT /mnt/fat, across mounts), inheritance #43/#37/#96 + PWD= seed, relative program path, overlong refused (-smp 1 + 4)" "" "cwd-smoke.sh"

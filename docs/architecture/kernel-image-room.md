@@ -244,7 +244,7 @@ Only an array first touched after `room_init`, CPU-only (never a DMA address), a
 stays its poison there and klug stays in its early ring. The aarch64 build did not link when the room landed (32
 undefined functions, 17 undefined variables — unchanged by the room); it compiles and links since 1.57.13
 (`arch/aarch64/stubs.cyr`), still with no `room_init` — nothing boots it — so the poison note stands. An aarch64
-`room_init` belongs to the 1.6x port.
+`room_init` belongs to the aarch64 port.
 
 ## What the room changed elsewhere: ext2's direct DMA
 

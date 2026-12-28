@@ -3051,16 +3051,20 @@ fn ext2_fd_names(b, ino) {
     return 0;
 }
 
-# Is `ino` held by ANY fd slot on the box — the global table (proc 0, kthreads) and every per-process one? 1 / 0.
+# Is `ino` held by ANY fd slot on the box — the global table (proc 0, kthreads) and every per-process one — or by a program
+# load on any CPU (vfs.cyr's prog_* cells, 1.59.0: the one holder that is not an fd)? 1 / 0.
 # A dead-but-unreaped process's table counts: it is destroyed at its reap, which reaps the orphan then.
 fn ext2_ino_held(ino) {
+    if (vfs_prog_holds(ino) == 1) { return 1; }
     var hg = 0;
     while (hg < 32) {
         if (ext2_fd_names(&vfs_table + hg * 32, ino) == 1) { return 1; }
         hg = hg + 1;
     }
+    # ⛔ 1.59.0: this read `hp < 16` after 1.58.0 grew the table to PROC_MAX, so a file held only by a process in slot 16 or up was
+    # freed under it at its last unlink#30 or rename#31, and the fd then read whatever took the blocks (rnrep's phase H).
     var hp = 0;
-    while (hp < 16) {
+    while (hp < PROC_MAX) {
         var ht = proc_fd_base_get(hp);
         if (ht != 0) {
             if (ht != &vfs_table) {

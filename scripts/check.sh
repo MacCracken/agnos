@@ -94,7 +94,7 @@ check "x86_64 build" $rc
 # REFUSES a holed one (exit 1), so this row goes red when a shared file reaches a name the aarch64 stubs do not
 # define. Nothing else that runs automatically sees it: test.sh is x86-only here and in CI, and release.yml's compile
 # test is soft. ⚠ Not vacuous on a build.sh that lost its gate: the row also requires the gate's own PASS line.
-# Compiles is not boots — nothing boots this image (the port is 1.6x).
+# Compiles is not boots — nothing boots this image (the port is a later line, roadmap.md).
 A64_LOG="$CHECK_LOGS/aarch64-build.log"
 sh "$ROOT/scripts/build.sh" --aarch64 > "$A64_LOG" 2>&1 && A64_RC=0 || A64_RC=$?
 [ "$A64_RC" = "0" ] && grep -q '^  placeholders: PASS: aarch64: 0 unresolved-call placeholders' "$A64_LOG" && rc=0 || rc=1

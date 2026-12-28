@@ -20,6 +20,63 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [1.59.0] — 2026-12-28 — the kernel loads FAE programs, and a program is one file
+
+No number minted. One new `spawn_path`#43 code: **−8 `SPAWN_E_HASH`**.
+
+### Added — FAE, AGNOS's own executable format
+
+- **`spawn`#3, `execwait`#37 and `spawn_path`#43 load FAE programs** (Formatted AGNOS Executable) as well as ELF ones, from disk and from memory. The
+  first four bytes decide. ELF programs load as before. The format, its design and what follows are in
+  `docs/development/proposals/2026-12-28-fae-executable-format.md`; the contract is ABI § 4.13.
+- **A FAE program is checked before it runs.** Its code and its data are each hashed in the new process's memory, after the copy, and compared with
+  the SHA-256 in the head. A difference answers −8, gives the pages back, and logs `fae: refused <name> from pid 0x<pid>: its code does not match its hash`. A
+  file written in place while it is being read is refused the same way.
+- A head that breaks a rule is −5. The head holds sizes only: no offsets, no permissions and no table.
+- **Signatures are not checked.** An unsigned program runs, and the first FAE program of a boot is logged with that note.
+- `scripts/tool/fae.py` packs an agnos ELF program as FAE and checks a FAE file on the host.
+
+Cost: aethersafha (3.2 MB) launches in 207 ms as FAE and 156 ms as ELF (KVM, 4 CPUs, the fastest of five); the hash is the 51 ms between them. Each
+file is 3.7 KB larger than its ELF.
+
+### Fixed — a program replaced while it loads
+
+- **An ELF program could run one version's code on another version's data.** The loader looked the path up again for every 64 KB, so a `rename`#31 over the
+  name on another CPU handed it a second file half way: 9 of 16 launches beside a process that kept changing the name. The file found first is now
+  held and read to the end, for ELF and FAE (`vfs_prog_open`, `vfs_prog_read`, `vfs_prog_close`; `vfs_file_size` is gone). A program deleted during its
+  load runs, and its blocks are freed when the load ends. On ZFS a program replaced during its load fails to launch (−4).
+- **A file held open by a process in slot 16 or up was freed under it** at its last `unlink`#30 or `rename`#31, and the descriptor then read whatever took
+  the blocks. The search for a file's holders covered 16 slots; the table has had 48 since 1.58.0.
+
+### Changed
+
+- An ELF file over 16 MB whose head cannot be read answers −4 from `spawn_path`#43. It was −5: the size is checked after the head now.
+- `zfs_codec.cyr`: the SHA-256 block function can take its message schedule from the caller (`zfs_cx_sha256_block_w`), and `zfs_k512` gives the
+  constant table without the codec's setup. The loader hashes on any CPU, where the codec's one schedule is held under `fs_lock`.
+
+### Changed — gates
+
+- **`fae-smoke`** (new, a sweep row): three boots. 31 checks at `-smp 1` and at `-smp 4`: FAE children with DUST, without it and with it cut off, ten files
+  refused by code, `spawn`#3, 60 refusals that lose no memory, three processes loading at once, a program whose code and data take two 2 MB
+  pages each, two programs that take turns under one name while it is launched (by a link, and by a fresh copy renamed over it), and one
+  deleted during its load. Then the real shell runs from a FAE file.
+- `ktest-smoke`: 54 new checks (`[fae]`), 434 in all: each rule of the head with one field wrong, and the hash against known answers.
+- Broken loaders that `fae-smoke` fails, one check each or more: no comparison, a hash of the last page only, a hash state shared between CPUs (only the
+  three loaders at once see it), pages kept on a refusal, one 4 KB table kept on a refusal, a file that is not held during the load, and one that is not freed after it.
+- `ext2-rename-replace-smoke`: phase H, an open file's contents kept for a process in slot 16 or up. 20 checks in ring 3 (19 before).
+
+### Closeout
+
+- **Twenty-four sweep rows passed on the final code**: launching from disk and from memory, redirects, foreground programs, fork, threads and lifecycle, the ext2
+  rename and crash cuts, the file system calls, appends, ZFS writes and ZFS from ring 3, FAT in place, hostile devices, and ktest (434 checks at `-smp 1`
+  and `-smp 4`). **The full sweep was not run.**
+- `agnsh-smoke` passes. `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). The aarch64 kernel compiles and links.
+- An independent review of the FAE loader found nothing blocking, and its nine points are fixed. It did not cover the repair of the replaced program or the
+  holder scan, which came after it.
+- Not tested: a program replaced during its load from ZFS. Not run: real hardware.
+- `build/agnos` **1,959,824 B** (+5,296), **667,688 B** under the image bound.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
+
 ## [1.58.4] — 2026-12-27 — a TLB shootdown waits for a busy CPU
 
 No number minted.

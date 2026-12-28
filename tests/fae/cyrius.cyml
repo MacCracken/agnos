@@ -1,0 +1,20 @@
+[package]
+name = "faex"
+version = "0.1.0"
+description = "agnos 1.59.0 FAE loader ring-3 exerciser: FAE programs from disk and from memory, damaged ones refused by code, no memory lost on a refusal, two CPUs loading at once, and the cost of the hash. Seeded as /bin/agnsh by scripts/smoke/fae-smoke.sh."
+license = "GPL-3.0-only"
+language = "cyrius"
+# The VALUE must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh enforces it).
+cyrius = "6.7.24"
+
+[build]
+entry = "faex.cyr"
+output = "build/faex"
+
+# AGNOS ONLY — build with `cyrius build --agnos faex.cyr build/faex`.
+[deps]
+# ⚠ The FULL closure, transitives included (the 1.57.2 / 1.57.5 lesson): alloc -> atomic, fnptr;
+# string and args -> alloc. An undeclared transitive is vendored by accident and goes stale.
+# ⚠ 1.57.14 (cyrius 6.6.20): `alloc` includes `poison` since 6.6.18 — declared because `cyrius lib sync` copies only
+# what is declared (the 1.57.2 tests/chan precedent; `cyrius deps` vendored it where lib sync did not).
+stdlib = ["syscalls", "string", "alloc", "args", "atomic", "fnptr", "poison"]

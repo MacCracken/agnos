@@ -2099,7 +2099,7 @@ fn zfs_fill_statfs(buf) {
     store64(buf + 24, avl);
     return 0;
 }
-# exec-from-ZFS (vfs_read_file*/vfs_file_size): a regular file's size, or an offset read by path. -1 on anything else.
+# vfs_read_file*: a regular file's size, or an offset read by path. -1 on anything else.
 fn zfs_file_size(path, len) {
     var r = zfs_resolve(path, len, 1);
     if (r < 0 || zfs_res_type != 1) { return 0 - 1; }
@@ -2114,6 +2114,34 @@ fn zfs_read_path_at(path, len, off, dst, n) {
     if (off >= sz) { return 0; }
     if (n > sz - off) { n = sz - off; }
     return zfs_read_ref(zfs_resolve(path, len, 1), off, dst, n);
+}
+
+# A program's file for one load (vfs.cyr vfs_prog_*, 1.59.0). Its size, with its reference and generation stored; or -1.
+fn zfs_prog_open(path, len, refp, genp) {
+    var sz = zfs_file_size(path, len);
+    if (sz < 0) { return 0 - 1; }
+    var r = zfs_resolve(path, len, 1);
+    if (r < 0) { return 0 - 1; }
+    var dn = zfs_dnslot(4);
+    if (zfs_ref_dn(r, dn) != 0) { return 0 - 1; }
+    var g = zfs_fd_gen(zfs_ref_di(r), dn);
+    if (g < 0) { return 0 - 1; }
+    store64(refp, r);
+    store64(genp, g);
+    return sz;
+}
+# The held object, re-read and still the one that was opened (zfs_fd_live), then its bytes. -1 once it has been replaced.
+fn zfs_prog_read(ref, gen, off, dst, n) {
+    if (zfs_wp_obs(ref) != 0) { return 0 - 1; }
+    var dn = zfs_dnslot(4);
+    if (zfs_ref_dn(ref, dn) != 0) { return 0 - 1; }
+    var di = zfs_ref_di(ref);
+    if (zfs_fd_live(di, dn, gen) == 0) { return 0 - 1; }
+    var sz = zfs_attr(di, dn, 1);
+    if (sz < 0) { return 0 - 1; }
+    if (off >= sz) { return 0; }
+    if (n > sz - off) { n = sz - off; }
+    return zfs_read_ref(ref, off, dst, n);
 }
 
 #ifdef ZFS_SELFTEST

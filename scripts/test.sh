@@ -249,7 +249,7 @@ test_aarch64() {
     # again — and a red here now means the stub surface has fallen behind core/ once more: a shared
     # file reached a name that lives in agnos.cyr's x86_64 block. Stub it there (the shape that file
     # documents) or guard the x86-only caller. ⚠ COMPILES IS NOT BOOTS: nothing boots this image;
-    # the port is the 1.6x arc. check.sh and both CI workflows invoke `sh scripts/test.sh` with no
+    # the port is a later line (roadmap.md). check.sh and both CI workflows invoke `sh scripts/test.sh` with no
     # argument (x86 only), so this half gates nothing on its own.
     if [ ! -x "$CC_ARM" ]; then
         echo "  aarch64 cross-compiler not found at $CC_ARM"

@@ -10,6 +10,17 @@ type: state
 >
 >
 >
+> ### 1.59.0 (open, 2026-12-28) — the kernel loads FAE programs
+>
+> ✅ **`CHANGELOG.md` [1.59.0]** — new. ✅ **`development/agnos-userland-abi.md`** — § 4.13 (new), rows #3, #37 and #43, codes −5 and −8.
+> ✅ **`development/proposals/2026-12-28-fae-executable-format.md`** — the measured cost, stage 1 built. ✅ **`development/roadmap.md`**, **`development/state.md`**.
+> ✅ **`development/issues/archived/2026-12-28-an-elf-program-replaced-while-it-loads-runs-as-a-mix-of-both.md`** — new and closed. ✅ **`architecture/ext2-rename-replace-and-orphans.md`** — the holder scan's bound, the load as a holder.
+>
+> ### FAE and DUST (2026-12-28, after the 1.58.4 tag)
+>
+> ✅ **`development/proposals/2026-12-28-fae-executable-format.md`** — new. ✅ **`development/roadmap.md`** — its rows, and the release lines: FAE is 1.59.x, so Intel is 1.60.x, aarch64 1.7x, the radios 1.8x and RISC-V 1.9x. ✅ **`CLAUDE.md`**, **`development/state.md`** — the
+> aarch64 line's number; the cyrius pin stays on 6.7.x. ✅ Comments in `kernel/`, `scripts/` and two docs now say "the aarch64 port" where they carried its number. No code changed.
+>
 > ### 1.58.4 (2026-12-27) — a TLB shootdown waits for a busy CPU
 >
 > ✅ **`CHANGELOG.md` [1.58.4]** — new. ✅ **`architecture/gpu-lock.md`** — how long a shootdown's sender waits, who answers from a spin, the new phases and
@@ -1394,6 +1405,7 @@ This is a **ledger**, not a one-time audit. Rewrite-in-place as docs change. Sma
 | File | Last touched | Status | Notes |
 |---|---|---|---|
 | `proposals/2026-05-11-kaslr-scope.md` | 2026-05-18 | 🟢 Live | Option B (data-only) **shipped at v1.28.0** — `pmm_next_free` randomization, RDRAND-seeded entropy, sign-mask hygiene, memory-isolation phys-move. Option A (full PIE binary KASLR) deferred to cyrius v6.1.x where PIE codegen lands. The proposal stays live (not archived) because Option A is a real future candidate; archival when full KASLR ships or is permanently retired. Status section confirmed via S1 of the 2026-05-18 doc-staleness audit (security-hardening.md S7 deep-dive section now references this proposal explicitly). |
+| `proposals/2026-12-28-fae-executable-format.md` | 2026-12-28 | 🟢 Live | FAE and DUST, AGNOS's own executable format and its debug information. Accepted 2026-12-28. Stage 1, the loader, is built in 1.59.0. Cyrius's half is filed in its repo. |
 | `proposals/archive/2026-04-27-acpi-identity-map-ceiling.md` | 2026-04-27 | 📦 Archive | Closed at v1.25.0 (`pt_init` extended to cover 0–4 GB). |
 | `proposals/archive/2026-04-27-cc5-kernel-boot-shim-regression.md` | 2026-04-27 | 📦 Archive | Closed at v1.24.0 (cyrius 5.7.19 kmode emit-order fix). |
 

@@ -1,0 +1,370 @@
+# faex — the RING-3 half of agnos 1.59.0's FAE loader (docs/development/proposals/2026-12-28-fae-executable-format.md).
+#
+# scripts/smoke/fae-smoke.sh seeds this program as /bin/agnsh (the parent: kybernet runs it time-sliced, so its children are
+# ordinary scheduled processes) and the same binary, packed as FAE, under the names below. The parent prints one marker
+# a check and always exits 0 after FAEX-DONE; the smoke scores the markers.
+#
+# The child roles answer with an exit code that depends on the program's own data and zeroed memory, so a part mapped at
+# the wrong place, cut short or not zeroed gives another number.
+
+var FX_PASS = 0;
+var FX_FAIL = 0;
+var fx_word = 0x5EED5EED;           # initialised data: the FAE data part
+var fx_zero[600];                   # 4,800 bytes of zeroed memory: past the end of the file
+var fx_buf[2048];                   # 16 KB: a program for spawn#3
+var fx_si[8];                       # sysinfo#35
+var fx_log[8192];                   # 64 KB: the whole kernel log
+
+fn fx_out(s) { syscall(1, 1, s, strlen(s), 0); return 0; }
+fn fx_num(n) {
+    var b[24];
+    var i = 0;
+    if (n < 0) { fx_out("-"); n = 0 - n; }
+    if (n == 0) { fx_out("0"); return 0; }
+    while (n > 0) { store8(&b + i, 48 + (n % 10)); n = n / 10; i = i + 1; }
+    while (i > 0) { i = i - 1; syscall(1, 1, &b + i, 1, 0); }
+    return 0;
+}
+fn fx_check(ok, name, got) {
+    if (ok == 1) { fx_out("FAEX-"); fx_out(name); fx_out("-OK\n"); FX_PASS = FX_PASS + 1; return 1; }
+    fx_out("FAEX-"); fx_out(name); fx_out("-BAD got="); fx_num(got); fx_out("\n");
+    FX_FAIL = FX_FAIL + 1;
+    return 0;
+}
+fn fx_eq(a, b) {
+    var i = 0;
+    while (load8(a + i) == load8(b + i)) {
+        if (load8(a + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn fx_us() { return syscall(95, 0, 0, 0, 0); }
+fn fx_free() { syscall(35, &fx_si, 40, 0, 0); return load64(&fx_si + 16); }       # free RAM, bytes
+fn fx_spawn(line) { return syscall(43, line, strlen(line), 0, 0); }
+# Waits for one child; -998 after `ms`.
+fn fx_wait(pid, ms) {
+    var t0 = fx_us();
+    while (1) {
+        var r = syscall(4, pid, 0, 0, 0);
+        if (r != 0 - 2) { return r; }
+        if (fx_us() - t0 > ms * 1000) { return 0 - 998; }
+        syscall(44, 0, 0, 0, 0);
+    }
+    return 0;
+}
+fn fx_run(line) {
+    var pid = fx_spawn(line);
+    if (pid < 0) { return 0 - 1000 + pid; }
+    return fx_wait(pid, 30000);
+}
+fn fx_expect_run(line, want, name) {
+    var r = fx_run(line);
+    var ok = 0;
+    if (r == want) { ok = 1; }
+    return fx_check(ok, name, r);
+}
+fn fx_expect_refused(line, want, name) {
+    var r = fx_spawn(line);
+    var ok = 0;
+    if (r == want) { ok = 1; }
+    if (r >= 0) { fx_wait(r, 30000); }
+    return fx_check(ok, name, r);
+}
+
+# --- children ---
+# 77 when the data and the zeroed memory are what the program was built with; another number names what is wrong.
+fn fx_self(): i64 {
+    if (fx_word != 0x5EED5EED) { return 1; }
+    var i = 0;
+    while (i < 600) { if (load64(&fx_zero + i * 8) != 0) { return 2; } i = i + 1; }
+    fx_word = 5;
+    store64(&fx_zero + 4792, 6);
+    if (fx_word + load64(&fx_zero + 4792) != 11) { return 3; }
+    if (fx_eq(argv(1), "self") == 0) { return 4; }
+    if (fx_eq(argv(2), "two") == 0) { return 5; }
+    if (argc() != 3) { return 6; }
+    return 77;
+}
+# Loads FAE children one after another, as fast as it can. Several of these run at once on different CPUs.
+fn fx_storm(): i64 {
+    var i = 0;
+    while (i < 12) {
+        var line = "/bin/faexf self two";
+        if (i % 3 == 1) { line = "/bin/faexd self two"; }
+        if (i % 3 == 2) { line = "/bin/faexe self two"; }
+        if (fx_run(line) != 77) { return 10 + i; }
+        if (fx_spawn("/bin/badcode self two") != 0 - 8) { return 40 + i; }
+        i = i + 1;
+    }
+    return 55;
+}
+
+# --- the parent's phases ---
+fn fx_phase_run() {
+    fx_expect_run("/bin/faexe self two", 77, "ELF-STILL-RUNS");
+    fx_expect_run("/bin/faexf self two", 77, "RUNS");
+    fx_expect_run("/bin/faexd self two", 77, "WITH-DUST-RUNS");
+    fx_expect_run("/bin/faexs self two", 77, "STRIPPED-DUST-RUNS");
+    fx_expect_run("/bin/faexf self other", 5, "ARGV-REACHES-IT");
+    var r = syscall(37, "/bin/faexf self two", 19, 0, 0);
+    var ok = 0;
+    if (r == 77) { ok = 1; }
+    fx_check(ok, "EXECWAIT-RUNS", r);
+    return 0;
+}
+fn fx_phase_refuse() {
+    fx_expect_refused("/bin/badcode self two", 0 - 8, "CODE-BYTE-REFUSED");
+    fx_expect_refused("/bin/baddata self two", 0 - 8, "DATA-BYTE-REFUSED");
+    fx_expect_refused("/bin/badhash self two", 0 - 8, "HASH-BYTE-REFUSED");
+    fx_expect_refused("/bin/mixed self two", 0 - 8, "TWO-PROGRAMS-MIXED-REFUSED");
+    fx_expect_refused("/bin/cut self two", 0 - 5, "CUT-FILE-REFUSED");
+    fx_expect_refused("/bin/headonly self two", 0 - 5, "HEAD-ALONE-REFUSED");
+    fx_expect_refused("/bin/stub self two", 0 - 5, "100-BYTES-REFUSED");
+    fx_expect_refused("/bin/arm self two", 0 - 5, "OTHER-MACHINE-REFUSED");
+    fx_expect_refused("/bin/newer self two", 0 - 5, "VERSION-2-REFUSED");
+    fx_expect_refused("/bin/flagged self two", 0 - 5, "UNKNOWN-FLAG-REFUSED");
+    var r = syscall(37, "/bin/badcode self two", 21, 0, 0);
+    var ok = 0;
+    if (r == 0 - 1) { ok = 1; }
+    fx_check(ok, "EXECWAIT-REFUSES", r);
+    fx_expect_run("/bin/faexf self two", 77, "RUNS-AFTER-REFUSALS");
+    return 0;
+}
+# A refusal comes after the parts are mapped, so it has pages to give back. 60 of them would lose 120 MB or more, or 240 KB if
+# only one 4 KB page table were kept each time.
+fn fx_phase_leak() {
+    fx_spawn("/bin/badcode self two");
+    fx_spawn("/bin/baddata self two");
+    var before = fx_free();
+    var i = 0;
+    while (i < 30) { fx_spawn("/bin/badcode self two"); fx_spawn("/bin/baddata self two"); i = i + 1; }
+    var lost = before - fx_free();
+    var ok = 0;
+    if (lost < 65536) { ok = 1; }
+    fx_check(ok, "REFUSALS-LOSE-NO-MEMORY", lost);
+    return 0;
+}
+# spawn#3: the same loader from memory. /bin/tiny is 8,200 bytes: exit(its first data byte).
+fn fx_phase_memory() {
+    var fd = syscall(7, "/bin/tiny", 9, 0, 0);
+    var n = syscall(5, fd, &fx_buf, 16384, 0);
+    syscall(6, fd, 0, 0, 0);
+    var ok = 0;
+    if (n == 8200) { ok = 1; }
+    fx_check(ok, "TINY-READ", n);
+    var r = syscall(3, &fx_buf, n, 0, 0);
+    if (r >= 0) { r = fx_wait(r, 30000); }
+    ok = 0;
+    if (r == 42) { ok = 1; }
+    fx_check(ok, "SPAWN3-RUNS", r);
+    store8(&fx_buf + 8192, 43);
+    r = syscall(3, &fx_buf, n, 0, 0);
+    ok = 0;
+    if (r == 0 - 1) { ok = 1; }
+    fx_check(ok, "SPAWN3-REFUSES-A-CHANGED-BYTE", r);
+    return 0;
+}
+fn fx_phase_storm() {
+    var a = fx_spawn("/bin/faexf storm");
+    var b = fx_spawn("/bin/faexf storm");
+    var c = fx_spawn("/bin/faexe storm");
+    var ra = fx_wait(a, 120000);
+    var rb = fx_wait(b, 120000);
+    var rc = fx_wait(c, 120000);
+    var ok = 0;
+    if (ra == 55) { if (rb == 55) { if (rc == 55) { ok = 1; } } }
+    fx_check(ok, "THREE-LOADERS-AT-ONCE", ra * 1000000 + rb * 1000 + rc);
+    return 0;
+}
+# A program (generated by the smoke) whose code and data take two 2 MB pages each. The fastest of five launches each way;
+# the difference is the hash. Reported, not judged: the number belongs to the machine.
+fn fx_time(line) {
+    var best = 0 - 1;
+    var i = 0;
+    while (i < 5) {
+        var t0 = fx_us();
+        var pid = fx_spawn(line);
+        var t = fx_us() - t0;
+        if (pid < 0) { return pid; }
+        if (fx_wait(pid, 30000) != 0) { return 0 - 100; }
+        if (best < 0 || t < best) { best = t; }
+        i = i + 1;
+    }
+    return best;
+}
+fn fx_phase_big() {
+    var e = fx_time("/bin/bige --version");
+    var f = fx_time("/bin/bigf --version");
+    var ok = 0;
+    if (e > 0) { if (f > 0) { ok = 1; } }
+    fx_check(ok, "BIG-PROGRAM-RUNS", f);
+    fx_out("FAEX-BIG-LAUNCH elf_us="); fx_num(e); fx_out(" fae_us="); fx_num(f); fx_out("\n");
+    fx_expect_refused("/bin/bigbad --version", 0 - 8, "BIG-SECOND-PAGE-BYTE-REFUSED");
+    return 0;
+}
+# --- a program replaced while it loads (1.59.0) ---
+# Two programs, <base>.a and <base>.b, take turns under one name while this process launches it. A program answers 17 or 34, its
+# code's half and its data's half; 18 or 33 would be one's code on the other's data. Every launch has to run one of them, whole, in
+# both formats: the loader reads the file it found first, whatever happens to the name.
+#   link: the name is a link, pointed at the other program in one step. Both files stay.
+#   copy: a fresh copy is renamed over the name, so the file being loaded loses its last name and the next copy wants its blocks.
+var fx_p1[8];
+var fx_p2[8];
+var fx_p3[8];
+fn fx_join(dst, a, b) {
+    var n = 0;
+    while (load8(a + n) != 0) { store8(dst + n, load8(a + n)); n = n + 1; }
+    var k = 0;
+    while (load8(b + k) != 0) { store8(dst + n, load8(b + k)); n = n + 1; k = k + 1; }
+    store8(dst + n, 0);
+    return dst;
+}
+fn fx_copy(from, to) {
+    var i = syscall(7, from, strlen(from), 0, 0);
+    var o = syscall(7, to, strlen(to), 0x2101, 0);
+    var bad = 0;
+    if (i < 0 || o < 0) { bad = 1; }
+    while (bad == 0) {
+        var n = syscall(5, i, &fx_log, 65536, 0);
+        if (n <= 0) { if (n < 0) { bad = 1; } break; }
+        if (syscall(1, o, &fx_log, n, 0) != n) { bad = 1; }
+    }
+    syscall(6, i, 0, 0, 0);
+    syscall(6, o, 0, 0, 0);
+    return bad;
+}
+fn fx_turn(how, base, which) {
+    var src = fx_join(&fx_p1, base, which);
+    var name = fx_join(&fx_p2, base, ".run");
+    var tmp = fx_join(&fx_p3, base, ".tmp");
+    if (fx_eq(how, "copy") == 1) { if (fx_copy(src, tmp) != 0) { return 1; } }
+    else { if (syscall(63, src, strlen(src), tmp, strlen(tmp)) != 0) { return 1; } }
+    if (syscall(31, tmp, strlen(tmp), name, strlen(name)) != 0) { return 1; }
+    return 0;
+}
+# The other process: turns for 3 s, and at least two (one emulated CPU has hardly time for one: a launch holds it for most of a
+# second). 60 = every one of them worked.
+fn fx_swapper(how, base): i64 {
+    var i = 0;
+    var bad = 0;
+    var t0 = fx_us();
+    while (fx_us() - t0 < 3000000 || i < 2) {
+        if (i % 2 == 0) { bad = bad + fx_turn(how, base, ".b"); } else { bad = bad + fx_turn(how, base, ".a"); }
+        if (fx_eq(how, "copy") == 0) { syscall(41, 10, 0, 0, 0); }
+        i = i + 1;
+    }
+    if (bad != 0) { return 1; }
+    return 60;
+}
+fn fx_swap_round(line, swapper, name) {
+    var good = 0;
+    var refused = 0;
+    var mixed = 0;
+    var other = 0;
+    var s = fx_spawn(swapper);
+    var t0 = fx_us();
+    while (fx_us() - t0 < 2700000) {
+        var r = fx_spawn(line);
+        if (r >= 0) {
+            r = fx_wait(r, 30000);
+            if (r == 17 || r == 34) { good = good + 1; }
+            elif (r == 18 || r == 33) { mixed = mixed + 1; }
+            else { other = other + 1; }
+        } elif (r == 0 - 8) { refused = refused + 1; }
+        else { other = other + 1; }
+    }
+    var sr = fx_wait(s, 60000);
+    if (sr != 60) { other = other + 100 * (sr + 1); }
+    fx_out("FAEX-SWAP "); fx_out(name);
+    fx_out(" ran="); fx_num(good); fx_out(" refused="); fx_num(refused);
+    fx_out(" mixed="); fx_num(mixed); fx_out(" other="); fx_num(other); fx_out("\n");
+    var bad = refused + mixed + other;
+    var ok = 0;
+    if (bad == 0) { if (good >= 2) { ok = 1; } }
+    fx_check(ok, name, bad);
+    return 0;
+}
+fn fx_blocks() { syscall(103, "/bin", 4, &fx_si, 0); return load64(&fx_si + 16); }      # free blocks of the volume
+# A program deleted while it loads: it still runs, and its blocks are free again as soon as the load is over. Any later close of a
+# file would free them too, so nothing is closed until the blocks have been counted (the deleting process lives on for 1.5 s).
+fn fx_unlinker(name): i64 {
+    syscall(41, 40, 0, 0, 0);
+    var r = syscall(30, name, strlen(name), 0, 0);
+    syscall(41, 1500, 0, 0, 0);
+    if (r != 0) { return 1; }
+    return 60;
+}
+fn fx_phase_unlink() {
+    var before = fx_blocks();
+    var bad = fx_copy("/bin/swapf.a", "/bin/gone");
+    var u = fx_spawn("/bin/faexe unlink /bin/gone");
+    var t0 = fx_us();
+    var p = fx_spawn("/bin/gone x");
+    while (fx_blocks() != before) { if (fx_us() - t0 > 1200000) { break; } }
+    var lost = before - fx_blocks();
+    var r = p;
+    if (p >= 0) { r = fx_wait(p, 30000); }
+    if (fx_wait(u, 30000) != 60) { bad = 1; }
+    var ok = 0;
+    if (bad == 0) { if (r == 17) { if (lost == 0) { ok = 1; } } }
+    fx_check(ok, "DELETED-WHILE-LOADING", r * 1000000 + lost);
+    return 0;
+}
+fn fx_phase_swap() {
+    fx_turn("link", "/bin/swape", ".a");
+    fx_turn("link", "/bin/swapf", ".a");
+    fx_swap_round("/bin/swape.run x", "/bin/faexe swap link /bin/swape", "ELF-RENAMED-WHILE-LOADING");
+    fx_swap_round("/bin/swapf.run x", "/bin/faexe swap link /bin/swapf", "FAE-RENAMED-WHILE-LOADING");
+    fx_turn("copy", "/bin/swape", ".a");
+    fx_turn("copy", "/bin/swapf", ".a");
+    var before = fx_blocks();
+    fx_swap_round("/bin/swape.run x", "/bin/faexe swap copy /bin/swape", "ELF-FREED-WHILE-LOADING");
+    fx_swap_round("/bin/swapf.run x", "/bin/faexe swap copy /bin/swapf", "FAE-FREED-WHILE-LOADING");
+    var lost = before - fx_blocks();
+    var ok = 0;
+    if (lost == 0) { ok = 1; }
+    fx_check(ok, "REPLACED-FILES-GIVE-THEIR-BLOCKS-BACK", lost);
+    return 0;
+}
+# Prints the kernel log's own FAE lines, so the smoke can read them on the serial port.
+fn fx_phase_log() {
+    var n = syscall(36, &fx_log, 65536, 0, 0);
+    var i = 0;
+    var shown = 0;
+    while (i < n) {
+        var e = i;
+        while (e < n) { if (load8(&fx_log + e) == 10) { break; } e = e + 1; }
+        var is = 0;
+        if (e - i > 5) { if (load32(&fx_log + i) == 0x3A656166) { is = 1; } }      # "fae:"
+        if (is == 1) { if (shown < 12) { fx_out("FAEX-LOG "); syscall(1, 1, &fx_log + i, e - i, 0); fx_out("\n"); shown = shown + 1; } }
+        i = e + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    if (argc() >= 2) {
+        if (fx_eq(argv(1), "self") == 1) { return fx_self(); }
+        if (fx_eq(argv(1), "storm") == 1) { return fx_storm(); }
+        if (fx_eq(argv(1), "unlink") == 1) { return fx_unlinker(argv(2)); }
+        if (fx_eq(argv(1), "swap") == 1) { return fx_swapper(argv(2), argv(3)); }
+        return 98;
+    }
+    if (fx_eq(argv(0), "/bin/agnsh") == 0) { return 99; }
+    fx_out("FAEX-BEGIN\n");
+    fx_phase_run();
+    fx_phase_log();
+    fx_phase_refuse();
+    fx_phase_leak();
+    fx_phase_memory();
+    fx_phase_storm();
+    fx_phase_big();
+    fx_phase_log();
+    fx_phase_swap();
+    fx_phase_unlink();
+    fx_out("FAEX-DONE pass="); fx_num(FX_PASS); fx_out(" fail="); fx_num(FX_FAIL); fx_out("\n");
+    return 0;
+}
+fn _entry(): i64 { args_init(); var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

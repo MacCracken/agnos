@@ -152,12 +152,15 @@ var SPAWN_E_OTHER  = 1;             # reserved: -1 still means "anything else"; 
 var SPAWN_E_NOPROC = 2;             # the process table is full (retry once a slot is reaped)
 var SPAWN_E_NOMEM  = 3;             # out of page-table / 2 MB pages, or a CLEANFD child got no private table
 var SPAWN_E_NOENT  = 4;             # executable missing, not a regular file, unreadable, or no ext2 root
-var SPAWN_E_NOEXEC = 5;             # not an ELF64 this kernel will load (magic/class/entry/phdr/segment, W^X, size)
+var SPAWN_E_NOEXEC = 5;             # not an ELF64 or FAE this kernel will load (magic/class/entry/phdr/segment, W^X, size; a FAE head's rules)
 var SPAWN_E_ARGS   = 6;             # bad a2 (flags/length), bad path range, empty path, bad argv blob,
 # > SPAWN_ARGC_MAX tokens, or (flagged forms only) a bad env blob
 # 1.57.7 (S8): the image does not fit the effective memory cap (spawn_limits#107 or inherited). DETERMINISTIC —
 # retrying never helps (raise the cap), unlike -3, which is back-pressure. #37 folds it to -1, #3 returns -1.
 var SPAWN_E_LIMIT  = 7;
+# 1.59.0: a FAE program whose code or data does not match the hash in its head — damaged, cut or altered. DETERMINISTIC, like
+# -7. The log names the program and the part (fae_klug_refused). #37 folds it to -1, #3 returns -1.
+var SPAWN_E_HASH   = 8;
 # 1.44.19: per-process env staging — the kernel copy of the caller's flat "KEY=V\0KEY=V\0" blob (a3=ptr, a4=len on
 # #37/#43; <=1024 B, <=16 entries) is pcpu_spawn_env_buf (below, after spawn_shape_strict), shared by both since
 # 1.57.7 (S3b: spawn_load_child). It is consumed onto the child's stack page INSIDE elf_load_from_file, within
@@ -10113,7 +10116,7 @@ fn spawn_load_child(sp_a1, sp_a2, sp_a3, sp_a4, strict) {
     # (-SPAWN_E_NOENT). A PATH search is execvp's, in userland; the kernel never had one (a relative path was rooted at
     # nothing and failed -4). The resolved path takes this CPU's ingress slot 0 (path_clean_join: a kernel copy, cleaned);
     # argv (spp, sp_len) stays exactly what the caller wrote. The loader's path cap is unchanged — 255 bytes
-    # (vfs_file_size's vfs_sec_name_ok), now of the RESOLVED path: a longer one is refused here (-SPAWN_E_ARGS), never cut.
+    # (vfs_prog_open's vfs_sec_name_ok), now of the RESOLVED path: a longer one is refused here (-SPAWN_E_ARGS), never cut.
     var sp_path = spp + sp_ps;
     if (load8(sp_path) != 47) {
         sp_plen = path_clean_join(proc_cwd_ptr(proc_self()), proc_cwd_len_get(proc_self()), sp_path, sp_plen, sc_path_buf(0));

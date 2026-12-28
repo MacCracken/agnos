@@ -3,7 +3,7 @@
 <!-- TOOLING ANCHOR: scripts/version-bump.sh seds ONLY the version numbers in `> **Current**: vX.Y.Z`
      and `Built with cyrius X.Y.Z`. Delete either anchor and that sed becomes a silent no-op. -->
 
-> **Current**: v1.58.4 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
+> **Current**: v1.59.0 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
 
 Forward only: an item that ships leaves this file, and [`../../CHANGELOG.md`](../../CHANGELOG.md) carries it. The syscall contract is
 [`agnos-userland-abi.md`](agnos-userland-abi.md). GPU and display work is planned in [`planning/gpu.md`](planning/gpu.md) and nowhere else. The ship
@@ -25,11 +25,12 @@ The agnosticos ship ladder (operator, 2026-12-10) puts three things next, in thi
 
 | Line | What it is | State |
 |---|---|---|
-| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3), a shootdown that waits for a busy CPU (1.58.4). Left: fixes from the hardware run · cyrius 6.8.1 with the `#117`–`#120` peers · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
-| **1.59.x** Intel platform (templemount i9) | First deliverable: the **i225-V ethernet driver**. Also the first machine that can test VT-d on a real unit (archaemenid is AMD) | after 1.58.x (operator, 2026-12-21) |
-| **1.6x** aarch64 / Pi | Compiles and links, never booted: [the port's starting list](#aarch64-the-ports-starting-list) | after Intel |
-| **1.7x** radios | WiFi (firmware, MLME, a WPA2/3 supplicant) and USB Bluetooth (HCI, L2CAP, RFCOMM / GATT). Nothing exists yet, on purpose. To confirm: one cycle or two | — |
-| **1.8x** RISC-V | Boards on hand. cyrius's rv64 compiler is the work of its 6.8.x line | cyrius 6.8.x |
+| **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3), a shootdown that waits for a busy CPU (1.58.4). Left: fixes from the hardware run · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
+| **1.59.x** FAE, AGNOS's own executable format | 1.59.0, open: the kernel loads FAE programs beside ELF ones and checks the hash of each part. Built; not released. **1.59.1: a faster hash, with the move to cyrius 6.8.x** (operator, 2026-12-28), so it waits for that move. Left in the line: the names and addresses `klug` needs on the `fault:` line, and the signature check once sigil has a verify-only bundle. [The design](proposals/2026-12-28-fae-executable-format.md) | **current**, beside what is left of 1.58.x (operator, 2026-12-28; the lines below each moved back by one) |
+| **1.60.x** Intel platform (templemount i9) | First deliverable: the **i225-V ethernet driver**. Also the first machine that can test VT-d on a real unit (archaemenid is AMD) | after 1.59.x |
+| **1.7x** aarch64 / Pi | Compiles and links, never booted: [the port's starting list](#aarch64-the-ports-starting-list) | after Intel |
+| **1.8x** radios | WiFi (firmware, MLME, a WPA2/3 supplicant) and USB Bluetooth (HCI, L2CAP, RFCOMM / GATT). Nothing exists yet, on purpose. To confirm: one cycle or two | — |
+| **1.9x** RISC-V | Boards on hand. cyrius's rv64 compiler is the work of its 6.8.x line | cyrius 6.8.x |
 | **2.0** | The clean rewrite. The standing rule *grow before refactor* (operator, 2026-10-11) holds until then: no trimming, no dead-code audit | cyrius generics |
 
 `unslotted` below means no release is assigned; confirm with the operator before opening one.
@@ -61,7 +62,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 
 | Item | What is left | Target | Waits on |
 |---|---|---|---|
-| **Threads: what the first cut leaves** | One thread of a process runs in the kernel at a time; one `#37` child per process; one signal mask per process; 48 slots for the machine ([`threads.md`](../architecture/threads.md)). Split the process lock only for a program that shows it matters; hoosh is the first candidate | unslotted | cyrius `#117`–`#120` (its 6.8.1) |
+| **Threads: what the first cut leaves** | One thread of a process runs in the kernel at a time; one `#37` child per process; one signal mask per process; 48 slots for the machine ([`threads.md`](../architecture/threads.md)). Split the process lock only for a program that shows it matters; hoosh is the first candidate | unslotted | the move to cyrius 6.8.x, which has `#117`–`#120` |
 | **Retire the out-of-band exec path** (OQ-11) | `exec_and_wait` and the `kernel_resume` gates still run the boot self-tests before the scheduler starts. Move them to scheduled children and delete the path | 1.58.x | — |
 | **Reparenting when a parent dies** (OQ-9) | A supervisor that dies loses its grandchildren. Choose init-adoption or a subreaper, then wire `#4` / `#16` / `#99` to it | unslotted | the choice |
 | **Foreground keyboard owner and SIGTTIN** (OQ-10) | Ownership is per line today. Job control wants one foreground owner per terminal and a stop for background readers | unslotted | — |
@@ -69,6 +70,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 | **argv and env caps** | `#43`'s `SPAWN_F_ARGV` form takes 1,024 bytes; the line form is 127, and env is 1,024 bytes in 16 entries. Real builds exceed them | ark M5 / M6 | — |
 | **Directory modes** | `mkdir`#9 takes no mode and there is no `chmod`, so ark makes a 0700 directory 0755 and warns. `open`#7 has its mode since 1.57.18 | unslotted | — |
 | **Native sandbox-confinement primitives** | Capability-scoped file reach, syscall reach and resource budget, kernel-enforced; not Landlock or seccomp emulation. kavach reports `not supported` on agnos today. Build it once, with ark's build confinement. It also replaces the raw-disk write gate, a plain constant (`BLK_RW_ARM_MAGIC`) any program can send | unslotted | a workload that needs it |
+| **FAE, AGNOS's own executable format** | The loader is in 1.59.0. Left: the signature check; a faster hash (**1.59.1**, with the move to cyrius 6.8.x): 62 MB/s in plain instructions today, so aethersafha launches in 207 ms, 156 as ELF. The CPU's SHA instructions need the vector registers saved first; and the name, build and return addresses on the `fault:` line, so that `klug` can look them up in DUST. Design (accepted 2026-12-28) and stages: [`proposals/2026-12-28-fae-executable-format.md`](proposals/2026-12-28-fae-executable-format.md) | 1.59.x | the signature check waits on a verify-only bundle from sigil |
 | **Loader DRY** | `spawn_user_proc` / `elf_load` and `elf_load_from_file` carry near-duplicate stack mapping | unslotted | — |
 
 ### Network
@@ -99,6 +101,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 | Item | What is left | Target | Waits on |
 |---|---|---|---|
 | **The initramfs from `boot_info`** | gnoboot loads it; the kernel mounts a synthetic image, and only under KTEST. A read-only `.iso` waits on this | unslotted | — |
+| **The kernel as a FAE file** | Longer term, after AGNOS's own programs have moved to FAE. First the image is split into code and data (it is one writable, executable segment today, which also blocks the row below); then gnoboot and the install check read FAE; then gnoboot checks its signature. [The design](proposals/2026-12-28-fae-executable-format.md#the-kernel-longer-term) | longer term (operator, 2026-12-28) | programs on FAE; a gnoboot that loads it; cyrius's kernel writer |
 | **Write-protect the kernel's `.rodata`** | It is mapped writable. Data landing on it has corrupted it silently before; it should fault | unslotted | — |
 | **VT-d grants** | 2 MB grants are never revoked, so a freed page stays reachable by a device; no fault interrupt | unslotted | — |
 | **Count CPUs from the MADT** | `smp.cyr` assumes 4 | unslotted | — |
@@ -112,7 +115,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 
 | Item | What is left | Target | Waits on |
 |---|---|---|---|
-| **USB: classes, hot-plug, hubs, isochronous** | In that order. One hardcoded HID match today; a device attached after boot never appears; no hub driver; no isochronous transfers (USB audio and video need them). Hot-plug also fixes the external Blu-ray at cold boot | unslotted; plausibly before 1.7x | placement |
+| **USB: classes, hot-plug, hubs, isochronous** | In that order. One hardcoded HID match today; a device attached after boot never appears; no hub driver; no isochronous transfers (USB audio and video need them). Hot-plug also fixes the external Blu-ray at cold boot | unslotted; plausibly before the radios (1.8x) | placement |
 | **Optical drives** | USB (SCSI MMC) and ATAPI: 2,048-byte sectors | with USB classes | USB classes |
 | **Audio capture** | Playback only: `snd_open`#64 has no direction, and input streams are found but never armed | unslotted | a consumer |
 | **Battery state: `power_source`#114 answer 2** | Every laptop reads "cannot say". Needs an AML interpreter for `_PSR` / `_BST`, an embedded-controller driver and plug events: a subsystem, planned first | unslotted | a laptop to test on |
@@ -158,7 +161,8 @@ Linux syscall numbers in jalwa (its issue `2026-08-03-agnos-raw-syscall-wrong-nu
 ## Constraints that bound every item
 
 - **Syscalls 0–120 are allocated; the next free number is #121.** #105 is withdrawn, never to be reused. The `syscall ABI` gate is red by design until
-  the pinned cyrius carries `#117`–`#120`. Mint a number, never widen a live one: a call passes only the registers it names, so an older caller hands the
+  the pinned cyrius carries `#117`–`#120`. **agnos stays on cyrius 6.7.x until later in the 6.8 line** (operator, 2026-12-28), so the gate stays red and no
+  program uses threads until then. Mint a number, never widen a live one: a call passes only the registers it names, so an older caller hands the
   kernel whatever the new one held. No constant before its kernel arm.
 - **User memory is 2 MB pages only**: `mmap(4096)` returns 2 MB. Low arena `[0x10000000, 0x3FA00000)`, high arena `[0x2000000000, 0x8000000000)`.
 - **48 slots** for processes and threads together, each with a 64 KB kernel stack: 16 in region 7, the rest in a carve-out made at boot

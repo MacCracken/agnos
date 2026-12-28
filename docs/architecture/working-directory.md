@@ -157,7 +157,7 @@ take turns at it: `chdir` and every path resolution run under the process lock (
 
 ## Limits stated
 
-- The PROGRAM path of #43/#37 keeps the loader's 255-byte cap (`vfs_file_size` / `vfs_read_file_at`'s
+- The PROGRAM path of #43/#37 keeps the loader's 255-byte cap (`vfs_prog_open` / `vfs_read_file_at`'s
   `vfs_sec_name_ok`), now of the RESOLVED path; a longer one is `-SPAWN_E_ARGS`, never cut.
 - ZFS resolves at most 1023 bytes of a mount-relative path (`zfs_resolve`), FAT/exFAT names 255: those backends refuse
   a longer resolved path themselves (`-1`).

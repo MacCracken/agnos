@@ -119,12 +119,12 @@ jobs:
         #   (arch/aarch64/stubs.cyr), so this step stopped failing — and its old success arm would have
         #   published agnos-aarch64 with the release: a kernel that has never booted and still carries x86
         #   machine code from shared files (pmm.cyr's xchg locks: it would trap at the first page
-        #   allocation). Operator ruling 2026-09-21: full aarch64 support is the 1.6x arc. A successful
+        #   allocation). Operator ruling 2026-09-21: full aarch64 support is an arc of its own. A successful
         #   compile now records `compiled` and stages nothing; `built` (= publish) is kept for when a boot
         #   gate exists — the build-vs-boot split kernelci keeps, and Debian's release-architecture rule (an
         #   architecture ships when it meets release criteria, not when it builds).
         # ⭐ Operator ruling 2026-10-13: a FAILED compile (the else arm, `absent`) does NOT block the release — the x86_64
-        #   release continues — "until aarch64 is ready and proven, then we gate ci" (the 1.6x port). Keep this step soft.
+        #   release continues — "until aarch64 is ready and proven, then we gate ci" (the aarch64 port). Keep this step soft.
         run: |
           set -o pipefail
           if sh scripts/build.sh --aarch64 2>&1 | tee aarch64-build.log; then
@@ -144,7 +144,7 @@ jobs:
               echo "      (scripts/check/placeholder-check.sh) — a build-script defect: 'compiled' would be unproven."
               exit 1; }
             echo "aarch64=compiled" >> "$GITHUB_OUTPUT"
-            echo "agnos-aarch64: $SZ bytes — compile test PASS (0 unresolved-call placeholders); NOT published (never booted; the port is the 1.6x arc)"
+            echo "agnos-aarch64: $SZ bytes — compile test PASS (0 unresolved-call placeholders); NOT published (never booted; the port is a later line)"
           else
             echo "aarch64=absent" >> "$GITHUB_OUTPUT"
             echo "NOTE: the aarch64 cross-build FAILED or was REFUSED by its placeholder gate — the log above says which."
@@ -222,7 +222,7 @@ jobs:
             compiled)
               [ -f agnos-aarch64 ] && {
                 echo "FAIL: compile test recorded aarch64=compiled (compile-only, never shipped) but agnos-aarch64 is staged"; exit 1; }
-              echo "(no agnos-aarch64 in this release — it compiles but has never booted; the port is the 1.6x arc)" ;;
+              echo "(no agnos-aarch64 in this release — it compiles but has never booted; the port is a later line)" ;;
             *)
               echo "FAIL: no aarch64 verdict was recorded (read: '$AARCH64')."
               echo "      The compile-test step did not report, so nothing here knows what to ship."
@@ -265,7 +265,7 @@ jobs:
             absent)
               echo "  (skip)  agnos-aarch64 — compile test recorded 'absent'" ;;
             compiled)
-              echo "  (skip)  agnos-aarch64 — compiles, never booted: not published (the 1.6x port)" ;;
+              echo "  (skip)  agnos-aarch64 — compiles, never booted: not published (the port is a later line)" ;;
             *)
               # ⚠ An UNSET verdict is not 'absent'. It means the compile-test step above did not
               # report at all, which is the state the whole workflow was permanently in before

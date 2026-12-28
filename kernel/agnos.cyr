@@ -1,4 +1,4 @@
-# agnos.cyr — AGNOS kernel v1.58.4
+# agnos.cyr — AGNOS kernel v1.59.0
 # Boot: gnoboot + OVMF (QEMU) or install-usb.sh (iron) — see scripts/smoke/agnsh-smoke.sh.
 # ⛔ 1.56.51: this line read `qemu-system-x86_64 -kernel build/agnos …` and had been wrong since
 # the kernel became ELF64/multiboot2 under Path C. An ELF64 image has no PVH note, so QEMU's
@@ -77,6 +77,7 @@ include "user/init.cyr"
 #ifdef ARCH_X86_64
 include "core/vmm.cyr"
 include "core/sched.cyr"
+include "core/fae.cyr"           # 1.59.0 — FAE, AGNOS's own executable format: a head read, a part hashed; before elf.cyr, whose loaders call it
 include "core/elf.cyr"
 include "core/acpi.cyr"
 include "core/pci.cyr"

@@ -1,0 +1,176 @@
+# === FAE — AGNOS's own executable format (1.59.0) ===
+# Formatted AGNOS Executable, version 1. The design, the byte layout and the reasons are
+# docs/development/proposals/2026-12-28-fae-executable-format.md; scripts/tool/fae.py packs and checks one on the host.
+#
+# A file is a 4 KB head, then the code, then the data, then (perhaps) DUST, its debug information. Each part starts on a
+# 4 KB boundary, so the head gives SIZES and never an offset, a permission or a table. Nothing it can say aims a read
+# outside the file, overlaps two parts or asks for a page that is writable and executable: elf.cyr had to refuse each of
+# those by hand (1.56.51, 1.57.2, 1.57.7, 1.58.0).
+#
+# This file only reads a head and hashes a part. Mapping, the stack, argv and the environment stay elf.cyr's, for both
+# formats: fae_head_check writes the two program-header records the shared loader already walks.
+#
+# ⛔ The kernel never reads DUST. It is untrusted input, and a parser for it does not belong in ring 0.
+# ⚠ The signature area (head bytes 512-4095) is not read yet. A matching hash says the file is whole, not who made it.
+
+var FAE_MAGIC   = 0x00454146;       # "FAE" and a zero byte, read little-endian
+var FAE_MACHINE = 1;                # x86_64 (2 = aarch64, 3 = riscv64); this file is in the x86_64 block of agnos.cyr
+var FAE_HEAD    = 4096;             # the head's size in the file; the code follows it
+var FAE_CODE_HASH = 64;             # SHA-256 of the code bytes; the data's is the next 32
+var FAE_NAME    = 160;              # 32 bytes, padded with zeros
+var FAE_RELEASE = 192;              # 16 bytes, padded with zeros
+var fae_first_said = 0;             # the once-per-boot line below
+
+fn fae_is(p) {
+    if (load32(p) == FAE_MAGIC) { return 1; }
+    return 0;
+}
+
+# 1 when the `n`-byte text field at `p` ends in a zero byte and holds only zeros after its first one, so it reads as a C string.
+fn fae_text_ok(p, n) {
+    var i = 0;
+    while (i < n) { if (load8(p + i) == 0) { break; } i = i + 1; }
+    if (i == n) { return 0; }
+    while (i < n) { if (load8(p + i) != 0) { return 0; } i = i + 1; }
+    return 1;
+}
+
+# Checks the head at `h` (FAE_HEAD readable bytes) of a file of `fsize` bytes, and writes two PT_LOAD records (56 bytes
+# each, elf.cyr's shape) at `ph`: the code, then the data. 0, or -1 for a file this kernel will not load. Pure.
+# ⚠ Every field is a u32 read by load32, which zero-extends: no field can be negative, and no sum below can wrap.
+fn fae_head_check(h, fsize, ph) {
+    if (fsize < FAE_HEAD) { return 0 - 1; }
+    if (load32(h) != FAE_MAGIC) { return 0 - 1; }
+    if (load32(h + 4) != 1) { return 0 - 1; }                       # version
+    if (load32(h + 8) != 512) { return 0 - 1; }                     # the signed length
+    if (load32(h + 12) != FAE_MACHINE) { return 0 - 1; }
+    if (load32(h + 16) != 1) { return 0 - 1; }                      # kind: a program
+    # Flags and every reserved byte are 0, or the file means something version 1 does not know.
+    var rs = load32(h + 20) | load64(h + 48) | load64(h + 56);
+    var ri = 208;
+    while (ri < 512) { rs = rs | load64(h + ri); ri = ri + 8; }
+    if (rs != 0) { return 0 - 1; }
+    if (fae_text_ok(h + FAE_NAME, 32) == 0) { return 0 - 1; }
+    if (fae_text_ok(h + FAE_RELEASE, 16) == 0) { return 0 - 1; }
+    # The DUST hash is there exactly when DUST was written. (The bytes themselves may have been cut off; nothing here reads them.)
+    var dh = load64(h + 128) | load64(h + 136) | load64(h + 144) | load64(h + 152);
+    if ((load32(h + 44) == 0) != (dh == 0)) { return 0 - 1; }
+
+    var entry = load32(h + 24);
+    var code  = load32(h + 28);
+    var data  = load32(h + 32);
+    var zero  = load32(h + 36);
+    var daddr = load32(h + 40);
+    if (entry >= code) { return 0 - 1; }                            # refuses an empty code part too
+    if ((daddr & 0x1FFFFF) != 0) { return 0 - 1; }                  # its own 2 MB page: the loaders map no smaller one
+    if (daddr < 0x400000 + code) { return 0 - 1; }
+    if (data + zero > 0x2000000) { return 0 - 1; }                  # 32 MB, the loaders' cap on any one part
+    if (daddr + data + zero > 0x10000000) { return 0 - 1; }         # below the mmap arena, as every PT_LOAD
+    var at = (FAE_HEAD + code + 4095) & 0xFFFFFFFFFFFFF000;         # where the data starts in the file
+    if (at + data > fsize) { return 0 - 1; }
+    if (at + data > 0x1000000) { return 0 - 1; }                    # the loaders' 16 MB cap; DUST after it does not count
+
+    memset(ph, 0, 112);
+    store32(ph, 1);
+    store32(ph + 4, 5);                                             # read + execute
+    store64(ph + 8, FAE_HEAD);
+    store64(ph + 16, 0x400000);
+    store64(ph + 32, code);
+    store64(ph + 40, code);
+    store32(ph + 56, 1);
+    store32(ph + 60, 6);                                            # read + write
+    if (data != 0) { store64(ph + 64, at); }                        # no data: offset 0, since `at` may be the file's end
+    store64(ph + 72, daddr);
+    store64(ph + 88, data);
+    store64(ph + 96, data + zero);
+    return 0;
+}
+
+# --- the hash of one part, taken from the process's own memory while the loader fills it ---
+# The state is 224 bytes on the CALLER's stack: 8 working words, the byte count, the tail, and the message schedule.
+# ⛔ Never zfs_codec.cyr's stream or its zfs_sha_w: those are module memory, and two CPUs load programs at the same time.
+#    +0 h[8] · +64 bytes so far · +72 tail address · +80 tail length · +88 1 = pieces came in a wrong size · +96 w[16]
+fn fae_sha_begin(s) {
+    memset(s, 0, 224);
+    zfs_cx_sha256_iv(s);
+    return 0;
+}
+# Adds `n` bytes at `p`. Every piece but the last is a whole number of 64-byte blocks: the loader's pieces are 2 MB pages.
+# A piece after an uneven one marks the state, and fae_sha_match then answers 0 (closed, not wrong).
+fn fae_sha_add(s, p, n) {
+    if (load64(s + 80) != 0) { store64(s + 88, 1); return 0; }
+    var i = 0;
+    while (n - i >= 64) {
+        # Interrupts are off here, and 2 MB takes 36 ms (KVM; 680 under TCG): answer other CPUs' TLB shootdowns on the way, as
+        # the spin locks do.
+        if ((i & 0xFFFF) == 0) { tlb_service_self(); }
+        zfs_cx_sha256_block_w(p + i, s, s + 96);
+        i = i + 64;
+    }
+    store64(s + 64, load64(s + 64) + n);
+    store64(s + 72, p + i);
+    store64(s + 80, n - i);
+    return 0;
+}
+# Finishes the hash and compares it with the 32 bytes at `want`. 1 = the same.
+fn fae_sha_match(s, want) {
+    var pad[64];
+    var r = load64(s + 80);
+    memset(&pad, 0, 64);
+    if (r > 0) { memcpy(&pad, load64(s + 72), r); }
+    store8(&pad + r, 0x80);
+    if (r >= 56) {                                                  # no room for the length: it takes a second block
+        zfs_cx_sha256_block_w(&pad, s, s + 96);
+        memset(&pad, 0, 64);
+    }
+    store64(&pad + 56, zfs_cx_bswap64(load64(s + 64) << 3));
+    zfs_cx_sha256_block_w(&pad, s, s + 96);
+    var diff = load64(s + 88);
+    var i = 0;
+    while (i < 4) {                                                 # two 32-bit words make 8 digest bytes, big-endian
+        diff = diff | (((load64(s + i * 16) << 32) | load64(s + i * 16 + 8)) ^ zfs_cx_bswap64(load64(want + i * 8)));
+        i = i + 1;
+    }
+    if (diff == 0) { return 1; }
+    return 0;
+}
+
+# --- the log lines, each inside ONE klug_lock hold (elf.cyr's lim_klug has the same shape) ---
+# A field of the head as text: up to `n` bytes, stopping at the zero. The file chose them, so only printable ASCII passes.
+fn fae_klug_field(p, n) {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if (c == 0) { return i; }
+        if (c < 33 || c > 126) { c = 63; }
+        klug_putc_raw(c);
+        i = i + 1;
+    }
+    return i;
+}
+fn fae_klug_refused(h, part) {
+    var t = klug_lock_acquire();
+    # The name is the FILE's own word, so the line also says which process launched it.
+    klug_append_raw("fae: refused ", 13);
+    fae_klug_field(h + FAE_NAME, 32);
+    klug_append_raw(" from pid 0x", 12);
+    lt_hex(proc_current_get());
+    if (part == 0) { klug_append_raw(": its code does not match its hash", 34); }
+    else { klug_append_raw(": its data does not match its hash", 34); }
+    klug_putc_raw(10);
+    klug_lock_release(t);
+    return 0;
+}
+fn fae_klug_first(h) {
+    if (fae_first_said != 0) { return 0; }
+    fae_first_said = 1;
+    var t = klug_lock_acquire();
+    klug_append_raw("fae: ", 5);
+    fae_klug_field(h + FAE_NAME, 32);
+    klug_putc_raw(32);
+    fae_klug_field(h + FAE_RELEASE, 16);
+    klug_append_raw(" is the first FAE program of this boot; signatures are not checked yet", 70);
+    klug_putc_raw(10);
+    klug_lock_release(t);
+    return 0;
+}

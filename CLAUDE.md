@@ -55,7 +55,7 @@ sh scripts/check.sh                     # 40-gate project validation
 sh scripts/sweep.sh                     # full smoke sweep, parallel (SWEEP_JOBS=4 default; SWEEP_JOBS=1 = serial; SWEEP_ONLY='<ERE>')
 ```
 
-⚠ **aarch64 COMPILES AND LINKS (since 1.57.13) — and has never booted; the port is the 1.6x arc.** Its counts and
+⚠ **aarch64 COMPILES AND LINKS (since 1.57.13) — and has never booted; the port is the 1.7x line.** Its counts and
 history live in [`state.md`](docs/development/state.md) and the CHANGELOG, not here. The durable rules:
 - **The compiler's "OK" is not "every call resolved."** cycc through 6.6.8 (both backends; measured on 6.6.6) drops an
   undefined function from its refusal when the name's FIRST reference sits in a dead function, even when a later call
@@ -70,7 +70,7 @@ history live in [`state.md`](docs/development/state.md) and the CHANGELOG, not h
   shared files (roadmap.md's aarch64 row lists them), so `release.yml` records `aarch64=compiled` and publishes no
   aarch64 kernel until a boot gate exists. A FAILED aarch64 compile does not block a release (operator ruling
   2026-10-13): `release.yml` records `aarch64=absent` and the x86_64 release continues, until the port is ready and
-  proven — then CI gates it (the 1.6x port). Fix the regression; do not make the gate hard in 1.57.x.
+  proven — then CI gates it (the 1.7x port). Fix the regression; do not make the gate hard in 1.57.x.
 
 ## Scaffolding
 

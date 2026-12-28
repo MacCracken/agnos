@@ -658,14 +658,12 @@ fn vfs_read_file_inner(path, namelen, dst, cap) {
 }
 
 # === Offset read + size (1.40.2 — exec-from-disk streaming load) ===
-# The streaming ELF loader reads the header into a scratch, then each PT_LOAD
-# segment from its file offset directly. That needs an *offset* read, which
+# The GPU's firmware loader reads a header and then a payload from its file offset
+# (the program loader did too, until 1.59.0: vfs_prog_* below). That needs an *offset* read, which
 # only ext2 supports (ext2_read_at takes an offset); FAT/exFAT read from the
 # chain start only, so exec-from-FAT/exFAT is a follow-on (the agnos-fs root
 # is ext2, so this covers the real case). Both return -1 outside ext2.
-# SMP sub-bite 5 (fs_lock): INNER-WRAPPER — offset read used by the streaming ELF
-# loader (elf.cyr reads the header then each PT_LOAD). ext2 only. Many returns →
-# one lock/unlock around the inner body.
+# SMP sub-bite 5 (fs_lock): INNER-WRAPPER. Many returns → one lock/unlock around the inner body.
 fn vfs_read_file_at(path, namelen, offset, dst, len) {
     fs_spin_lock();
     var r = vfs_read_file_at_inner(path, namelen, offset, dst, len);
@@ -677,7 +675,7 @@ fn vfs_read_file_at_inner(path, namelen, offset, dst, len) {
     if (len <= 0)    { return 0 - 1; }
     if (offset < 0)  { return 0 - 1; }
     if (vfs_sec_name_ok(namelen) == 0) { return 0 - 1; }
-    if (vfs_resolve_mount(path, namelen) == FS_ZFS) {          # 1.57.11 — exec-from-ZFS (elf_load_from_file)
+    if (vfs_resolve_mount(path, namelen) == FS_ZFS) {          # 1.57.11
         return zfs_read_path_at(path + zfs_reloff(path, namelen), namelen - zfs_reloff(path, namelen), offset, dst, len);
     }
     if (ext2_active != 0) {
@@ -693,37 +691,82 @@ fn vfs_read_file_at_inner(path, namelen, offset, dst, len) {
     return 0 - 1;
 }
 
-# 1.46.8 (#6, pre-burn review — HIGH): fs_lock wrapper. vfs_file_size walks the ext2 metadata scratch
-# (ext2_path_lookup + ext2_get_inode → ext2_inode_buf/ext2_block_buf/ext2_bgdt_buf/ext2_dir_buf) but its
-# sole caller, elf_load_from_file (elf.cyr), does NOT hold fs_lock — so under smp_sched_aps=1 it ran
-# concurrently with a locked vfs_read_file_at / FS-mutation on another CPU and corrupted the shared ext2
-# scratch mid-walk (wrong inode/size → a corrupt exec). Every OTHER ext2-touching entry is already
-# covered: the _inner functions by their outer vfs_*_on wrapper, and vfs_ext2_parent by the FS-mutation
-# syscall handlers' OWN fs_lock (syscall.cyr:744-748 etc.) — which is exactly why vfs_ext2_parent must
-# NOT take the lock itself (re-acquire = deadlock). vfs_file_size was the lone unlocked ext2 entry on a
-# concurrent path. Split so the single return point keeps the lock leak-free, mirroring vfs_read_file_at.
-fn vfs_file_size(path, namelen) {
+# === A program's file, found ONCE and read to the end (1.59.0) ===
+# elf_load_from_file reads a program's head and then each part, 64 KB at a time. Until 1.59.0 every one of those reads looked the
+# PATH up again (vfs_read_file_at), so a rename#31 over the name on another CPU handed the rest of the load another file: one
+# program's code ran on the other's data (9 of 16 launches beside a process that kept swapping the name; docs/development/issues/archived/
+# 2026-12-28-an-elf-program-replaced-while-it-loads-runs-as-a-mix-of-both.md). Now the first lookup's file is the one that is read.
+# ⭐ PRIOR ART: every exec does this: Linux (do_open_execat's struct file), FreeBSD (exec_check_permissions's locked vnode) and Plan 9
+# (sysexec's Chan) hold the opened file for the whole load.
+# One load per CPU: the loader is not preemptible, so its CPU cannot start another. The cells change under fs_lock, where
+# ext2_ino_held reads them: an ext2 file whose last name goes away meanwhile is freed at vfs_prog_close, as at a last close#6.
+# A ZFS object has no such holder. It carries its generation instead, as a ZFS fd does (zfs_fd_live): once it is replaced the next
+# read answers -1, and the launch fails instead of mixing.
+# ⚠ This guards the NAME. A program written in place while it loads is still read as it changes; a FAE program's hash refuses that.
+var prog_fs[4];                 # per CPU: 0 no load · FS_EXT2 / FS_ZFS
+var prog_ref[4];                # the inode number, or the ZFS object reference
+var prog_gen[4];                # ZFS: the generation it was opened at
+
+fn vfs_prog_holds(ino) {
+    var c = 0;
+    while (c < 4) {
+        if (load64(&prog_fs + c * 8) == FS_EXT2) { if (load64(&prog_ref + c * 8) == ino) { return 1; } }
+        c = c + 1;
+    }
+    return 0;
+}
+# Finds the regular file at `path` and holds it for this CPU's load. Its size, or -1 (missing, not a regular file, a name over
+# 255 bytes): then nothing is held. ⚠ The caller is not preemptible and calls vfs_prog_close on every path.
+fn vfs_prog_open(path, namelen) {
     fs_spin_lock();
-    var r = vfs_file_size_inner(path, namelen);
+    var r = vfs_prog_open_inner(path, namelen);
     fs_spin_unlock();
     return r;
 }
-fn vfs_file_size_inner(path, namelen) {
+fn vfs_prog_open_inner(path, namelen) {
+    var c = pcpu_cpu() * 8;
     if (vfs_sec_name_ok(namelen) == 0) { return 0 - 1; }
     if (vfs_resolve_mount(path, namelen) == FS_ZFS) {          # 1.57.11 — exec-from-ZFS
-        return zfs_file_size(path + zfs_reloff(path, namelen), namelen - zfs_reloff(path, namelen));
+        var zr = zfs_reloff(path, namelen);
+        var zsz = zfs_prog_open(path + zr, namelen - zr, &prog_ref + c, &prog_gen + c);
+        if (zsz >= 0) { store64(&prog_fs + c, FS_ZFS); }
+        return zsz;
     }
     if (ext2_active != 0) {
         var ino = ext2_path_lookup(path, namelen);
         if (ino > 0) {
             if (ext2_get_inode(ino, &ext2_inode_buf) == 0) {
                 if ((ext2_inode_mode(&ext2_inode_buf) & 0xF000) == 0x8000) {
+                    store64(&prog_ref + c, ino);
+                    store64(&prog_fs + c, FS_EXT2);
                     return ext2_inode_filesize(&ext2_inode_buf);
                 }
             }
         }
     }
     return 0 - 1;
+}
+# Reads `len` bytes of the held file at `offset` into kernel memory. The count, or -1.
+fn vfs_prog_read(offset, dst, len) {
+    if (dst == 0 || len <= 0 || offset < 0) { return 0 - 1; }
+    var c = pcpu_cpu() * 8;
+    var r = 0 - 1;
+    fs_spin_lock();
+    var fs = load64(&prog_fs + c);
+    if (fs == FS_EXT2) { r = ext2_read_at_dma(load64(&prog_ref + c), offset, dst, len); }   # 1.56.51: kernel-buffer readers opt into direct DMA
+    elif (fs == FS_ZFS) { r = zfs_prog_read(load64(&prog_ref + c), load64(&prog_gen + c), offset, dst, len); }
+    fs_spin_unlock();
+    return r;
+}
+# Lets the file go. An ext2 file that lost its last name during the load is freed here.
+fn vfs_prog_close() {
+    var c = pcpu_cpu() * 8;
+    fs_spin_lock();
+    var fs = load64(&prog_fs + c);
+    store64(&prog_fs + c, 0);
+    if (fs == FS_EXT2) { ext2_orphan_reap(); }
+    fs_spin_unlock();
+    return 0;
 }
 
 # Ingress bound for the name arg of every secondary write/dir verb (bite 8
