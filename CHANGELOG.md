@@ -67,9 +67,9 @@ file is 3.7 KB larger than its ELF.
 
 ### Closeout
 
-- **Twenty-four sweep rows passed on the final code**: launching from disk and from memory, redirects, foreground programs, fork, threads and lifecycle, the ext2
-  rename and crash cuts, the file system calls, appends, ZFS writes and ZFS from ring 3, FAT in place, hostile devices, and ktest (434 checks at `-smp 1`
-  and `-smp 4`). **The full sweep was not run.**
+- **The full sweep: 101 of 102.** The red row is the baseline, for the `syscall ABI` gate alone (known, by design). One row needed its run alone:
+  `ipc-wait-smoke`'s `yield-handoff` timing failed twice beside other rows. It is not new: on the same busy host 1.58.4 fails it 3 times in 12 and
+  1.59.0 once in 12 ([issue](docs/development/issues/2026-12-28-a-directed-yield-sometimes-waits-for-the-timer.md)).
 - `agnsh-smoke` passes. `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). The aarch64 kernel compiles and links.
 - An independent review of the FAE loader found nothing blocking, and its nine points are fixed. It did not cover the repair of the replaced program or the
   holder scan, which came after it.

@@ -110,6 +110,17 @@ alike, except `#naked` functions and top-level code. On all three the caller's f
 address at `[frame + 8]`, so one rule walks every stack and `frame` only marks where it must stop. The few instructions
 before the frame is set up and after it is taken down are recognised by their fixed bytes.
 
+**What a reader has to know** (cyrius's answers of 2026-12-28, for its 6.8.6; accepted, and none changes a byte above):
+
+- **A function can have several entries**: closures and generic instances are compiled inside other functions. Its parts share one `name` offset, and
+  a distance from the start counts from the first part. So two functions with the same name have two strings.
+- Entries never overlap. **Code that no entry covers** is the earlier body of a function defined twice: only its first instruction, a jump, can be reached.
+- Code outside every function is `<top level>`, with `frame` 1. A closure is `<closure>`.
+- `saved` on x86_64: rbx, r12, r13, r14, r15, from bit 0.
+- **The return address is at `[rsp]`, not in the frame,** at a function's first byte, at a `ret` (`C3`, after `C9`), and at the jump of a tail call (`E9` right after
+  `48 89 EC 5D`; all four bytes, since a loop's jump can follow any one of them). One byte into a function it is at `[rsp + 8]`.
+- Look up a return address minus 1: a call can be the last instruction of its function. A function that ended in a tail call is not among the callers.
+
 ## What the loader does
 
 `elf_load` (`spawn`#3, from memory) and `elf_load_from_file` (`execwait`#37, `spawn_path`#43) look at the first 4 bytes and go
@@ -181,10 +192,13 @@ release yet; the kernel's parts of stages 3 and 5 belong to the 1.59.x line.
 
 1. ✅ **The kernel loads FAE beside ELF**, with the hash check. Built in 1.59.0. Tested with repacked programs, so it does not wait for cyrius, and it is
    built with the 6.7.24 that agnos pins.
-2. **cyrius writes FAE for agnos on request**, then DUST. This is placed in cyrius 6.8.6 (the operator, 2026-12-28), and agnos stays on 6.7.x until later in
+2. **cyrius writes FAE for agnos on request** (`[build] fae = true`, `CYRIUS_FAE=1` or `--fae`), with DUST's function table. A prototype's files boot: on
+   2026-12-28 1.59.0 ran `fae-smoke`'s program built by it, 31 of 31 checks at `-smp 1` and `-smp 4`, and a crash address resolved through its DUST to
+   the function that faulted. This is placed in cyrius 6.8.6 (the operator, 2026-12-28), and agnos stays on 6.7.x until later in
    the 6.8 line (the operator, 2026-12-28), so real programs stay ELF until that move. ELF stays the default until a kernel with stage 1 has run on hardware.
 3. **`klug` names the function and line.** The kernel's part is small: the `fault:` line in `fault_kill_current` gains the
-   program's name, the first 8 bytes of `code_hash`, and up to 16 return addresses read through the page tables.
+   program's name, the first 8 bytes of `code_hash`, the two words at `[rsp]`, and up to 16 return addresses read through the page tables. The two words are
+   for a fault before the frame is up or after it is down, where the frame pointer skips the direct caller.
 4. **sigil signs, ark checks at install.**
 5. **The kernel checks the signature at launch.** Waits on sigil's verify-only bundle.
 6. **FAE is the default for agnos builds**, and AGNOS's own programs move over.

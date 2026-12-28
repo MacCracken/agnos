@@ -13,8 +13,9 @@ type: state
 > ### 1.59.0 (open, 2026-12-28) — the kernel loads FAE programs
 >
 > ✅ **`CHANGELOG.md` [1.59.0]** — new. ✅ **`development/agnos-userland-abi.md`** — § 4.13 (new), rows #3, #37 and #43, codes −5 and −8.
-> ✅ **`development/proposals/2026-12-28-fae-executable-format.md`** — the measured cost, stage 1 built. ✅ **`development/roadmap.md`**, **`development/state.md`**.
+> ✅ **`development/proposals/2026-12-28-fae-executable-format.md`** — the measured cost, stage 1 built, what a DUST reader has to know. ✅ **`development/roadmap.md`**, **`development/state.md`**.
 > ✅ **`development/issues/archived/2026-12-28-an-elf-program-replaced-while-it-loads-runs-as-a-mix-of-both.md`** — new and closed. ✅ **`architecture/ext2-rename-replace-and-orphans.md`** — the holder scan's bound, the load as a holder.
+> ✅ **`development/issues/2026-12-28-a-directed-yield-sometimes-waits-for-the-timer.md`** — new. ✅ **`CLAUDE.md`** — the sweep tally.
 >
 > ### FAE and DUST (2026-12-28, after the 1.58.4 tag)
 >
