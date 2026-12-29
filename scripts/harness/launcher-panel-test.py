@@ -58,9 +58,10 @@ EXT2_FEATURES = "^resize_inode,^dir_index,^ext_attr,^huge_file,^64bit,^metadata_
 # Mirrored from aethersafha/src/launcher.cyr. ⚠ If the panel's geometry changes there, this must change
 # with it — the failure is a loud "no accent run found", not a silent pass.
 LNCH_W, LNCH_PAD, LNCH_ROW_H = 260, 10, 22
-# puka + crab are registered at boot. ⚠ aethersafha 0.16.26 adds a third row, thoth, only when
-# /bin/thoth exists; build/rootfs stages none, and an image that did would need 3 here.
-N_APPS = 2
+# puka + crab are registered at boot, and a row more for each of these whose file is in /bin: thoth since aethersafha
+# 0.16.26, abacus since 0.18.7 (stage-tools.sh stages it). ⚠ An AE_BIN older than that lists no abacus although the file
+# is there, and fails here with "no accent run found".
+N_APPS = 2 + sum(os.path.exists(os.path.join(ROOTFS, "bin", a)) for a in ("thoth", "abacus"))
 
 def p(*a): print(*a, flush=True)
 def sh(c): subprocess.run(c, shell=True, check=True)

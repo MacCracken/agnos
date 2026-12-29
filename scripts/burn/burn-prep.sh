@@ -1251,11 +1251,11 @@ esac
 # theory using a stale binary, which is the theory testing itself.
 _cmp_n=0
 _cmp_skipped=""
-_cmp_tools=18   # the length of the list on the next line — the denominator the count is read against
+_cmp_tools=19   # the length of the list on the next line — the denominator the count is read against
 # 1.57.14: siblings by the one rule (stage-tools.sh: ${SIBLINGS_ROOT:-<tree>/..}) — a bare ../<repo> named
 # .claude/worktrees/<repo> from a worktree, so every sibling row below fell to "no source to compare" there.
 _SIBS="${SIBLINGS_ROOT:-..}"
-for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy gpudepth klug aethersafha puka crab agnsh kriya iam faulter; do
+for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy gpudepth klug aethersafha puka crab abacus agnsh kriya iam faulter; do
     _src=""
     _puka_alt=""
     case "$_t" in
@@ -1293,6 +1293,7 @@ for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy
         # real terminal there, which is what an iron burn of `AE-T2` requires.
         puka)        _src="$_SIBS/setu/build/puka_agnos" ; _puka_alt="$_SIBS/puka/build/puka_agnos" ;;
         crab)        _src="$_SIBS/crab/build/crab_agnos" ;;
+        abacus)      _src="$_SIBS/abacus/build/abacus_agnos" ;;
         agnsh)       _src="$_SIBS/agnoshi/build/agnsh_agnos" ;;
         # ⛔⛔ 2026-08-30 — THE OTHER TWELVE HAD NO `_src` AT ALL, SO THE LOOP CHECKED THEM FOR
         # PRESENCE AND NEVER FOR STALENESS. Eighteen tools iterate here and only four could be
@@ -1374,7 +1375,7 @@ for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy
 done
 # ⛔ VACUITY FLOOR + the count, printed. `cmp -s` failures exit above; the DANGEROUS outcome is the one
 # with no output at all, where every row skipped and the loop fell through green having proven nothing
-# about any staged tool. The floor is 10 of 18 so that a temporarily-absent sibling build does not
+# about any staged tool. The floor is 10 of 19 so that a temporarily-absent sibling build does not
 # redden a burn, while a run that lost its comparisons wholesale cannot pass. ⚠ The skipped list is
 # printed EVERY time, not only on failure: a tool that is silently uncompared is the exact hazard this
 # whole block is about, and "which ones" is the part a reader cannot reconstruct from a green line.

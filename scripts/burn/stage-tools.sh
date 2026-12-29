@@ -449,6 +449,10 @@ else
     stage_one setu     programs/present_probe.cyr puka || rc=1
 fi
 stage_one crab         src/main.cyr crab        || rc=1
+# abacus — the calculator and unit converter, a dhancha window over cylander, with the clipboard. aethersafha lists it
+# from 0.18.7 on when /bin/abacus exists; an older one ignores the file. Ran in QEMU on 2026-12-28 (agnos 1.59.0): keys,
+# pointer, copy and paste, and its history in /.abacus. Not on iron.
+stage_one abacus       src/main.cyr abacus      || rc=1
 
 # kriya dispatches on basename(argv[0]), so each delegated verb needs a
 # /bin/<verb> NAME resolving to the kriya binary. Create them as RELATIVE
@@ -595,10 +599,10 @@ fi
 # that says "a tool did not make it onto the fs" carried no information, and it got read as background
 # noise (see the tonegen row, ~:154). A 0 that means nothing is the same defect in the other direction.
 #
-# 34 rows are staged today (33 tools + one of the two puka occupants). The floor is 25 so that
+# 37 rows are staged today (36 tools + one of the two puka occupants). The floor is 25 so that
 # retiring a handful of rows does not redden a burn, while a table that has stopped enumerating
 # cannot pass. burn-prep.sh's STAGING GAP loop is the second line of defence, not the first — it
-# checks 18 named tools, so 16 could vanish here without it noticing.
+# checks 19 named tools, of which agnsh is staged elsewhere, so 19 could vanish here without it noticing.
 echo "staged $STAGED_OK tool binaries into $DEST_DIR"
 if [ "$STAGED_OK" -lt 25 ]; then
     echo "ERROR: only $STAGED_OK tool(s) staged — the table enumerated (almost) nothing."
