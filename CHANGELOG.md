@@ -20,6 +20,25 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
+## [Unreleased]
+
+### Changed — gates
+
+- **`puka-terminal-test.py` and `puka-child-stdout-test.py` follow puka 0.7.5.** They hold each key for 200 ms by default (`PUKA_KEY_HOLD_MS`), 500 ms
+  before. puka repeats a held key after 400 ms since 0.7.5, so typed text came out doubled: `kriya ls /bin` as `kriiyya  llss  /bin`. A shorter press
+  than one compositor frame, about 95 ms in QEMU without KVM, may not be seen at all. A key held while aethersafha writes its frame timing to the
+  console (340 ms, every 120 frames) can still repeat.
+- Both name puka's current messages when it fails: `puka: no display`, whose line gives the reason and is now shown, and `puka: present REFUSED`.
+  `setuwin: setu connect refused` and `puka: first present REFUSED` are gone from puka.
+- **Their desktop mode (`AE_CLIENTS_MODE=desktop`) passes again**, the only mode that types into puka:
+  - A capture is taken again while the kernel's console covers the desktop (`_deskshot.py`, new). aethersafha's timing report put it there about 11 s
+    after puka's window opened, when the first capture is due. What a window shows is never a reason to take another, and four captures without the
+    desktop fail the run.
+  - `puka-terminal-test.py` opens puka from the launcher. The desktop starts empty, and it waited for a window that nobody opened.
+  - The layout check looks at the column where the prompt starts: 0, and 24 for a puka that prints no carriage return. It counted text rows, at most 7,
+    and agnoshi 2.2.1's longer banner makes 8 on a correct screen. `PUKA_LAYOUT_ROWS_MAX` is gone.
+  - `puka-child-stdout-test.py` compares the keys received with all 22 it types, not with 8.
+
 ## [1.59.0] — 2026-12-28 — the kernel loads FAE programs, and a program is one file
 
 No number minted. One new `spawn_path`#43 code: **−8 `SPAWN_E_HASH`**.

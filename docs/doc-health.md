@@ -10,7 +10,7 @@ type: state
 >
 >
 >
-> ### 1.59.0 (open, 2026-12-28) — the kernel loads FAE programs
+> ### 1.59.0 (2026-12-28) — the kernel loads FAE programs
 >
 > ✅ **`CHANGELOG.md` [1.59.0]** — new. ✅ **`development/agnos-userland-abi.md`** — § 4.13 (new), rows #3, #37 and #43, codes −5 and −8.
 > ✅ **`development/proposals/2026-12-28-fae-executable-format.md`** — the measured cost, stage 1 built, what a DUST reader has to know. ✅ **`development/roadmap.md`**, **`development/state.md`**.

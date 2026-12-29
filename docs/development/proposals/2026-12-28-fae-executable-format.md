@@ -192,9 +192,10 @@ release yet; the kernel's parts of stages 3 and 5 belong to the 1.59.x line.
 
 1. ✅ **The kernel loads FAE beside ELF**, with the hash check. Built in 1.59.0. Tested with repacked programs, so it does not wait for cyrius, and it is
    built with the 6.7.24 that agnos pins.
-2. **cyrius writes FAE for agnos on request** (`[build] fae = true`, `CYRIUS_FAE=1` or `--fae`), with DUST's function table. A prototype's files boot: on
-   2026-12-28 1.59.0 ran `fae-smoke`'s program built by it, 31 of 31 checks at `-smp 1` and `-smp 4`, and a crash address resolved through its DUST to
-   the function that faulted. This is placed in cyrius 6.8.6 (the operator, 2026-12-28), and agnos stays on 6.7.x until later in
+2. **cyrius writes FAE for agnos on request** (`[build] fae = true`, `CYRIUS_FAE=1` or `--fae`), with DUST's function table. Files from the
+   writer staged for cyrius 6.8.6 boot: on 2026-12-28 1.59.0 ran `fae-smoke`'s program built by it, 31 of 31 checks at `-smp 1` and `-smp 4`, the
+   shell up to its prompt, and ten commands of kriya, iam, agnsh, aethersafha and klug with the same output and exit code as their ELF builds. A crash
+   address resolved through its DUST to the function that faulted. All of it under QEMU, not on hardware. This is placed in cyrius 6.8.6 (the operator, 2026-12-28), and agnos stays on 6.7.x until later in
    the 6.8 line (the operator, 2026-12-28), so real programs stay ELF until that move. ELF stays the default until a kernel with stage 1 has run on hardware.
 3. **`klug` names the function and line.** The kernel's part is small: the `fault:` line in `fault_kill_current` gains the
    program's name, the first 8 bytes of `code_hash`, the two words at `[rsp]`, and up to 16 return addresses read through the page tables. The two words are

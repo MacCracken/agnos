@@ -22,6 +22,7 @@ import os, socket, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _qsock import qsock
+from _deskshot import desktop_shot
 from _siblings import sibling
 GNOBOOT = os.path.join(sibling("gnoboot", "GNOBOOT_ROOT"), "build/BOOTX64.EFI")
 AGNOS = os.path.join(ROOT, "build/agnos")
@@ -87,6 +88,18 @@ if MODE not in MODES:
 # bar is currently carrying this gate alone — if present_probe ever stops animating it, the gate
 # goes dark rather than red, and this comment is the only warning of that.
 FB_CLIENT_PX_MIN = int(os.environ.get("AE_CLIENTS_FBMIN", "200"))
+
+# How long each key is held. ⛔ It has two limits.
+#   longer than one compositor frame — the compositor reads the keyboard once a frame, so a shorter press is never
+#     seen (puka-terminal-test.py has the measurements).
+#   shorter than 400 ms, less a frame — since puka 0.7.5 a held key repeats: its window library, cylander, sends the
+#     first repeat 400 ms after the press and then one every 33 ms, and the release is seen up to a frame late. At
+#     the 500 ms this harness used before, `kriya ls /bin` came out as `kriiyya  llss  /bin`.
+# A frame here is about 95 ms (CPU composite, QEMU without KVM), and 200 ms lasts two of them.
+# ⚠ No hold rules a repeat out. Every 120 frames the compositor writes its frame timing to the console. That takes
+# about 340 ms, and it reads no key meanwhile, so a key held just then repeats a few times: one run in five at 200 ms
+# had `kkkkkkriya ls /bin`, which is no command. Read the typed line in screen.ppm before believing a short listing.
+KEY_HOLD_MS = int(os.environ.get("PUKA_KEY_HOLD_MS", "200"))
 DISK_MB = 512
 PART_BLOCKS = ((DISK_MB - 33) * 1048576) // 4096
 EXT2_FEATURES = os.environ.get("EXT2_SMOKE_FEATURES", "^resize_inode,^dir_index,^huge_file,^metadata_csum,^64bit")
@@ -308,11 +321,10 @@ try:
         # ⛔ `--clients` is NOT the fix: it terminates the moment both clients connect, so there is no
         # desktop left to type into. ⇒ Drive the LAUNCHER, which is the path a person actually uses:
         # Ctrl+F2 opens it, `/bin/puka` is registered FIRST so it is already selected, Enter launches it.
-        _boot_hold = int(os.environ.get("PUKA_KEY_HOLD_MS", "500"))
         time.sleep(4.0)
         for _k in ("ctrl-f2", "ret"):
-            s.sendall((f"sendkey {_k} {_boot_hold}\n").encode())
-            time.sleep(_boot_hold / 1000.0 + 1.5); drain()
+            s.sendall((f"sendkey {_k} {KEY_HOLD_MS}\n").encode())
+            time.sleep(KEY_HOLD_MS / 1000.0 + 1.5); drain()
         for _w in range(24):
             if "setu client presented surface" in ser(): break
             time.sleep(1.0)
@@ -440,7 +452,15 @@ try:
         p("  ⚠ puka never reported a first present within 60 s — capturing anyway, so the")
         p("    framebuffer count below is evidence about THAT, not about the renderer.")
     time.sleep(1.5)                    # let a frame or two land after the first commit
-    s.sendall((f"screendump {PPM}\n").encode()); time.sleep(4.0); drain()
+    def shoot(settle):
+        """A screendump into PPM. In desktop mode, one that shows the desktop (_deskshot.py); False when none does."""
+        def dump():
+            s.sendall((f"screendump {PPM}\n").encode()); time.sleep(settle); drain()
+        if MODE == "desktop":
+            return desktop_shot(dump, PPM, p)
+        dump()
+        return True
+    desk_ok = shoot(4.0)               # once no capture shows the desktop, the run has failed and takes no more
     if os.path.exists(PPM):
         with open(PPM, "rb") as f: raw = f.read()
         # P6 header: magic, w h, maxval, then RGB triples
@@ -525,15 +545,21 @@ try:
         # ⛔ puka REPORTS ITS OWN FAILURES, and each names a different cause. Surfacing them here is
         # most of this gate's diagnostic value — "no terminal" otherwise looks identical whether the
         # display, the pty, or the shell was the problem.
+        # puka's window is cylander's since 0.7.5. When none opens, puka prints one line,
+        #   puka: no display -- <cylander's reason> (falling back to the demo)
+        # and the reason says which step failed: no channel from the compositor, no answer, no window or no
+        # memory. So puka's own line is shown under each cause, and cylander's wording is not repeated here.
+        # ⚠ puka writes that line in three pieces, so another program's output can stand inside it. Match only
+        # the first piece.
         for marker, why in (
-            ("setuwin: setu connect refused", "setu refused the connection — a pre-0.8.0 setu has no agnos arm at all"),
-            ("puka: no display",              "win_open failed — no compositor, or the client was not endowed a channel"),
+            ("puka: no display",              "cylander opened no window; puka's line below has the reason"),
             ("puka: no pty",                  "pty_open failed — the kernel would not mint a channel"),
             ("puka: shell would not spawn",   "pty_spawn failed — /bin/agnsh missing, or spawn_path refused it"),
-            ("puka: first present REFUSED",   "the compositor rejected the surface"),
+            ("puka: present REFUSED",         "a frame could not be shown — the desktop is gone, or turned it down"),
         ):
             if marker in ser:
                 p(f"  -> {why}")
+                p(f"     {ser[ser.index(marker):].splitlines()[0]}")
 
         # ⭐ THE EXTERNAL ORACLE: exact RGB (192,192,192), puka's `fb_def_fg`. Measured negative
         # control — the same desktop WITHOUT puka has 0 of these; with puka, ~5000.
@@ -575,33 +601,34 @@ try:
         # characters** — it only puts them in the wrong places. The operator's eye caught what the gate
         # structurally could not.
         #
-        # ⇒ So count TEXT ROWS, not pixels. Glyph pixels are binned into 16-px bands (puka's cell height)
-        # measured from the topmost glyph, which self-calibrates against the window's unknown y origin.
-        # ⚠ THE EXPECTATION IS DERIVED, NOT TYPED: agnsh's startup banner is **4 lines** plus a prompt
-        # line, so a correctly-wrapped 80-column terminal shows 5 occupied rows. The staircase turns those
-        # same 4 lines into 7-8, because two of them (69 and 88 columns) overflow once they start mid-row.
-        def glyph_rows():
+        # ⇒ So look at WHERE THE PROMPT STARTS, not at how much is drawn. The idle screen ends in agnsh's prompt with
+        # the cursor behind it. Each line of the banner ends in a newline, so the prompt starts in the first column.
+        # In a staircase it starts where the banner's last line ended.
+        # ⚠ This was a count of text rows until agnsh's banner grew: with agnoshi 2.2.1 a correct screen counts 8, over
+        # the limit of 7, and a staircase 9. The prompt's column does not depend on the banner's length.
+        def prompt_col():
+            """The text column where the last row starts, from the leftmost glyph on the screen. None without glyphs."""
             try:
-                d = open(os.path.join(WORK, "screen.ppm"), "rb").read()
+                d = open(PPM, "rb").read()
                 k = d.index(b"255\n") + 4
                 hd = d[:k].split(); gw, gh = int(hd[1]), int(hd[2]); q = d[k:]
-                ys = set()
+                left = {}                        # y -> x of that line's first glyph pixel
                 for y in range(gh):
                     base = y * gw * 3
                     for x in range(gw):
                         j = base + x * 3
                         if q[j] == 192 and q[j + 1] == 192 and q[j + 2] == 192:
-                            ys.add(y)
+                            left[y] = x
                             break
-                if not ys:
+                if not left:
                     return None
-                top = min(ys)
-                return len({(y - top) // 16 for y in ys})
+                end = max(left)                  # the cursor's last line: a block as high as a cell, 8x16
+                return (min(x for y, x in left.items() if y > end - 16) - min(left.values())) // 8
             except Exception:
                 return None
 
         before = glyphs()
-        rows_before = glyph_rows()
+        col_before = prompt_col()
         # ⛔ THE NEWLINE IS THE WHOLE POINT, AND IT MUST LAND. agnsh's `read_line` accumulates until
         # it sees '\n' — without it the shell has taken the characters and is simply still waiting, so
         # the panel correctly shows nothing and the test would blame the input path. A first run sent
@@ -634,16 +661,16 @@ try:
         #   builtin out > 0 AND external out ~ 0  -> the inherited handle is inert (chan_auth)
         #   both > 0                              -> children DO reach the screen; look elsewhere
         #   both ~ 0                              -> keys never arrived; this run decides nothing
-        _hold_ms = int(os.environ.get("PUKA_KEY_HOLD_MS", "500"))
         _KEYMAP = {" ": "spc", "/": "slash", "-": "minus", ".": "dot"}
 
         def _send(k):
-            s.sendall((f"sendkey {k} {_hold_ms}\n").encode())
-            time.sleep(_hold_ms / 1000.0 + 0.3); drain()
+            s.sendall((f"sendkey {k} {KEY_HOLD_MS}\n").encode())
+            time.sleep(KEY_HOLD_MS / 1000.0 + 0.3); drain()
 
         def _shot(settle):
+            global desk_ok
             time.sleep(settle)
-            s.sendall((f"screendump {PPM}\n").encode()); time.sleep(3.0); drain()
+            desk_ok = desk_ok and shoot(3.0)
             return glyphs()
 
         # ⛔ Ctrl+TAB FIRST — the compositor focuses the LAST client added (crab). As of aethersafha 0.16.25 the
@@ -651,7 +678,10 @@ try:
         _send("ctrl-tab")
         base = _shot(1.0)
 
+        _expect_at_puka = 0              # Ctrl+Tab is the compositor's; every other key is puka's
         def run_cmd(text):
+            global _expect_at_puka
+            _expect_at_puka += len(text) + 1
             for ch in text:
                 _send(_KEYMAP.get(ch, ch))
             echoed = _shot(0.5)
@@ -758,19 +788,16 @@ try:
         if echo_ok and after is not None:
             answer_floor = max(1, int((mid - before) / 7 * 2))
             answer_ok = (after - mid) >= answer_floor
-        # ⭐ THE LAYOUT GATE, CALIBRATED AGAINST BOTH ARMS ON THIS BOX, SAME BUILD, SAME BOOT PATH:
-        #     ONLCR present (correct)  -> **6** text rows
-        #     ONLCR removed (mutant)   -> **8** text rows, and the shell still "ANSWERED" in that run,
-        #                                 which is precisely why the pixel count could not see it
-        # There is exactly one integer between them, so the ceiling is **7**: a correct run keeps one row
-        # of slack (for a wrapped prompt or a stray blank) and the staircase still fails by one.
-        # ⛔ If you raise this to make a run pass, you have deleted the only gate that can see a staircase.
-        rows_max = int(os.environ.get("PUKA_LAYOUT_ROWS_MAX", "7"))
-        layout_ok = (rows_before is not None) and (rows_before <= rows_max)
+        # ⭐ THE LAYOUT GATE, MEASURED ON BOTH ARMS (2026-12-29, puka 0.7.5, agnoshi 2.2.1):
+        #     with puka's carriage return     -> the prompt starts in column **0**
+        #     without it (a broken build)     -> in column **24**, and the shell still "ANSWERED" in that run,
+        #                                        which is precisely why the pixel count could not see it
+        # ⛔ It is the only gate here that can see a staircase.
+        layout_ok = col_before == 0
         typed_ok = echo_ok and answer_ok and layout_ok
-        p(f"  banner LAYOUT (text rows used)    : {rows_before} (need <= {rows_max}; correct = 6, "
-          f"staircase = 8, both measured) -> {'PASS' if layout_ok else 'FAIL'}")
-        if rows_before is not None and not layout_ok:
+        p(f"  banner LAYOUT (prompt's column)  : {col_before} (need 0; a staircase = 24, measured) "
+          f"-> {'PASS' if layout_ok else 'FAIL'}")
+        if col_before is not None and not layout_ok:
             p("     ⛔ THE SAME CHARACTERS IN THE WRONG PLACES — a STAIRCASE, not a wrapping bug.")
             p("        Every line is starting where the previous one ENDED, then overflowing the right")
             p("        edge and breaking mid-word. Cause: the child's bare LF is reaching the engine")
@@ -778,8 +805,8 @@ try:
             p("        (fb_console.cyr:1051), so EVERY agnos program emits bare LF; a real terminal must")
             p("        apply ONLCR in its line discipline — puka/src/line_discipline.cyr `ld_out_feed`.")
             p("        ⛔ Do NOT 'fix' this by widening the grid: agnsh's longest help line is 77 of 80.")
-        p(f"  keys DELIVERED to puka           : {keys_got} of {(len("help")+len("ls")+2)} forwarded "
-          f"(tab is consumed by the compositor)")
+        p(f"  keys DELIVERED to puka           : {keys_got} of {_expect_at_puka} forwarded "
+          f"(Ctrl+Tab is the compositor's)")
         p(f"  keystrokes ECHOED by puka        : {echo_ok}  (glyph px {before} -> {mid})")
         p(f"  a completed line went to the shell: {line_sent}"
           f"{'' if refused == 0 else f'   ⚠ {refused} byte(s) REFUSED by the discipline'}")
@@ -792,8 +819,8 @@ try:
         elif echo_ok and not answer_ok and not line_sent:
             # ⭐ THE DISCRIMINATOR. No line reached the shell AND keys went missing ⇒ Enter never
             # arrived, so nothing is proven or disproven about the discipline or about agnsh.
-            if keys_got < (len("help")+len("ls")+2):
-                p(f"     ⚠ INPUT DELIVERY, NOT THE TERMINAL: only {keys_got} of {(len("help")+len("ls")+2)} keys")
+            if keys_got < _expect_at_puka:
+                p(f"     ⚠ INPUT DELIVERY, NOT THE TERMINAL: only {keys_got} of {_expect_at_puka} keys")
                 p("        reached puka, so Enter was among the lost and no line could complete. The")
                 p("        line discipline and agnsh are UNTESTED by this run — re-run before drawing")
                 p("        any conclusion. Cause: the xHCI HID ring is drained only in kbscan #42's")
@@ -814,17 +841,17 @@ try:
             gok = glyph_px >= GLYPH_MIN
             p(f"  framebuffer (external): {glyph_px} glyph px at exact C0C0C0 "
               f"(need >= {GLYPH_MIN}) -> {'PASS' if gok else 'FAIL'}")
-            if term_up and presented and not gok:
+            if term_up and presented and desk_ok and not gok:
                 p("  ⛔ BOTH PROGRAMS CLAIM SUCCESS AND THE PANEL SHOWS NO GLYPHS. Believe the panel:")
                 p("     a window that presents an empty buffer is not a terminal.")
-            rc = 0 if (term_up and presented and comp_saw and gok and typed_ok) else 1
+            rc = 0 if (term_up and presented and comp_saw and gok and typed_ok and desk_ok) else 1
 
         p("")
         if rc == 0:
-            p("puka-terminal-test: PASS — a live agnsh prompt is rendered in a composited window AND "
+            p("puka-child-stdout-test: PASS — a live agnsh prompt is rendered in a composited window AND "
               "keystrokes reach the shell (window + PTY + channel band + glyphs + input)")
         else:
-            p("puka-terminal-test: FAIL")
+            p("puka-child-stdout-test: FAIL")
         raise SystemExit(rc)
     if MODE == "armed":
         # ⛔ Do NOT fall through to the fg/bg comparison — this mode runs neither of those, and the
