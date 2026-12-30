@@ -3,7 +3,7 @@
 <!-- TOOLING ANCHOR: scripts/version-bump.sh seds ONLY the version numbers in `> **Current**: vX.Y.Z`
      and `Built with cyrius X.Y.Z`. Delete either anchor and that sed becomes a silent no-op. -->
 
-> **Current**: v1.59.0 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
+> **Current**: v1.59.1 — live state (kernel head, cyrius pin, burns, sweeps, sizes) lives in [`state.md`](state.md).
 
 Forward only: an item that ships leaves this file, and [`../../CHANGELOG.md`](../../CHANGELOG.md) carries it. The syscall contract is
 [`agnos-userland-abi.md`](agnos-userland-abi.md). GPU and display work is planned in [`planning/gpu.md`](planning/gpu.md) and nowhere else. The ship
@@ -26,7 +26,7 @@ The agnosticos ship ladder (operator, 2026-12-10) puts three things next, in thi
 | Line | What it is | State |
 |---|---|---|
 | **1.58.x** | Threads (1.58.0), FAT and exFAT in place (1.58.1), the GPU lock (1.58.2), one GPU wait per 256 rows (1.58.3), a shootdown that waits for a busy CPU (1.58.4). Left: fixes from the hardware run · the native build program (step 2) · the out-of-band exec path · TCP with several segments in flight · the ZFS ownership lock | current |
-| **1.59.x** FAE, AGNOS's own executable format | 1.59.0, released 2026-12-28: the kernel loads FAE programs beside ELF ones and checks the hash of each part. Not on hardware. **1.59.1: a faster hash, with the move to cyrius 6.8.x** (operator, 2026-12-28), so it waits for that move. Left in the line: the names and addresses `klug` needs on the `fault:` line, and the signature check once sigil has a verify-only bundle. [The design](proposals/2026-12-28-fae-executable-format.md) | **current**, beside what is left of 1.58.x (operator, 2026-12-28; the lines below each moved back by one) |
+| **1.59.x** FAE, AGNOS's own executable format | 1.59.0, released 2026-12-28: the kernel loads FAE programs beside ELF ones and checks the hash of each part. Not on hardware. 1.59.1 (2026-12-29) repairs the warm restart instead of what was planned under that number. **Next in the line: a faster hash, with the move to cyrius 6.8.x** (operator, 2026-12-28), so it waits for that move. Also left: the names and addresses `klug` needs on the `fault:` line, and the signature check once sigil has a verify-only bundle. [The design](proposals/2026-12-28-fae-executable-format.md) | **current**, beside what is left of 1.58.x (operator, 2026-12-28; the lines below each moved back by one) |
 | **1.60.x** Intel platform (templemount i9) | First deliverable: the **i225-V ethernet driver**. Also the first machine that can test VT-d on a real unit (archaemenid is AMD) | after 1.59.x |
 | **1.7x** aarch64 / Pi | Compiles and links, never booted: [the port's starting list](#aarch64-the-ports-starting-list) | after Intel |
 | **1.8x** radios | WiFi (firmware, MLME, a WPA2/3 supplicant) and USB Bluetooth (HCI, L2CAP, RFCOMM / GATT). Nothing exists yet, on purpose. To confirm: one cycle or two | — |
@@ -45,6 +45,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 |---|---|
 | **`gplk iron`** on 1.58.1, then on 1.58.2 or later | Closes the last open issue, [`2026-12-21-gpu-syscalls-have-no-lock-between-cpus`](issues/2026-12-21-gpu-syscalls-have-no-lock-between-cpus.md). Two programs fill their own rectangles in their own colours. Run from agnsh with no compositor; `tests/gpulock` has to be on the image |
 | **`/bin/gpucopy`, then the desktop** (1.58.3) | `gpucopy` must exit 95 before any other GPU program runs: its arm C is the only on-hardware check that rows sent back to back keep their order (87 or 88 = they do not). Then aethersafha 0.18.4's `per GPU frame` line gives fill time and fill packets. On 2026-08-22, with one terminal up throughout, a frame took 150.4 ms for about 1,430 rows, 105 µs each; still near 105 µs a packet means the wait was not the cost. Steps: aethersafha `docs/development/burn-card-next.md` §1a |
+| **A warm restart** (1.59.1) | `reboot` at the shell, and the next boot reaches the shell. A restart from 1.59.0 or older counts too: it is the new boot that clears the tables |
 | **It boots** (1.57.12) | The image now carries the first stack, so only a boot proves the firmware left its span free (`gnoboot: fail @ AP` otherwise). Read the two `boot: … OK` lines; no `PANIC: BSP boot stack red zone` |
 | **Waits, switches and deaths** (1.57.6 – 1.58.0) | `int 0xE0` / `0xE1`, the idle park, a death in the timer interrupt, the `#44` / `#108` kicks, threads: on Zen, not TCG |
 | **Drivers through the direct map** (1.57.8 – 1.57.10) | xHCI, NVMe, AHCI, HDA, r8169. AHCI port recovery on a real controller. The USB-storage bounce page |
@@ -70,7 +71,7 @@ One run on archaemenid can cover most of this. Each release's own list is in its
 | **argv and env caps** | `#43`'s `SPAWN_F_ARGV` form takes 1,024 bytes; the line form is 127, and env is 1,024 bytes in 16 entries. Real builds exceed them | ark M5 / M6 | — |
 | **Directory modes** | `mkdir`#9 takes no mode and there is no `chmod`, so ark makes a 0700 directory 0755 and warns. `open`#7 has its mode since 1.57.18 | unslotted | — |
 | **Native sandbox-confinement primitives** | Capability-scoped file reach, syscall reach and resource budget, kernel-enforced; not Landlock or seccomp emulation. kavach reports `not supported` on agnos today. Build it once, with ark's build confinement. It also replaces the raw-disk write gate, a plain constant (`BLK_RW_ARM_MAGIC`) any program can send | unslotted | a workload that needs it |
-| **FAE, AGNOS's own executable format** | The loader is in 1.59.0. Left: the signature check; a faster hash (**1.59.1**, with the move to cyrius 6.8.x): 62 MB/s in plain instructions today, so aethersafha launches in 207 ms, 156 as ELF. The CPU's SHA instructions need the vector registers saved first; and the name, build and return addresses on the `fault:` line, so that `klug` can look them up in DUST. Design (accepted 2026-12-28) and stages: [`proposals/2026-12-28-fae-executable-format.md`](proposals/2026-12-28-fae-executable-format.md) | 1.59.x | the signature check waits on a verify-only bundle from sigil |
+| **FAE, AGNOS's own executable format** | The loader is in 1.59.0. Left: the signature check; a faster hash (next in the line, with the move to cyrius 6.8.x): 62 MB/s in plain instructions today, so aethersafha launches in 207 ms, 156 as ELF. The CPU's SHA instructions need the vector registers saved first; and the name, build and return addresses on the `fault:` line, so that `klug` can look them up in DUST. Design (accepted 2026-12-28) and stages: [`proposals/2026-12-28-fae-executable-format.md`](proposals/2026-12-28-fae-executable-format.md) | 1.59.x | the signature check waits on a verify-only bundle from sigil |
 | **Loader DRY** | `spawn_user_proc` / `elf_load` and `elf_load_from_file` carry near-duplicate stack mapping | unslotted | — |
 
 ### Network

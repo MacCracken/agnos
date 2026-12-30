@@ -18,9 +18,10 @@
 #     5. the panel rect must CHANGE, and carry a horizontal run of one uniform colour where the
 #        accent seal goes
 #
-# ⚠ WHAT THIS DOES NOT PROVE: that Enter launches the selected app. Nothing here sends Enter; this
-# header promised a "client-count check below" that no version of the file ever ran. Enter -> spawn is
-# gated by the crab-*-test.py harnesses (open -> DOWN -> Enter, scored on crab's own `presented`
+#     6. type "other": the program whose file in /usr/share/applications says `GenericName=Other Files` is found by it, and
+#        Enter has to start it and bring its window up
+#
+# Down and Enter are gated by the crab-*-test.py harnesses (open -> DOWN -> Enter, scored on crab's own `presented`
 # line) and by puka-resize-test.py.
 #
 # ⛔ THE COMPOSITOR UNDER TEST IS AE_BIN (default ../aethersafha/build/aethersafha_agnos), staged into
@@ -47,32 +48,29 @@ MON    = qsock(os.path.join(WORK, "agnos-launcher.sock"))  # 1.57.14: short + pe
 AGNOS  = os.path.join(ROOT, "build/agnos")
 SHOT_BEFORE = os.path.join(WORK, "before.ppm")
 SHOT_AFTER  = os.path.join(WORK, "after.ppm")
+SHOT_TYPED  = os.path.join(WORK, "typed.ppm")
 
 from _freshness import refuse_stale_kernel
 refuse_stale_kernel(ROOT)
 GNOBOOT = os.path.join(sibling("gnoboot", "GNOBOOT_ROOT"), "build/BOOTX64.EFI")
 AE_BIN  = os.environ.get("AE_BIN") or os.path.join(sibling("aethersafha", "AE_ROOT"), "build/aethersafha_agnos")
+CRAB    = os.environ.get("CRAB_BIN") or os.path.join(sibling("crab", "CRAB_ROOT"), "build/crab-agnos")
 DISK_MB, PART_OFFSET, PART_BLOCKS = 512, 34603008, 122880
 EXT2_FEATURES = "^resize_inode,^dir_index,^ext_attr,^huge_file,^64bit,^metadata_csum"
 
-# Mirrored from aethersafha/src/launcher.cyr. ⚠ If the panel's geometry changes there, this must change
-# with it — the failure is a loud "no accent run found", not a silent pass.
-LNCH_W, LNCH_PAD, LNCH_ROW_H = 260, 10, 22
-# puka + crab are registered at boot, and a row more for each of these whose file is on the disk: thoth since aethersafha
-# 0.16.26, abacus since 0.18.7 (stage-tools.sh stages it), jalwa and DOOM since the release after 0.18.7. DOOM needs its
-# game data too. ⚠ An AE_BIN older than that lists fewer although the files are there, and fails here with "no accent
-# run found".
-N_APPS = 2 + sum(all(os.path.exists(os.path.join(ROOTFS, f)) for f in files) for files in (
-    ("bin/thoth",), ("bin/abacus",), ("bin/jalwa",), ("bin/doom", "DOOM1.WAD")))
+# Mirrored from aethersafha/src/launcher.cyr (LNCH_W, LNCH_H, lnch_panel_y) and window.cyr (PANEL_H): one size whatever it
+# lists, since the release after aethersafha 0.19.5. ⚠ If the panel's geometry changes there, this must change with it: the failure is a loud
+# "no accent run found", not a silent pass. ⚠ An AE_BIN older than that has a smaller panel lower down, and fails here.
+LNCH_W, LNCH_H, PANEL_H = 640, 262, 26
+
+# A program that says what it is by its own file, as an installed one does: a second copy of crab under a name of its own.
+SECOND = "[Desktop Entry]\nName=Second\nGenericName=Other Files\nExec=second\nType=Application\nTerminal=false\n"
 
 def p(*a): print(*a, flush=True)
 def sh(c): subprocess.run(c, shell=True, check=True)
 
 def panel_rect(sw, sh):
-    ph = LNCH_PAD * 2 + N_APPS * LNCH_ROW_H
-    px = (sw - LNCH_W) // 2
-    py = max((sh - ph) // 3, 0)
-    return px, py, LNCH_W, ph
+    return (sw - LNCH_W) // 2, PANEL_H + (sh - PANEL_H) // 8, LNCH_W, LNCH_H
 
 def read_ppm(path):
     with open(path, "rb") as f:
@@ -107,7 +105,7 @@ def longest_uniform_run(w, data, x, y, rw):
         best = max(best, cur)
     return best
 
-for need in (AGNOS, GNOBOOT, ROOTFS, AE_BIN):
+for need in (AGNOS, GNOBOOT, ROOTFS, AE_BIN, CRAB):
     if not os.path.exists(need):
         p(f"SKIP: missing {need}"); sys.exit(2)
 for c in ("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/OVMF/OVMF_CODE.fd"):
@@ -125,6 +123,11 @@ try:
     subprocess.run(["cp", "-a", ROOTFS, SEED], check=True)
     subprocess.run(["cp", AE_BIN, os.path.join(SEED, "bin", "aethersafha")], check=True)
     subprocess.run(["chmod", "+x", os.path.join(SEED, "bin", "aethersafha")], check=True)
+    os.makedirs(os.path.join(SEED, "usr/bin"), exist_ok=True)
+    os.makedirs(os.path.join(SEED, "usr/share/applications"), exist_ok=True)
+    subprocess.run(["cp", CRAB, os.path.join(SEED, "usr/bin/second")], check=True)
+    subprocess.run(["chmod", "+x", os.path.join(SEED, "usr/bin/second")], check=True)
+    open(os.path.join(SEED, "usr/share/applications/second.desktop"), "w").write(SECOND)
     p("seed: /bin/aethersafha <-", AE_BIN, f"({os.path.getsize(AE_BIN)} bytes)")
     sh(f"dd if=/dev/zero of={IMG} bs=1M count={DISK_MB} status=none")
     sh(f"parted -s {IMG} mklabel gpt mkpart ESP fat32 1MiB 33MiB set 1 esp on mkpart agnos-fs ext2 33MiB 100%")
@@ -200,7 +203,7 @@ try:
     # (agnos issue 2026-08-11: `kbscan #42` inside a bounded `sti` window), so a single injected key can
     # land in a gap and be gone before the next drain — the same "one record per frame" shape that
     # produced the *"puka didn't register key commands"* report. Repeating makes arrival a certainty
-    # rather than a race; the launcher is idempotent under repeat (re-opening resets the selection).
+    # rather than a race; the launcher is idempotent under repeat (its key once more starts it over).
     for _ in range(6):
         s.sendall(b"sendkey ctrl-f2\n"); time.sleep(1.2); drain()
     time.sleep(2.0)
@@ -231,7 +234,22 @@ try:
         p(f"longest uniform run on the seal row: {run} px (panel width {pw})")
         if run >= pw - 4:
             p("PASS: Ctrl+F2 put the launcher panel on the framebuffer (accent seal spans the panel)")
-            rc = 0
+            # ⭐ AND WHAT IS TYPED FINDS A PROGRAM BY WHAT ITS FILE SAYS IT IS: "other" is neither its name nor its command.
+            mark = len(ser())
+            for ch in "other":
+                s.sendall(f"sendkey {ch} 200\n".encode()); time.sleep(0.8); drain()
+            s.sendall((f"screendump {SHOT_TYPED}\n").encode()); time.sleep(3.0); drain()
+            s.sendall(b"sendkey ret 200\n")
+            for _ in range(60):
+                if "setu client presented surface" in ser()[mark:]: break
+                time.sleep(0.5)
+            seg = ser()[mark:].replace("\r", "")
+            started = "launching from the launcher:\nSecond\n" in seg
+            shown = "setu client presented surface" in seg
+            p(f"typed 'other' and Enter: started Second: {started}, its window came up: {shown}")
+            rc = 0 if started and shown else 1
+            p("PASS: an installed program is found by its own file, and started" if rc == 0 else
+              "FAIL: the program that /usr/share/applications/second.desktop names was not found by typing, or did not start")
         else:
             p("FAIL: the rect changed but no full-width accent seal was found — is that the panel?")
             rc = 1

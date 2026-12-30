@@ -53,6 +53,9 @@ bsp_stack_paint();
 # firmware's entry 1 is WT, which made every framebuffer store write-through — a 16 MB console scroll cost 183 ms
 # under KVM). Each AP does the same in ap_entry (smp.cyr).
 pat_init_cpu(1);
+# 1.59.1 — BEFORE the remap: it reads PDPT@0x2000 (a framebuffer at 1 GB or higher), long before pt_init, and after a warm
+# restart that page still holds the last boot's entries (paging.cyr). It wrote a PDE into whatever page they named.
+pt_clear_stale();
 vmm_remap_wc_range(fb_fb_phys(), fb_size_or_fallback());
 
 # Populate the 8x8 font in BSS so fb_putc renders glyphs once shell()

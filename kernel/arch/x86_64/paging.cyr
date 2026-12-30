@@ -8,7 +8,25 @@ fn pt_map_2mb(pd_base, idx, phys_addr) {
     return 0;
 }
 
+# Entries 1..511 of the PML4 (0x1000) and of the PDPT (0x2000) := not present. NOTHING ELSE ZEROES THESE TWO PAGES: after a
+# power-on they usually read 0, but a warm restart keeps the RAM, and they then hold the last boot's entries, which point at
+# pages this boot has given to somebody else. vmm_remap_uc_2mb / _wc_2mb take a present entry for a table of this boot and
+# write into the page behind it. Until 1.59.1 every boot after a restart panicked there in QEMU (the xHCI BAR is at 512 GB,
+# PML4[1]), and the framebuffer remap wrote into a page that was not the kernel's.
+# Entry 0 of each is left out: pt_init writes it, and nothing reads it earlier.
+# CALLED TWICE: from main.cyr before the first remap, and by pt_init, because that first remap runs before pmm_init, and the
+# pages it takes for a framebuffer at 4 GB or higher are handed out again afterwards.
+# ⚠ Only while another CR3 is live (gnoboot's): under 0x1000 this would unmap the direct map and every device.
+fn pt_clear_stale() {
+    for (var i = 1; i < 512; i = i + 1) {
+        store64(0x1000 + i * 8, 0);
+        store64(0x2000 + i * 8, 0);
+    }
+    return 0;
+}
+
 fn pt_init() {
+    pt_clear_stale();
     # Identity-map all 1 GB covered by the PD at 0x3000 (512 x 2 MB).
     # Boot shim seeded entries 0-1 (0–4 MB); we fill the rest so ACPI
     # tables (placed by QEMU/SeaBIOS at ~0x07FE0000, ~134 MB) are
@@ -29,8 +47,10 @@ fn pt_init() {
     # (multiboot via boot_shim) pre-seeded PML4[0]=0x2003 / PDPT[0]=0x3003
     # and pt_init only had to OR-in bit 2 (US) for ring-3 access. Path C
     # (gnoboot / sovereign UEFI) inherits UEFI's identity map and skips
-    # boot_shim's PT setup entirely — phys 0x1000/0x2000 stay cold (= 0)
-    # at kernel entry. The OR-in pattern then produced PML4[0]=0x04
+    # boot_shim's PT setup entirely — nobody has written phys 0x1000/0x2000
+    # at kernel entry: they read 0 after a power-on, and hold the last boot's
+    # tables after a warm restart (pt_clear_stale above). On a power-on
+    # the OR-in pattern then produced PML4[0]=0x04
     # (P=0, no PDPT address) and faulted on `mov cr3, 0x1000` in the
     # mem-iso block. Explicit full writes are self-sufficient under both
     # paths. See iron-boot Attempt 24 / Repair (K) — all 7 PML4 health

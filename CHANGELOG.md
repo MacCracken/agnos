@@ -20,10 +20,32 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
-## [Unreleased]
+## [1.59.1] — 2026-12-29 — a warm restart comes back up, and a new program's stack is empty
+
+No number minted.
+
+### Fixed — the boot after `reboot`
+
+- **In QEMU with an xHCI controller every boot after a warm restart panicked** (`PANIC: kernel page fault`, cr2=0x8000005028). A restart keeps the RAM. The PML4 at 0x1000 and the
+  PDPT at 0x2000 still held the last boot's entries, and mapping the controller at 512 GB followed one of them. `pt_clear_stale` (`paging.cyr`) clears entries 1 to 511 of both
+  ([issue](docs/development/issues/archived/2026-12-29-a-warm-restart-panics-in-xhci-on-stale-page-tables.md)).
+- **The first framebuffer remap wrote into a page that was not the kernel's**, for the same reason. It runs before `pt_init` and reads the PDPT for a framebuffer at 1 GB or higher, so
+  archaemenid takes this path on a warm restart too. The entries are cleared before it now, and again in `pt_init`.
+- No other page is taken for zero at entry: a kernel that fills 493 MB of free RAM with garbage first reaches the shell and passes 25 sweep rows.
+
+### Security
+
+- **A new program could read what an earlier one had left on its stack.** Neither loader cleared the 2 MB stack page, so keys, passwords and file contents of a program that had
+  ended went to whichever program got the page next. `elf_load` and `elf_load_from_file` clear it now, for ELF and FAE
+  ([issue](docs/development/issues/archived/2026-12-29-a-new-program-can-read-the-last-ones-stack.md)). A launch takes about 0.45 ms longer: `spawn_path`#43 of a 4 KB program
+  1.58 → 2.03 ms, `spawn`#3 0.58 → 1.02 ms (KVM, 4 CPUs, the fastest of 800).
 
 ### Changed — gates
 
+- **`warm-restart-smoke`** (new, a sweep row; `scripts/harness/warm-restart-test.py`): the first gate that restarts the machine. `reboot` at the shell, twice in one QEMU, and each next
+  boot has to reach the shell and answer a command, at `-smp 1` and `-smp 4`. Before the second one every entry of the two page tables but the first is pointed at a marked page, and
+  the mark must survive. 1.59.0 fails it in the second boot; a kernel that clears in `pt_init` alone fails it on the mark.
+- `ring3-harden-smoke`: phase `STACK`, five programs in a row through both loaders, each with a stack page the one before had filled. A kernel that clears in one loader only fails it.
 - **`puka-terminal-test.py` and `puka-child-stdout-test.py` follow puka 0.7.5.** They hold each key for 200 ms by default (`PUKA_KEY_HOLD_MS`), 500 ms
   before. puka repeats a held key after 400 ms since 0.7.5, so typed text came out doubled: `kriya ls /bin` as `kriiyya  llss  /bin`. A shorter press
   than one compositor frame, about 95 ms in QEMU without KVM, may not be seen at all. A key held while aethersafha writes its frame timing to the
@@ -43,6 +65,22 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
   the wrong entry and reported the loss of its files. It deletes nothing now unless the prompt named the link.
 - `launcher-panel-test.py` counts the rows for jalwa and DOOM, which aethersafha 0.19.0 lists when they are on the disk.
 - `aethersafha-clients-test.py` looks for a title bar below the panel: the window list there marks the focused window with the same line.
+- `aethersafha-clients-test.py` presses Ctrl+Q twice to end the desktop: it asks since aethersafha 0.19.4. An older desktop ends at the first.
+- **`leave-panel-test.py`, new**: the desktop's Leave panel restarts the machine, and turns it off. QEMU has to report `guest-reset` and `guest-shutdown`, and
+  the ext2 superblock has to say clean afterwards. Both run at the same time, about a minute.
+- **`remember-test.py`, new**: what the desktop left is there on the next boot. crab is moved, a theme is chosen and the machine turned off; after a second
+  boot from the same disk crab's title bar is on the same pixels, and `debugfs` reads the settings and the places off the image.
+
+### Closeout
+
+- **The full sweep was not run.** 50 of its 103 rows were: those that boot, map memory, use a device, start programs or restart. 49 pass. `wait-ring3-smoke` failed there,
+  with other work on the host, on how much CPU time its spinning processes got; run again on a quieter host it passes 60 of 60, and that measurement is the same on the
+  kernel without the stack repair. The 53 others, among them ZFS, most of ext2 and the network, were not run on this kernel.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**. `agnsh-smoke` passes.
+- `warm-restart-smoke` passes under KVM and under TCG.
+- Not run: real hardware. A restart is on the list for the next run.
+- `build/agnos` **1,959,992 B** (+168), **667,512 B** under the image bound.
+- **Dead-code audit: waived** — the operator's standing rule *grow before refactor* (2026-10-11) stands.
 
 ## [1.59.0] — 2026-12-28 — the kernel loads FAE programs, and a program is one file
 

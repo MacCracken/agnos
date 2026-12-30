@@ -114,6 +114,35 @@ fn ph_elf() {
     return verdict("ELF", 0, 0, 0);
 }
 
+# ── STACK: a new program's stack page is clean. The child counts the marker words in the whole 2 MB page, fills the page with them
+# and exits 1 if it found any. One after another they get the same page: the pmm hands out the lowest free one, and each child is
+# reaped before the next starts. Both loaders, and each after the other.
+# REGISTER CONTRACT of the child's code: no inputs; it uses rdi, rcx, rdx and rax, no stack, and ends in exit#0 with rdi.
+#     mov edi, 0x3FC00000; mov ecx, 0x40000; xor edx, edx
+#  1: mov rax, [rdi]; cmp rax, 0x5AFE5AFE; jne 2f; mov edx, 1
+#  2: mov qword [rdi], 0x5AFE5AFE; add rdi, 8; dec ecx; jnz 1b
+#     mov edi, edx; xor eax, eax; syscall; jmp $
+fn mk_stack_probe() {
+    mk_elf(0x400100, 64, 1, 0);
+    store64(&img + 256, 0x0000B93FC00000BF); store64(&img + 264, 0x48078B48D2310004);
+    store64(&img + 272, 0x05755AFE5AFE3D); store8(&img + 279, 0xBA);
+    store64(&img + 280, 0xFE07C74800000001); store64(&img + 288, 0x08C783485AFE5A);
+    store8(&img + 295, 0xFF); store64(&img + 296, 0x0FC031D789E175C9); store32(&img + 304, 0x00FEEB05);
+    return 0;
+}
+fn ph_stack() {
+    mk_stack_probe();
+    var k = 0;
+    while (k < 5) {
+        var r = 0;
+        if (k == 2 || k == 3) { r = run3(4096); } else { r = run43(4096); }
+        if (r != 1000) { return verdict("STACK", 1 + k, r, 0); }                             # 1001: it read the last one's words
+        k = k + 1;
+    }
+    syscall(30, "/hx", 3, 0, 0);
+    return verdict("STACK", 0, k, 0);
+}
+
 # ── FAULTS: every CPU exception a ring-3 instruction can raise ends that process, and only it. Each child is a fork#96 that
 # raises one; its status is 128 + the vector. REGISTER CONTRACT of each block: no inputs, no outputs; it does not come back.
 fn raise(v) {
@@ -165,6 +194,7 @@ fn _entry() {
     o_out("HARD-START\n");
     ph_wprot();
     ph_elf();
+    ph_stack();
     ph_faults();
     o_out("HARD-DONE\n");
     die(0);

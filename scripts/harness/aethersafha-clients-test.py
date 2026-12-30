@@ -484,6 +484,7 @@ try:
         closed_seg = ser()[mark34:]
         rl_closes = closed_seg.count("SETU_CLOSE") + closed_seg.count("closing the focused window") \
                     + closed_seg.count("close")
+        rl_key("ctrl-q")                                 # asks since aethersafha 0.19.4, and once more does it
         rl_key("ctrl-q")
         time.sleep(4.0)
         quit_seg = ser()[mark34:]
@@ -548,6 +549,7 @@ try:
                 p(f"  ⭐ BROKE AT RELAUNCH #{_n} — leaving it in this state for the record.")
                 break
             # Quit it the way the operator does, so the next iteration starts from the same shape.
+            rl_key("ctrl-q")
             rl_key("ctrl-q")
             time.sleep(3.0)
     if MODE == "desktop":
@@ -1006,6 +1008,8 @@ try:
         rl_mark = len(ser())
         p("")
         p("=== RELAUNCH AFTER TEARDOWN (esc out, then run it again) ===")
+        key_raw("ctrl-q", hold_ms=200)                   # twice: it asks since aethersafha 0.19.4
+        time.sleep(1.0)
         key_raw("ctrl-q", hold_ms=200)
         time.sleep(3.0); drain()
         typ("aethersafha\n", settle=2.0)

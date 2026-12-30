@@ -10,6 +10,11 @@ type: state
 >
 >
 >
+> ### 1.59.1 (2026-12-29) — a warm restart comes back up
+>
+> ✅ **`CHANGELOG.md` [1.59.1]** — new. ✅ **`development/issues/archived/2026-12-29-a-warm-restart-panics-in-xhci-on-stale-page-tables.md`** — closed. ✅ **`development/issues/archived/2026-12-29-a-new-program-can-read-the-last-ones-stack.md`** — new and closed. ✅ **`development/agnos-userland-abi.md`** — § 4.6: the stack page is zero besides the init block.
+> ✅ **`development/roadmap.md`**, **`development/proposals/2026-12-28-fae-executable-format.md`** — the faster hash is next in the line, no longer 1.59.1. ✅ **`development/state.md`**, **`CLAUDE.md`** (the tallies), `scripts/harness/README.md`.
+>
 > ### 1.59.0 (2026-12-28) — the kernel loads FAE programs
 >
 > ✅ **`CHANGELOG.md` [1.59.0]** — new. ✅ **`development/agnos-userland-abi.md`** — § 4.13 (new), rows #3, #37 and #43, codes −5 and −8.

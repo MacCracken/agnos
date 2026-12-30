@@ -862,7 +862,7 @@ run_gate "1.44.0 kernel threads: preempt + gate (-smp 1 + 4)" "THREAD_SELFTEST=1
 # 1.58.0 — ring-3 threads, and the P(-1) sweep's smokes. Each phase's failure on 1.57.20 is in the smoke's header: 1.57.20 halts
 # in ring3-harden's first phase, and evt-hard's shm phases write into another process's memory there.
 run_gate "1.58.0 ring-3 threads: create/exit/futex/FS base, one descriptor table, munmap refusal, slot reuse, every way a threaded process ends (-smp 1 + 4)" "" "thread-ring3-smoke.sh"
-run_gate "1.58.0 ring-3 hardening: output buffers in read-only pages, malformed ELF headers, every ring-3 CPU exception kills only its process (-smp 1 + 4)" "" "ring3-harden-smoke.sh"
+run_gate "1.58.0 ring-3 hardening: output buffers in read-only pages, malformed ELF headers, a new stack page holds nothing of the last program (1.59.1), every ring-3 CPU exception kills only its process (-smp 1 + 4)" "" "ring3-harden-smoke.sh"
 run_gate "1.58.0 event / IPC / fd-table syscalls against bad arguments and races: shm create + free under a writer, CH_MINT, CH_CLOSE by a terminal's program, close#6 of a channel, one-shot + far timerfd, fork's code read-only (ring 3; -smp 1 + 4)" "" "evt-hard-smoke.sh"
 run_gate "1.58.0 AO_APPEND on ext2, ZFS, FAT and exFAT: the end of the file inside the write, two fds and two processes; what each access mode refuses (1.58.1) (ring 3 + e2fsck / fsck; -smp 1 + 4)" "" "append-smoke.sh"
 run_gate "1.58.1 FAT / exFAT files in place: an open keeps the file, read-write, seek, 64 MiB beside ext2, fragmentation, a full volume, removal and rename under an fd; every disk write as the last one (FAT16 / FAT32 / exFAT; -smp 1 + 4)" "" "fat-rw-smoke.sh"
@@ -941,6 +941,8 @@ run_gate "1.57.18 console as a terminal: EL/ED (bce), UTF-8 cells + U+FFFD, draw
 # only ground truth is real firmware: agnosticos prior-art/acpi-s5-known-good-archaemenid-0719.txt
 # and an iron burn. Do not let a green sweep be read as decode coverage.
 run_gate "1.55.x shutdown (flush barrier, named stop terminus, post-shutdown e2fsck)" "" "shutdown-smoke.sh"
+# 1.59.1 — a warm restart. No other row restarts: their QEMU ends at the reset, so none saw that the next boot panicked.
+run_gate "1.59.1 warm restart: reboot at the shell and the next boot comes up, twice; page-table entries left in RAM are not followed (-smp 1 + 4)" "" "warm-restart-smoke.sh"
 
 # --- parallel --- (SWEEP_JOBS > 1 only: the table above only RECORDED the rows) ---------------------------------
 retry_passes=0

@@ -400,6 +400,9 @@ fn elf_load(elf_addr, elf_size) {
     # stages no argv here), so the kernel needs no access handle. Keep the legacy identity vmm_map for
     # a <=256 MB stack, but NEVER for a >256 MB phys — vmm_map(high,high) would write a bogus low-VA→
     # high-phys entry into the boot PD (aliasing). >256 MB stacks reach ring 3 fine via proc_map_page.
+    # ⛔ 1.59.1 — CLEARED: the page holds what its last owner left (the pmm clears nothing), and the program can read all of it.
+    # Through the direct map, like the segments above.
+    memset(pmm_kva_for_access(stack_phys), 0, 0x200000);
     if (stack_phys < 0x10000000) {
         if (vmm_is_mapped(stack_phys) == 0) { vmm_map(stack_phys, stack_phys, 0x83); }
     }
@@ -712,6 +715,7 @@ fn elf_load_from_file_body(path, namelen, argv_src, argv_len) {
     var stack_phys = pmm_alloc_2mb();
     if (stack_phys == 0) { return elf_bail_code(new_cr3, SPAWN_E_NOMEM); }
     var stack_kva = pmm_kva_for_access(stack_phys);   # 1.49.9: kernel access handle — identity <=256 MB, direct-map above
+    memset(stack_kva, 0, 0x200000);   # ⛔ 1.59.1: the last owner's bytes, all readable by the new program (elf_load above has the why)
     proc_map_page_nx(new_cr3, stack_base, stack_phys);   # 1.50.6 W^X: the user stack is data -> NX (blocks stack shellcode; no signal trampoline runs there)
     elf_pde_probe(new_cr3, stack_base, stack_phys, 1);   # ELF_PDE_PROBE: PD[510] is one of the two observed victims
     pd_audit(new_cr3, 1);                                # tag 1 = stack mapped, before the guard unmap

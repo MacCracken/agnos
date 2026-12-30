@@ -168,7 +168,7 @@ the disk hides it: `fae-smoke`'s generated 5.8 MB program took 1.17 s as ELF and
 
 The loader is not preemptible, so its CPU does nothing else meanwhile. It uses plain instructions. The CPU's SHA instructions are about
 16 times faster in sigil's own benchmarks (64 KB in 0.044 ms against 0.732), but they use the vector registers, which the kernel would have to
-save first. **That is agnos 1.59.1, with the move to cyrius 6.8.x** (the operator, 2026-12-28), and so before FAE is the default.
+save first. **That is next in the 1.59.x line, with the move to cyrius 6.8.x** (the operator, 2026-12-28; planned as 1.59.1, which became the warm-restart repair), and so before FAE is the default.
 
 ## Signing
 
@@ -187,7 +187,7 @@ would have to read to the end before it could trust any of it.
 
 ## Stages
 
-Each is usable on its own. **Stage 1 is agnos 1.59.0** (the operator, 2026-12-28). 1.59.1 makes the hash faster. The others have no
+Each is usable on its own. **Stage 1 is agnos 1.59.0** (the operator, 2026-12-28). The next cut in the line makes the hash faster. The others have no
 release yet; the kernel's parts of stages 3 and 5 belong to the 1.59.x line.
 
 1. ✅ **The kernel loads FAE beside ELF**, with the hash check. Built in 1.59.0. Tested with repacked programs, so it does not wait for cyrius, and it is

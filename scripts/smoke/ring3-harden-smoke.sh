@@ -7,6 +7,8 @@
 #          in one page. On 1.57.20 the first three halted the machine.
 #   FAULTS a child per exception a ring-3 instruction can raise (#DE #UD #GP #PF #MF #XM #SS) dies with 128 + the vector and
 #          nothing else does. On 1.57.20 #SS and #XM halted the machine and #MF never returned.
+#   STACK  a new program's 2 MB stack page holds nothing of the program that had the page before: five in a row, through #43 and #3.
+#          Through 1.59.0 the second one read all of the first one's (neither loader cleared it).
 # Two boots, both GATED: -smp 1 and -smp 4.
 # Exit 0 only when every phase of every boot passes; 2 when a boot never reached the kernel (firmware VOID).
 # Env: HARD_SMP (default "1 4"), HARD_KERNEL (a prebuilt kernel: the falsification hook), QEMU_TIMEOUT (default 120).
@@ -40,7 +42,7 @@ ring3_seed_image "$WORK/H.img" "$KERNEL" "$SEED" "AGNOS-HARDEN" || { echo "  ERR
 pass=0; fail=0; void=0
 ok()  { echo "  PASS: $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL: $1"; fail=$((fail + 1)); }
-PHASES="WPROT ELF FAULTS"
+PHASES="WPROT ELF STACK FAULTS"
 for SMP in ${HARD_SMP:-1 4}; do
     LOG="$LOGS/hard-smp$SMP.log"; : > "$LOG"
     R3_ACCEL="$(smoke_accel "$SMP")"; export R3_ACCEL
