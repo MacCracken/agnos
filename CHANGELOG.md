@@ -38,6 +38,11 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
   - The layout check looks at the column where the prompt starts: 0, and 24 for a puka that prints no carriage return. It counted text rows, at most 7,
     and agnoshi 2.2.1's longer banner makes 8 on a correct screen. `PUKA_LAYOUT_ROWS_MAX` is gone.
   - `puka-child-stdout-test.py` compares the keys received with all 22 it types, not with 8.
+- **The checks that open crab from the launcher wait until the desktop shows its window**, all 13 of them. They typed as soon as crab had sent its first
+  frame, and on a busy machine that is earlier: the key went to no window, and every later one was a step off. `crab-symlink-test.py` then deleted
+  the wrong entry and reported the loss of its files. It deletes nothing now unless the prompt named the link.
+- `launcher-panel-test.py` counts the rows for jalwa and DOOM, which aethersafha 0.19.0 lists when they are on the disk.
+- `aethersafha-clients-test.py` looks for a title bar below the panel: the window list there marks the focused window with the same line.
 
 ## [1.59.0] — 2026-12-28 — the kernel loads FAE programs, and a program is one file
 

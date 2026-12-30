@@ -168,7 +168,8 @@ def find_titlebar(path):
         data = f.read(w * h * 3)
     except Exception:
         return None
-    for y in range(0, h):
+    # ⚠ BELOW THE SHELL PANEL (26 rows): since aethersafha 0.19.3 the focused window's entry in its list has the line too.
+    for y in range(26, h):
         base = y * w * 3
         run = 0
         start = 0

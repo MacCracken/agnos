@@ -192,7 +192,10 @@ try:
         got = None
         for _w in range(20):
             seg = ser()[dmark:]
-            if "crab: dual-pane file-manager UI presented over setu" in seg: got = "crab"; break
+            # ⛔ BOTH LINES: crab's when it has sent its frame, the desktop's when the window is up. A key in between goes to
+            # no window, and its release then to crab, so every later one was a step off.
+            if ("crab: dual-pane file-manager UI presented over setu" in seg
+                    and "setu client presented surface" in seg): got = "crab"; break
             if "present_probe: surface established" in seg: got = "probe"; break
             time.sleep(0.5)
         if got == "crab": launched = True; break
@@ -254,6 +257,14 @@ try:
     key("n 400", 1.2)                  # cancel — ARM 2 needs the link still there
     time.sleep(1.0)
     p("ARM 1: cancelled:", "crab: delete cancelled" in ser()[cm:])
+    # ⛔ ARM 3 DELETES WHAT THE CURSOR IS ON. Without a prompt that named the link, that is anything, and the verdict
+    # would call it data loss.
+    if pt is None or TLINK not in pt:
+        for u in unmeasured: p("  UNMEASURED:", u)
+        p("INCONCLUSIVE: the cursor never reached the link, so nothing was deleted")
+        try: s.sendall(b"quit\n")
+        except Exception: pass
+        qemu.terminate(); sys.exit(2)
 
     # ========================================================================================
     # ARM 2 — ENTER ON A LINK IS NOT SILENT

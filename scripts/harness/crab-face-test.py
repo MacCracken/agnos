@@ -177,7 +177,10 @@ try:
         got = None
         for _w in range(20):
             seg = ser()[dmark:]
-            if "crab: dual-pane file-manager UI presented over setu" in seg: got = "crab"; break
+            # ⛔ BOTH LINES: crab's when it has sent its frame, the desktop's when the window is up. A key in between goes to
+            # no window, and its release then to crab, so every later one was a step off.
+            if ("crab: dual-pane file-manager UI presented over setu" in seg
+                    and "setu client presented surface" in seg): got = "crab"; break
             if "present_probe: surface established" in seg: got = "probe"; break
             time.sleep(0.5)
         if got == "crab":

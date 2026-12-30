@@ -58,10 +58,12 @@ EXT2_FEATURES = "^resize_inode,^dir_index,^ext_attr,^huge_file,^64bit,^metadata_
 # Mirrored from aethersafha/src/launcher.cyr. ⚠ If the panel's geometry changes there, this must change
 # with it — the failure is a loud "no accent run found", not a silent pass.
 LNCH_W, LNCH_PAD, LNCH_ROW_H = 260, 10, 22
-# puka + crab are registered at boot, and a row more for each of these whose file is in /bin: thoth since aethersafha
-# 0.16.26, abacus since 0.18.7 (stage-tools.sh stages it). ⚠ An AE_BIN older than that lists no abacus although the file
-# is there, and fails here with "no accent run found".
-N_APPS = 2 + sum(os.path.exists(os.path.join(ROOTFS, "bin", a)) for a in ("thoth", "abacus"))
+# puka + crab are registered at boot, and a row more for each of these whose file is on the disk: thoth since aethersafha
+# 0.16.26, abacus since 0.18.7 (stage-tools.sh stages it), jalwa and DOOM since the release after 0.18.7. DOOM needs its
+# game data too. ⚠ An AE_BIN older than that lists fewer although the files are there, and fails here with "no accent
+# run found".
+N_APPS = 2 + sum(all(os.path.exists(os.path.join(ROOTFS, f)) for f in files) for files in (
+    ("bin/thoth",), ("bin/abacus",), ("bin/jalwa",), ("bin/doom", "DOOM1.WAD")))
 
 def p(*a): print(*a, flush=True)
 def sh(c): subprocess.run(c, shell=True, check=True)
