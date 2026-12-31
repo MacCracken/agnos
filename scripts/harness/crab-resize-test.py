@@ -348,7 +348,9 @@ try:
     pmark = len(ser())
     mon("mouse_move -4000 -4000", 0.4)          # pin to the top-left corner
     clicked = 0
-    for gx in (200, 400, 600, 800):
+    # ⚠ 200 LAST: that is crab's sidebar, open from the start since 0.14.0, and a click there sends the pane elsewhere. A
+    # run that began with it did all that follows in /share, which has one entry.
+    for gx in (400, 600, 800, 200):
         for gy in (150, 300, 450):
             mon("mouse_move -4000 -4000", 0.15)
             mon(f"mouse_move {gx} {gy}", 0.25)

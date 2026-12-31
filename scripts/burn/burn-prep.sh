@@ -1255,7 +1255,7 @@ _cmp_tools=19   # the length of the list on the next line — the denominator th
 # 1.57.14: siblings by the one rule (stage-tools.sh: ${SIBLINGS_ROOT:-<tree>/..}) — a bare ../<repo> named
 # .claude/worktrees/<repo> from a worktree, so every sibling row below fell to "no source to compare" there.
 _SIBS="${SIBLINGS_ROOT:-..}"
-for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy gpudepth klug aethersafha puka crab abacus agnsh kriya iam faulter; do
+for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy gpudepth klug aethersafha puka crab abacus settle agnsh kriya iam faulter; do
     _src=""
     _puka_alt=""
     case "$_t" in
@@ -1294,6 +1294,7 @@ for _t in modeset gpuwedge gputri gputex gpucov gpublend gpublit gpufill gpucopy
         puka)        _src="$_SIBS/setu/build/puka_agnos" ; _puka_alt="$_SIBS/puka/build/puka_agnos" ;;
         crab)        _src="$_SIBS/crab/build/crab_agnos" ;;
         abacus)      _src="$_SIBS/abacus/build/abacus_agnos" ;;
+        settle)      _src="$_SIBS/settle/build/settle_agnos" ;;
         agnsh)       _src="$_SIBS/agnoshi/build/agnsh_agnos" ;;
         # ⛔⛔ 2026-08-30 — THE OTHER TWELVE HAD NO `_src` AT ALL, SO THE LOOP CHECKED THEM FOR
         # PRESENCE AND NEVER FOR STALENESS. Eighteen tools iterate here and only four could be

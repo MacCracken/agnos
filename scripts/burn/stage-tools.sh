@@ -453,6 +453,9 @@ stage_one crab         src/main.cyr crab        || rc=1
 # from 0.18.7 on when /bin/abacus exists; an older one ignores the file. Ran in QEMU on 2026-12-28 (agnos 1.59.0): keys,
 # pointer, copy and paste, and its history in /.abacus. Not on iron.
 stage_one abacus       src/main.cyr abacus      || rc=1
+# settle — the settings app: theme, wallpaper, clock, in /.aethersafha/config.cyml, which the desktop follows. aethersafha lists it from the
+# release after 0.19.6 on when /bin/settle exists. Ran in QEMU on 2026-12-29 (agnos 1.59.1, scripts/harness/settle-test.py). Not on iron.
+stage_one settle       src/main.cyr settle      || rc=1
 
 # kriya dispatches on basename(argv[0]), so each delegated verb needs a
 # /bin/<verb> NAME resolving to the kriya binary. Create them as RELATIVE

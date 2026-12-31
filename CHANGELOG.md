@@ -12,13 +12,29 @@ performance claim · exact ABI numbers (syscall numbers, struct offsets, bit pos
 a restatement of a falsified lead · retrospective, apology or self-criticism.
 
 **Measured register values, falsified hypotheses and per-burn evidence live in
-`agnosticos/docs/development/prior-art/` and `agnosticos/docs/development/iron-log.md`, NOT here.** A falsified lead
+`agnosticos/docs/development/prior-art/` and `agnosticos/docs/development/iron-nuc-zen-log.md`, NOT here.** A falsified lead
 is named in one line only where a future session would otherwise re-attempt it.
 
 A removed syscall number, struct offset or measured value is a fact deletion. Numbers stay verbatim.
 
 ---
 
+
+## [Unreleased]
+
+### Changed — gates
+
+- **`settle-test.py`, new**: the desktop's settings app. "settings" in the launcher opens it, a theme, a picture and an hour are chosen with the keys, and `debugfs` reads all three
+  off the disk after a power-off.
+- **`desktop-packages-test.py`, new**: `ark install` puts seven programs on the disk from packages (crab, abacus, settle, puka, jalwa, thoth, DOOM), and the desktop's launcher finds
+  and opens them by what their menu entries say. A package for Linux is refused. It needs packages made by takumi from zugot's recipes, for both systems, and an ark for AGNOS.
+- `remember-test.py` takes a picture again, up to twelve times, while the kernel's console covers the desktop: on a busy host one frame of the whole screen takes seconds in QEMU
+  without KVM.
+- `burn/stage-tools.sh` puts settle on the disk.
+- **`crab-button-test.py`, `crab-door-test.py`, `crab-drop-test.py` and `crab-pointer-test.py` press where they mean to** in the window of 940 by 520 that crab opens since
+  0.14.0. `_crabaim.py`, new, has where that window is on the screen, checks it against where crab says its door is, and ends a run as inconclusive when it is another. The door and
+  the drop on a re-listed pane are measured now; both were inconclusive with crab 0.13.0 too. The button harness no longer passes its menu arm when its press was beside the menu,
+  and the drop harness sees a folder that was moved, which crab prints no line for. `crab-resize-test.py` clicks into a pane before it tries the sidebar.
 
 ## [1.59.1] — 2026-12-29 — a warm restart comes back up, and a new program's stack is empty
 

@@ -78,5 +78,9 @@ an `X_BIN` / `X_ROOT` override read as `os.environ.get("X") or …` (an exported
 `-monitor` / `-qmp` socket through `qsock(os.path.join(WORK, …))`, no fixed `/tmp/<name>` (a path inside the guest
 carries `# guest path`), and no build inside a sibling.
 
+A harness that presses on something in crab takes the place from `_crabaim.py`: where crab's window is on the screen, where
+its panes and its door are in it, and how long a move of the pointer takes. When crab's window has another size than the one
+written there, the harness ends as inconclusive and says so.
+
 ⛔ Never run two of these at once, and never run one while `check.sh` / `sweep.sh` is running on the same
 tree — a gate result taken under concurrent load is un-attributable, and they all rebuild `build/agnos`.

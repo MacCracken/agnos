@@ -328,7 +328,7 @@ try:
     if parked:
         lmark2 = ser().count("crab: columns ")
         for _ in range(3):
-            key("g 400", 1.2)                     # columns -> list -> grid -> gallery
+            key("g 400", 1.2)                     # columns -> gallery -> list -> grid (crab 0.13.0; gallery was before it)
         time.sleep(2.0)
         for _ in range(4):
             key("b 400", 1.0)

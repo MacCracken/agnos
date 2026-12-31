@@ -10,11 +10,9 @@
 # wire. Until this harness ran, "right-click works" was a claim about five repos that had never been
 # exercised end to end (crab handoff.md, 0.8.5: "NOT run on QEMU or iron, on either side").
 #
-# ⛔ THE ORACLE IS crab's OWN SERIAL LINES, not pixels. A relative `usb-mouse` cannot land on a chosen
-# pixel and the compositor places crab wherever it likes, so this harness sweeps for ANY click that
-# crab resolves (the crab-resize-test approach), then right-clicks THERE. From that point the popup's
-# geometry is known only up to `dh_place_at_point`'s flip/clamp, so the pick is a SEARCH over a few
-# candidate offsets, and crab's three distinct lines tell the outcomes apart:
+# ⛔ THE ORACLE IS crab's OWN SERIAL LINES, not pixels. The pointer goes to a row of the left pane, whose
+# place on the screen is known (_crabaim.py), and the popup opens with its corner there: crab's window
+# has room for it below, since 0.14.0. crab's three distinct lines tell the outcomes apart:
 #     `crab: context menu opened by pointer`   the right press arrived as a RIGHT press
 #     `crab: menu pick by pointer`             a left press landed on a popup ROW and ran it
 #     `crab: popup dismissed by pointer`       a left press landed inside crab but off the popup
@@ -37,6 +35,7 @@ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _qsock import qsock
 from _siblings import sibling
+import _crabaim as crabaim
 ROOTFS = os.path.join(ROOT, "build/rootfs")
 WORK   = os.path.join(ROOT, "build/crab-pointer")
 SEED   = os.path.join(WORK, "seed")
@@ -244,46 +243,25 @@ try:
         unmeasured.append("ascend: Backspace not delivered")
 
     # ================================================================================
-    # ARM 1 — find crab with a LEFT click (the resize harness's sweep), remember where.
+    # ARM 1 — a LEFT click on a row of the left pane.
     # ================================================================================
-    # ⭐ AIMED, NOT BLIND: the compositor creates every client window at (0, 0) (setu_dispatch.cyr,
-    # `comp_create_window(comp, 0, 0, …)`), crab asks for 380x220, and the last-created window is on
-    # top. So crab's content is the top-left ~380x250 of the screen and the sweep stays inside it.
-    pmark = len(ser())
-    where = None
-    mon("mouse_move -4000 -4000", 0.4)
-    for gx in (200, 100, 300):
-        for gy in (130, 80, 180, 220):
-            mon("mouse_move -4000 -4000", 0.15)
-            mon(f"mouse_move {gx} {gy}", 0.25)
-            mon("mouse_button 1", 0.20)
-            mon("mouse_button 0", 0.25)
-            if "crab: click" in ser()[pmark:]:
-                where = (gx, gy); break
-        if where: break
-    time.sleep(1.0)
-    p("left click resolved to a pane at:", where)
-    if where is None:
+    # ⛔ Is this the window the numbers in _crabaim.py are for? A press that is off says nothing about crab.
+    wrong = crabaim.misplaced(ser())
+    if wrong:
+        p("INCONCLUSIVE:", wrong)
+        try: s.sendall(b"quit\n")
+        except Exception: pass
+        qemu.terminate(); sys.exit(2)
+    where = crabaim.click_a_pane(mon, ser)
+    p("left click on a row of the left pane:", where)
+    if not where:
         p("INCONCLUSIVE: no left click reached crab — the pointer arms have nothing to stand on")
         unmeasured.append("pointer: no click resolved")
     if not at_root:
-        where = None
-    if where is None:
-        gx = gy = None
-    else:
-        gx, gy = where
+        where = False
+    gx, gy = crabaim.PANE_A
 
-    # ⚠ SETTLE AFTER MOTION. The kernel accumulates mouse deltas and the compositor drains once per
-    # frame; a press sent before the motion's frame has run is resolved at the OLD pointer position
-    # (run 6: a right press "had NO client content under the cursor" right after crab relisted /bin
-    # and the frame ran long). 0.6 s covers a slow frame under TCG.
-    # ⛔ THE PIN NEEDS ITS OWN FRAME. The kernel ACCUMULATES deltas between drains and the compositor
-    # clamps the NET move, so a pin (-4000) and a walk (+200) folded into one drain land the cursor at
-    # (0, 0) — crab's titlebar — and the press that follows "had NO client content under the cursor"
-    # (runs 6 and 12). 0.8 s after each move outlasts a slow TCG frame.
-    def goto(x, y):
-        mon("mouse_move -4000 -4000", 0.8)
-        mon(f"mouse_move {x} {y}", 0.8)
+    def goto(x, y): crabaim.goto(mon, x, y)      # in crab's own pixels
 
     def right_click_here():
         goto(gx, gy)
@@ -320,15 +298,12 @@ try:
             fails.append(f"right-click: wire number was {wire}, expected 2 (kernel bit 1 + 1)")
 
     # ================================================================================
-    # ARM 3 — PICK: a LEFT press on a popup row runs the entry. The popup sits at the
-    # pointer unless dh_place_at_point flipped it above (window is 220 px tall, popup ~157);
-    # search the candidate offsets and let crab's lines say which happened.
+    # ARM 3 — PICK: a LEFT press on a popup row runs the entry. The popup has its corner at
+    # the pointer and its rows are 26 px high: the first, and the second should that be lost.
     # ================================================================================
     picks = dismisses = 0
     if where and menus > 0:
-        cands = [(30, 16), (-105, 16), (30, -141), (-105, -141)]
-        cands += [(30, dy) for dy in range(-60, -201, -20)]
-        cands += [(-105, dy) for dy in range(-60, -201, -20)]
+        cands = [(30, 16), (30, 42), (30, 16)]
         menu_open = True
         for (dx, dy) in cands:
             if not menu_open:
@@ -345,11 +320,8 @@ try:
             seg = ser()[cmark:]
             if "crab: menu pick by pointer" in seg:
                 picks += 1; menu_open = False
-                # ⚠ WHICH verb ran is reported, not assumed: the popup's placement under
-                # `dh_place_at_point` is not known from here, so the row under the press is not
-                # either. Run 4 aimed at Open (row 0) and ran Copy (row 1) — refused, because the
-                # destination existed. On this throwaway image a mis-aimed pick costs nothing; a
-                # harness that claimed "Open ran" from the pick line alone would be inventing it.
+                # ⚠ WHICH verb ran is reported, not assumed. A harness that claimed "Open ran" from the
+                # pick line alone would be inventing it.
                 verb = "?"
                 tail = seg.split("crab: verb by pointer", 1)[1] if "crab: verb by pointer" in seg else ""
                 for ln in tail.split("\n")[:12]:
@@ -370,7 +342,7 @@ try:
             # consumed the retries must re-open one — lossy under TCG. Distinguish "no row was ever
             # hit" (setup, unmeasured) from a row hit that did not run (would be a real fail, but the
             # arm breaks on the first pick, so reaching here means setup).
-            unmeasured.append("pick: no candidate offset landed on a popup row (menu re-open lossy)")
+            unmeasured.append("pick: no press landed on a popup row (menu re-open lossy)")
 
     # ⛔ RESET crab's MODAL STATE AFTER THE PICK. The row under the press is not knowable from here,
     # and Rename…/New folder… open a SHEET whose scrim BLOCKS the pointer (`crab_pointer_blocked`) —
@@ -381,16 +353,13 @@ try:
         time.sleep(0.6)
 
     # ================================================================================
-    # ARM 4 — DISMISS on purpose: open, then press at the right-click point itself, which is
-    # the popup's own top-left padding when unflipped and pane content when flipped.
+    # ARM 4 — DISMISS on purpose: open, then press beside it.
     # ================================================================================
-    # ⚠ WHERE TO PRESS IS DERIVED, NOT GUESSED. The popup is 210 px wide and opens at the pointer
-    # or flips LEFT of it (`dh_place_at_point`), so a press at the pointer's own x is inside it
-    # either way — runs 6-7 picked instead of dismissing. Far left (x=40) is off an unflipped popup
-    # and far right (x=350) is off a flipped one; both are inside crab's 380 px content. Try both.
+    # ⚠ The popup is 210 px wide and goes right from the pointer: left of it is the same pane, and
+    # past it is the other one. Try both.
     if where and menus > 0:
         amark = len(ser())
-        for dx_abs in (40, 350):
+        for dx_abs in (gx - 120, crabaim.PANE_B[0]):
             dmark = len(ser())
             right_click_here()
             opened = False
@@ -555,7 +524,7 @@ try:
     for u in unmeasured: p("  UNMEASURED:", u)
     if fails:
         p("FAIL"); rc = 1
-    elif unmeasured or where is None:
+    elif unmeasured or not where:
         p("INCONCLUSIVE"); rc = 2
     else:
         p(f"PASS — right-click menus {menus}, picks {picks}, dismisses {dismisses}, refreshes {refreshes}; bare F10/Esc/Tab crab's, Ctrl chords the compositor's"); rc = 0

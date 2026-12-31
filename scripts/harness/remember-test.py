@@ -118,8 +118,9 @@ try:
     def key(name, settle=0.9): hmp("sendkey %s 200" % name, settle)
     def shot(name):
         # ⚠ The kernel's console may cover the desktop at just that moment (_deskshot.py). No other reason takes another picture.
+        # Twelve tries: on a busy host one frame of the whole screen takes seconds here, and the console stays up as long.
         path = "%s/%s.ppm" % (WORK, name)
-        if not desktop_shot(lambda: hmp("screendump " + path, 1.5), path, p): raise Stop("no picture of the desktop")
+        if not desktop_shot(lambda: hmp("screendump " + path, 1.5), path, p, 12): raise Stop("no picture of the desktop")
         return ppm(name)
 
     def desktop(mark):
@@ -154,7 +155,7 @@ try:
     again = shot("3-again")
     second = ser()[mark:]
     check("shanta-dark" in second, "after the next boot the theme is the one that was chosen")
-    # crab: its title bar, 380 px wide, from (30, 50) on in the first picture and 160 px further right and down in the others.
+    # crab: the first 380 px of its title bar, from (30, 50) on in the first picture and 160 px further right and down in the others.
     was, now = rows(left, 190, 210, 380, 30), rows(again, 190, 210, 380, 30)
     check(rows(first, 30, 50, 380, 30) != rows(left, 30, 50, 380, 30), "crab was moved away from where it opened")
     check(was == now, "crab opened again exactly where it was")

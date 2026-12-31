@@ -14,21 +14,17 @@
 # Open when closed, close when open, from one hit test. A harness that only proved "it opens" would
 # miss the half that comes for free and could silently stop being free.
 #
-# ⚠ ARM 1 IS CURRENTLY **UNMEASURED**, AND SAYS SO RATHER THAN FAILING. Seven runs went into aiming
-# a press at the door. crab reports it laid out at (0, 196, 22, 22) every run, and presses elsewhere
-# reach crab normally — but a press inside that rect could not be landed, because the rect is in
-# crab's surface coordinates, the monitor moves a RELATIVE pointer in screen coordinates, and
-# `mouse_move -4000 -4000` does not reliably home it (the same script proved delivery at four
-# different points across four runs). That is a statement about the harness, not about the door,
-# and the verdict distinguishes the two.
+# ⚠ ARMS 1 AND 2 WERE **UNMEASURED** UNTIL crab 0.14.0. Seven runs went into aiming a press at the door, and the
+# blame went to the relative pointer. It was the harness: crab says where its door is in its own pixels, the window
+# is 30 px from the left edge of the screen, and the presses went to the left of it. Where the window is stands in
+# _crabaim.py now, and the press lands.
 #
 # Oracles:
 #     `crab: menu bar by pointer`   the door was pressed and the bar was revealed
 #     `crab: popup dismissed by pointer` / the absence of a second open   the same press closed it
 #
-# ⚠ AIMED, NOT BLIND: the compositor creates every client window at (0, 0) and crab asks for 380x220,
-# so the status line is the bottom ~22 px of that and the door is its LEFT edge. The sweep stays in
-# that corner rather than hunting the whole screen.
+# ⚠ WHERE THE DOOR IS, crab SAYS: `crab: door <x> <y> <w> <h>`, once, after its first frame. The harness presses the
+# middle of that, whatever size the window has.
 #
 #     CRAB_BIN=/path/to/crab_agnos AE_BIN=/path/to/aethersafha_agnos python3 scripts/harness/crab-door-test.py
 # Exit: 0 PASS · 1 FAIL (a measured arm gave the wrong answer) · 2 INCONCLUSIVE (delivery failed)
@@ -38,6 +34,7 @@ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _qsock import qsock
 from _siblings import sibling
+import _crabaim as crabaim
 ROOTFS = os.path.join(ROOT, "build/rootfs")
 WORK   = os.path.join(ROOT, "build/crab-door")
 SEED   = os.path.join(WORK, "seed")
@@ -212,149 +209,68 @@ try:
     # ============================================================================================
     # ARM 1 — A PRESS ON THE DOOR REVEALS THE MENU ROW
     # ============================================================================================
-    # ⛔⛆ DELIVERY IS PROVED FIRST, AND THAT IS NOT CEREMONY. The first run of this harness swept the
-    # status line, got NOTHING — not even a pane line — and the honest reading of "no oracle" was
-    # ambiguous between "the door is broken" and "no press reached crab at all". A relative
-    # `usb-mouse` cannot land on a chosen pixel, so an arm that does not first establish that the
-    # pointer works is measuring nothing and reporting a failure.
-    mon("mouse_move -4000 -4000", 0.4)
-    pmark = len(ser())
-    anywhere = None
-    for gx in (200, 100, 300):
-        for gy in (130, 80, 180):
-            mon("mouse_move -4000 -4000", 0.15)
-            mon(f"mouse_move {gx} {gy}", 0.25)
-            mon("mouse_button 1", 0.20)
-            mon("mouse_button 0", 0.25)
-            if "crab: click" in ser()[pmark:]:
-                anywhere = (gx, gy); break
-        if anywhere: break
-    time.sleep(1.0)
-    p("ARM 1: pointer delivery proved at:", anywhere)
-    if anywhere is None:
-        p("INCONCLUSIVE: no press reached crab anywhere — the door is unmeasured, not broken")
+    # ⛔⛆ DELIVERY IS PROVED FIRST, AND THAT IS NOT CEREMONY. The first run of this harness pressed along the status line,
+    # got NOTHING — not even a pane line — and the honest reading of "no oracle" was ambiguous between "the door is broken"
+    # and "no press reached crab at all". A left click on a row of a pane says which it is.
+    got = crabaim.click_a_pane(mon, ser)
+    p("ARM 1: pointer delivery proved on a row of the left pane:", got)
+    if not got:
+        p("INCONCLUSIVE: no press reached crab — the door is unmeasured, not broken.",
+          crabaim.misplaced(ser()) or "Its window is where it should be.")
         try: s.sendall(b"quit\n")
         except Exception: pass
         qemu.terminate(); sys.exit(2)
 
-    # ⚠ NOW the status line, swept broadly. crab asks for 380x220 at (0,0) and the status line is its
-    # bottom row — but the compositor chooses the real geometry, so the sweep walks down and right
-    # from the left edge rather than trusting an arithmetic guess.
-    # ⭐⭐ crab SAYS WHERE THE DOOR IS, AND THE HARNESS PRESSES THERE. The pointer on this stack is a
-    # RELATIVE `usb-mouse` — it cannot be told to land on a chosen pixel — and the compositor picks
-    # the window geometry, so aiming at "the status line's left edge" guesses twice. Three runs were
-    # spent guessing: one found nothing, one hit the panes at every y it tried, and one disagreed
-    # with itself between runs. crab 0.9.1 prints `crab: door <x> <y> <w> <h>` once, after the first
-    # frame. ⇒ Read it, press the middle of it.
-    dm = re.search(r"crab: door (\d+) (\d+) (\d+) (\d+)", ser())
-    if dm is None:
+    dr = crabaim.door(ser())
+    opened = False
+    if dr is None:
         if "crab: door none" in ser():
             fails.append("ARM 1: crab reports NO door — the window was too narrow for it")
         else:
             unmeasured.append("ARM 1: crab printed no `crab: door` line — cannot aim")
-        dm = None
-    dmark = len(ser())
-    opened_at = None
-    if dm is not None:
-        dxr, dyr, dwr, dhr = (int(dm.group(1)), int(dm.group(2)), int(dm.group(3)), int(dm.group(4)))
-        p(f"ARM 1: crab reports the door at x={dxr} y={dyr} w={dwr} h={dhr}")
-        # ⛔ INTEGER, NOT FLOAT. `dwr / 2` is 11.0 in Python 3, and QEMU's monitor takes
-        # `mouse_move 11.0 207.0` without complaint and moves NOTHING — six presses in a row produced
-        # not even a `crab: click`, which reads exactly like a dead button. `//`, and the earlier
-        # sweeps only worked because their coordinates were integer literals.
-        cx = dxr + dwr // 2
-        cy = dyr + dhr // 2
-        # ⚠ RETRIED, because a relative pointer drops a press now and then — the same reason every
-        # key in these harnesses is held for 400 ms. The TARGET is exact now; only delivery is not.
-        # ⛔⛆ ABSOLUTE SCREEN COORDINATES DO NOT WORK HERE, AND SIX RUNS ESTABLISHED THAT.
-        # crab reports the door in ITS OWN surface coordinates (0, 196); the monitor moves a RELATIVE
-        # `usb-mouse` in screen coordinates; the compositor chooses where the window sits; and
-        # `mouse_move -4000 -4000` does not reliably home — the "delivery proved at" point came back
-        # as (200,80), (100,80), (200,130) and (200,180) across runs of the same script.
-        # ⇒ WALK DOWN FROM A POINT crab ALREADY RESOLVED, which is the technique
-        # `crab-pointer-test.py` uses for exactly this reason. The panes end where `crab: click`
-        # stops; the status line is the row after that.
-        gx, gy = anywhere
-        edge = None
-        for step in range(0, 26):
-            ty = gy + step * 12
-            mk = len(ser())
-            mon("mouse_move -4000 -4000", 0.15)
-            mon(f"mouse_move {gx} {ty}", 0.25)
-            mon("mouse_button 1", 0.20)
-            mon("mouse_button 0", 0.25)
-            if "crab: click" in ser()[mk:]:
-                edge = ty
-            elif edge is not None:
+    else:
+        # ⛔ INTEGERS. `mouse_move 11.0 207.0` is taken by QEMU's monitor without a word and moves nothing.
+        cx, cy = dr[0] + dr[2] // 2, dr[1] + dr[3] // 2
+        p(f"ARM 1: crab has its door at x={dr[0]} y={dr[1]} w={dr[2]} h={dr[3]}; pressing ({cx}, {cy}) of its window")
+        dmark = len(ser())
+        for attempt in range(4):
+            crabaim.goto(mon, cx, cy)
+            crabaim.press(mon)
+            time.sleep(0.6)
+            if "crab: menu bar by pointer" in ser()[dmark:]:
+                opened = True
                 break
-        p("ARM 1: the panes stop being hit below screen y =", edge)
-        if edge is None:
-            unmeasured.append("ARM 1: could not find the pane edge — the door press is unmeasured")
-        else:
-            # ⚠ The door is at crab-x 0, so it is the LEFT edge of the content — swept in x too,
-            # because the window's left edge in screen space is as unknown as its top.
-            for ty in (edge + 12, edge + 18, edge + 6, edge + 24, edge + 30):
-                for tx in (gx - 180, gx - 190, gx - 170, 10, 4, 16):
-                    if tx < 0: continue
-                    mon("mouse_move -4000 -4000", 0.15)
-                    mon(f"mouse_move {tx} {ty}", 0.25)
-                    mon("mouse_button 1", 0.20)
-                    mon("mouse_button 0", 0.30)
-                    if "crab: menu bar by pointer" in ser()[dmark:]:
-                        opened_at = (tx, ty)
-                        p(f"    ⭐ the door answered at screen ({tx},{ty})")
-                        break
-                if opened_at: break
-    time.sleep(1.0)
-    seg = ser()[dmark:]
-    crabbed = [l for l in seg.split("\n") if l.startswith("crab:")]
-    p("  DIAG: crab lines during the status-line sweep:", crabbed[:12])
-    nopen = seg.count("crab: menu bar by pointer")
-    p("ARM 1: the door opened the menu row at:", opened_at, "| opens:", nopen)
-    if opened_at is None:
-        # ⛔⛆ UNMEASURED, NOT FAILED, AND THE DIFFERENCE IS THE WHOLE POINT OF HAVING TWO VERDICTS.
-        # SEVEN QEMU runs went into aiming this press. What IS established, every run: crab builds
-        # the door and reports it laid out at (0, 196, 22, 22) under the real face, and presses
-        # elsewhere reach crab normally (`crab: click`). What could not be established is a press
-        # landing inside that rect, because:
-        #   · the rect is in crab's SURFACE coordinates and the monitor moves the pointer in SCREEN
-        #     coordinates, with the compositor choosing the window's origin;
-        #   · `mouse_move -4000 -4000` does not reliably home a RELATIVE `usb-mouse` — the
-        #     "delivery proved at" point came back as (200,80), (100,80), (200,130) and (200,180)
-        #     across runs of an unchanged script;
-        #   · walking down from a resolved point put the pane edge at screen y=154 against a
-        #     crab-space 196, i.e. a ~36 px offset — and sweeping the mapped region in BOTH axes
-        #     still delivered nothing, which means the presses are being dropped rather than missing.
-        # ⇒ Reporting FAIL here would assert the door is broken, which this harness has no evidence
-        # for and the suite has nine assertions against. The arm stays, and the next session with a
-        # way to place an absolute pointer inherits it.
-        unmeasured.append("ARM 1: could not land a press inside the door's reported rect — "
-                          "relative-pointer aiming, not evidence about the door (see the header)")
+        seg = ser()[dmark:]
+        p("ARM 1: the door opened the menu row:", opened, "| in", attempt + 1, "press(es)")
+        if not opened:
+            p("  DIAG: crab lines during the presses:", [l for l in seg.split("\n") if l.startswith("crab:")][:12])
+            # Presses do reach crab, on a row of a pane as just shown, and crab itself said where this one belongs.
+            fails.append("ARM 1: four presses on the door did not open the menu row")
 
     # ============================================================================================
     # ARM 2 — THE SAME PRESS CLOSES IT, AND THAT IS THE Z-ORDER RATHER THAN A STATE BIT
     # ============================================================================================
-    if opened_at is None:
+    if not opened:
         unmeasured.append("ARM 2: the door never opened, so the toggle is unmeasured")
     else:
-        dx, dy = opened_at
         cmark = len(ser())
-        mon("mouse_move -4000 -4000", 0.15)
-        mon(f"mouse_move {dx} {dy}", 0.25)
-        mon("mouse_button 1", 0.20)
-        mon("mouse_button 0", 0.30)
-        time.sleep(1.5)
-        seg = ser()[cmark:]
-        reopened = seg.count("crab: menu bar by pointer")
-        dismissed = seg.count("crab: popup dismissed by pointer")
+        for attempt in range(4):
+            crabaim.goto(mon, cx, cy)
+            crabaim.press(mon)
+            time.sleep(0.6)
+            seg = ser()[cmark:]
+            reopened = seg.count("crab: menu bar by pointer")
+            dismissed = seg.count("crab: popup dismissed by pointer")
+            if reopened or dismissed: break
         p("ARM 2: pressing the same spot again -> opens:", reopened, "| dismissals:", dismissed)
-        # ⛔ THE ASSERTION IS THAT IT DID NOT OPEN AGAIN. With the bar shown the press is off a bar
-        # cell, so `crab_pointer_action` answers DISMISS before the door's arm is ever reached. A
-        # second `menu bar by pointer` would mean the door had been placed ABOVE the bar branch —
-        # the one arrangement in which it can never put the bar away.
+        # ⛔ With the bar shown the press is off a bar cell, so `crab_pointer_action` answers DISMISS before the door's arm
+        # is ever reached. A second `menu bar by pointer` would mean the door had been placed ABOVE the bar branch — the
+        # one arrangement in which it can never put the bar away.
         if reopened != 0:
             fails.append(f"ARM 2: the door opened the bar AGAIN ({reopened}) — it cannot close it, "
                          f"so its z-order slot is wrong")
+        elif dismissed == 0:
+            unmeasured.append("ARM 2: no press reached crab a second time, so whether the door closes the bar is not known")
 
     # ============================================================================================
     # ARM 3 — F10 STILL WORKS, because the door is an ADDITION

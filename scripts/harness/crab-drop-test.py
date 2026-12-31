@@ -22,11 +22,12 @@
 #     `crab: drop refused 2`   CRAB_DROP_BLOCKED — a question outranked the drag
 #     `crab: drop refused 3`   CRAB_DROP_MOVED   — the source listing changed under it
 #     `crab: drag-move <name>` the drop PROCEEDED and moved something
+#     `crab: listed` twice     after the release, and neither of the above: it proceeded, with a folder
 #
-# ⚠ ARM 1 IS THE ONE THAT CONVERGES. Its retry loop re-presses in the same directory, so a missed
-# press can be retried. ARM 2 ascends as part of its own scenario, so every retry starts from a
-# different listing — it reliably shows that NOTHING MOVED, and does not reliably reach the name
-# check. That half is proven in the suite instead, by mutation.
+# ⚠ ARM 1 CAN BE TRIED AGAIN AND ARM 2 CANNOT. ARM 1 presses in the same folder each time. ARM 2 goes up
+# as part of what it does, so a second try starts in `/`, where there is nowhere to go up to and the
+# listing does not change. Its first press has to land, and since the harness knows where crab's rows
+# are on the screen (_crabaim.py, crab 0.14.0) it does. The name check is proven in crab's suite too.
 #
 #     CRAB_BIN=... AE_BIN=... python3 scripts/harness/crab-drop-test.py
 # Exit: 0 PASS · 1 FAIL · 2 INCONCLUSIVE
@@ -36,6 +37,7 @@ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _qsock import qsock
 from _siblings import sibling
+import _crabaim as crabaim
 ROOTFS = os.path.join(ROOT, "build/rootfs")
 WORK   = os.path.join(ROOT, "build/crab-drop")
 SEED   = os.path.join(WORK, "seed")
@@ -192,31 +194,20 @@ try:
         except Exception: pass
         qemu.terminate(); sys.exit(2)
 
-    
-
     def mon(cmd, wait=0.25):
         s.sendall((cmd + "\n").encode()); time.sleep(wait); drain()
 
-    def mon(cmd, wait=0.25):
-        s.sendall((cmd + "\n").encode()); time.sleep(wait); drain()
+    # ⛔ Is this the window the numbers in _crabaim.py are for? A press that is off says nothing about crab.
+    wrong = crabaim.misplaced(ser())
+    if wrong:
+        p("INCONCLUSIVE:", wrong)
+        try: s.sendall(b"quit\n")
+        except Exception: pass
+        qemu.terminate(); sys.exit(2)
 
-    # ⛔ THE PIN NEEDS ITS OWN FRAME (-4000, 0.8 s) — see crab-button-test.py's note; a -2000 home
-    # with 0.3 s settles finds nothing and invites a false conclusion.
-    pmark = len(ser())
-    spot = None
-    mon("mouse_move -4000 -4000", 0.8)
-    for gx in (200, 100, 300):
-        for gy in (130, 80, 180, 220):
-            mon("mouse_move -4000 -4000", 0.8)
-            mon(f"mouse_move {gx} {gy}", 0.8)
-            mon("mouse_button 1", 0.20)
-            mon("mouse_button 0", 0.25)
-            time.sleep(0.6)
-            if "crab: click" in ser()[pmark:]:
-                spot = (gx, gy); break
-        if spot: break
-    p("left click resolved to a pane at:", spot)
-    if spot is None:
+    got = crabaim.click_a_pane(mon, ser)
+    p("left click on a row of the left pane:", got)
+    if not got:
         p("INCONCLUSIVE: no left click reached crab — the drop arms have nothing to stand on")
         try: s.sendall(b"quit\n")
         except Exception: pass
@@ -225,19 +216,20 @@ try:
     # ========================================================================================
     # ARM 1 — ⛔⛔ A DROP WHILE A DELETE PROMPT IS UP
     # ========================================================================================
-    # ⛔ RETRIED, BECAUSE THE AIM IS FLAKY AND THE BEHAVIOUR IS NOT. A relative pointer cannot be
-    # landed on a chosen pixel and the compositor places crab where it likes, so a press may miss a
-    # row entirely — one run produced a full trace and the next produced no `crab: click` at all,
-    # from identical code. The drag either arms or it does not; retry until it does, and report
-    # UNMEASURED only if every attempt missed. This is the wall crab-door-test.py closed ARM 1 on.
-    def drag_probe(mid_key, cross):
-        """press-hold, arm the drag, press a key mid-drag, cross the window, release.
-        -> (verdicts, drag-move names, the crab lines seen)"""
+    # ⛔ RETRIED, for a move or a press can be lost on the way: report UNMEASURED only if every attempt was. (Until crab
+    # 0.14.0 this looked for a row by trying points, and then blamed the aim of a relative pointer. That the pointer can be
+    # aimed is in _crabaim.py.)
+    def drag_probe(mid_key):
+        """press a row of the left pane and hold, arm the drag, press a key mid-drag, over to the right pane, release.
+        -> (verdicts, what the drop moved, the crab lines seen)
+
+        ⛔ A FOLDER THAT IS DROPPED IS MOVED WITHOUT A LINE THAT SAYS SO: `crab: drag-move` comes for a file or for marked
+        ones. But both panes are listed again after every drop that goes ahead, and after none that is refused. Without this
+        a crab that had lost its name check moved a folder in ARM 2, and the harness took it for a press that missed."""
         for _ in range(2):
             key("esc 400", 0.6)
         time.sleep(0.4)
-        mon("mouse_move -4000 -4000", 0.8)
-        mon(f"mouse_move {spot[0]} {spot[1]}", 0.8)
+        crabaim.goto(mon, *crabaim.PANE_A)
         mk = len(ser())
         mon("mouse_button 1", 0.40)               # press and HOLD
         # ⛔ TWO MOVES, NOT ONE, AND GENEROUSLY. `crab_drag_started` needs only 4 px, but the
@@ -249,17 +241,21 @@ try:
         mon("mouse_move 40 0", 0.7)               # past CRAB_DRAG_THRESHOLD -> dragging = 1
         if mid_key:
             key(mid_key + " 400", 1.4)
-        mon(f"mouse_move {cross} 0", 0.8)
+        mon(f"mouse_move {crabaim.PANE_B[0] - crabaim.PANE_A[0] - 80} 0", 0.8)      # the rest of the way
+        up = len(ser())
         mon("mouse_button 0", 0.8)
         time.sleep(1.4)
         seg = ser()[mk:]
-        return (re.findall(r"crab: drop refused (\d+)", seg),
-                re.findall(r"crab: drag-move (\S+)", seg),
+        verdicts = re.findall(r"crab: drop refused (\d+)", seg)
+        names = re.findall(r"crab: drag-move (\S+)", seg)
+        if not verdicts and not names and ser()[up:].count("crab: listed ") >= 2:
+            names = ["(a folder)"]
+        return (verdicts, names,
                 [l for l in seg.splitlines() if l.startswith("crab:")])
 
     refused = []; moved = []; lines1 = []
     for attempt in range(5):
-        refused, moved, lines1 = drag_probe("d", 120)
+        refused, moved, lines1 = drag_probe("d")
         if refused or moved: break
         p(f"  ARM 1 attempt {attempt+1}: the press missed a row — retrying")
         key("n 400", 0.8)
@@ -284,11 +280,10 @@ try:
     # Backspace ascends the pane being dragged FROM while the button is still down, so `drag_row`
     # indexes a directory the operator never dragged from.
     # ⛔ THE DROP MUST LAND IN THE **OTHER** PANE, or `crab_drag_targets` refuses first and the name
-    # check is never reached. A run that nudged +150 px from a spot already in the right half stayed
-    # in the same pane and reported CRAB_DROP_NONE — a refusal, but not the one this arm is for.
+    # check is never reached: from the left one, which shows /bin, to the right one, which shows /.
     refused2 = []; moved2 = []; lines2 = []
     for attempt in range(4):
-        refused2, moved2, lines2 = drag_probe("backspace", -(spot[0] - 60))
+        refused2, moved2, lines2 = drag_probe("backspace")
         if refused2 or moved2: break
         p(f"  ARM 2 attempt {attempt+1}: the press missed a row — retrying")
     p("ARM 2: drop verdicts:", refused2 or "-", "| drag-move lines:", moved2 or "-")
@@ -306,15 +301,9 @@ try:
         unmeasured.append(f"ARM 2: refused for reason {refused2}, not 3 — the NAME check is unproven "
                           f"on iron here; the suite proves it")
     else:
-        # ⚠ AND RETRYING CANNOT FIX THIS ONE, WHICH IS WORTH SAYING RATHER THAN HIDING. ARM 2's own
-        # action is to ASCEND the source pane, so every attempt starts from a DIFFERENT directory
-        # with a different number of rows — the spot the sweep found may be below the last row of
-        # `/`. Unlike ARM 1, the retry loop does not converge. ⇒ The OUTCOME is what matters and is
-        # covered: nothing moved in any attempt. The name check itself is proven exhaustively in the
-        # suite, where dropping it turns the assertion red.
-        unmeasured.append("ARM 2: no verdict line — its own Backspace re-lists the pane, so each "
-                          "retry starts from a different layout and the loop does not converge. "
-                          "Nothing moved; the NAME check is proven in the suite, not here.")
+        # ⚠ Trying again does not help here: see the head of this file. Nothing moved in any attempt.
+        unmeasured.append("ARM 2: no verdict line — the press or the release was lost, and a second try starts in `/`, "
+                          "where Backspace changes nothing. Nothing moved; crab's suite proves the name check.")
 
     faulted = any(x in ser() for x in ("PAGE FAULT", "GENERAL PROTECTION")) or "panic" in ser().lower()
     p("faults:", faulted)

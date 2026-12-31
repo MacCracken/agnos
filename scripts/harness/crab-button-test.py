@@ -28,6 +28,7 @@ ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _qsock import qsock
 from _siblings import sibling
+import _crabaim as crabaim
 ROOTFS = os.path.join(ROOT, "build/rootfs")
 WORK   = os.path.join(ROOT, "build/crab-buttons")
 SEED   = os.path.join(WORK, "seed")
@@ -189,31 +190,20 @@ try:
     def mon(cmd, wait=0.25):
         s.sendall((cmd + "\n").encode()); time.sleep(wait); drain()
 
-    # ⛔⛆ THE AIMING IS COPIED FROM crab-pointer-test.py, NOT REINVENTED — a first draft of this
-    # harness used a -2000 home and 0.3 s settles and found NOTHING, which is the same wall
-    # crab-door-test.py hit. Two facts, both learned there the expensive way:
-    #   1. THE PIN NEEDS ITS OWN FRAME. The kernel ACCUMULATES deltas between drains and the
-    #      compositor clamps the NET move, so a pin (-4000) and a walk (+200) folded into one drain
-    #      land the cursor at (0,0) — crab's titlebar — and the press finds no client content.
-    #   2. SETTLE AFTER MOTION. A press sent before the motion's frame has run is resolved at the OLD
-    #      position. 0.8 s outlasts a slow TCG frame.
-    # ⚠ The compositor creates every client at (0,0) and crab asks for 380x220, so the grid stays
-    # inside the top-left of the screen.
-    pmark = len(ser())
-    spot = None
-    mon("mouse_move -4000 -4000", 0.8)
-    for gx in (200, 100, 300):
-        for gy in (130, 80, 180, 220):
-            mon("mouse_move -4000 -4000", 0.8)
-            mon(f"mouse_move {gx} {gy}", 0.8)
-            mon("mouse_button 1", 0.20)
-            mon("mouse_button 0", 0.25)
-            time.sleep(0.6)
-            if "crab: click" in ser()[pmark:]:
-                spot = (gx, gy); break
-        if spot: break
-    p("left click resolved to a pane at:", spot)
-    if spot is None:
+    # ⛔ Is this the window the numbers in _crabaim.py are for? A press that is off says nothing about crab.
+    wrong = crabaim.misplaced(ser())
+    if wrong:
+        p("INCONCLUSIVE:", wrong)
+        try: s.sendall(b"quit\n")
+        except Exception: pass
+        qemu.terminate(); sys.exit(2)
+
+    # The fifth row of the left pane, in crab's own pixels. _crabaim.py says why that is where it is, and why each move waits.
+    row = crabaim.PANE_A
+    def on_the_row(): crabaim.goto(mon, *row)
+    got = crabaim.click_a_pane(mon, ser)
+    p("left click on a row of the left pane:", got)
+    if not got:
         p("INCONCLUSIVE: no left click reached crab — the button comparison has nothing to stand on")
         try: s.sendall(b"quit\n")
         except Exception: pass
@@ -230,8 +220,7 @@ try:
     # ⇒ Press mask 4 before mask 2. If the compositor says wire number 3, it forwarded middle and any
     # loss is downstream of it; if it says 2, middle never reached the forwarding loop.
     for mask in (4, 1, 2, 8):
-        mon("mouse_move -4000 -4000", 0.8)
-        mon(f"mouse_move {spot[0]} {spot[1]}", 0.8)
+        on_the_row()
         mk = len(ser())
         mon(f"mouse_button {mask}", 0.30)
         mon("mouse_button 0", 0.60)
@@ -265,8 +254,7 @@ try:
     for _ in range(2):
         key("esc 400", 0.7)
     time.sleep(0.5)
-    mon("mouse_move -4000 -4000", 0.8)
-    mon(f"mouse_move {spot[0]} {spot[1]}", 0.8)
+    on_the_row()
     m2 = len(ser())
     mon("mouse_button 4", 0.30)
     mon("mouse_button 0", 0.60)
@@ -285,21 +273,24 @@ try:
     # X11 numbers buttons left/MIDDLE/right, so X11 muscle memory aims middle where crab's RIGHT
     # lives — and right opens a menu with `Delete` in it. A middle press on a popup row must run
     # nothing.
-    mon("mouse_move -4000 -4000", 0.8)
-    mon(f"mouse_move {spot[0]} {spot[1]}", 0.8)
+    on_the_row()
     mon("mouse_button 2", 0.30)                 # right: open the context menu here
     mon("mouse_button 0", 0.60)
     time.sleep(1.0)
     m3 = len(ser())
-    # the menu is anchored at the pointer; step a little way into it and middle-press
-    mon("mouse_move 0 30", 0.8)
+    # The menu has its corner at the pointer: this is on its second row.
+    mon("mouse_move 60 45", 0.8)
     mon("mouse_button 4", 0.30)
     mon("mouse_button 0", 0.60)
     time.sleep(1.0)
     seg3 = ser()[m3:]
-    fired = ("crab: delete" in seg3) or ("crab: edit commit" in seg3) or ("crab: open " in seg3)
-    p("ARM 3: middle inside the open popup fired a verb:", fired)
-    if fired:
+    fired = ("crab: delete" in seg3) or ("crab: edit commit" in seg3) or ("crab: open " in seg3) or ("crab: menu pick" in seg3)
+    # ⛔ WAS IT ON A ROW AT ALL? There crab says that it took nothing; beside the menu it closes it.
+    on_a_row = "crab: press btn 3 no action" in seg3
+    p("ARM 3: middle inside the open popup fired a verb:", fired, "| it was on a row:", on_a_row)
+    if not fired and not on_a_row:
+        unmeasured.append("ARM 3: the middle press was not on a row of the menu, so that it ran nothing says nothing")
+    elif fired:
         fails.append(f"⛔⛔ ARM 3: A MIDDLE PRESS RAN A POPUP VERB — the X11-Delete hazard: {seg3[-200:]!r}")
     else:
         p("        ⭐ nothing fired — middle is refused where the thing under it is a verb")
@@ -317,8 +308,7 @@ try:
     for _ in range(2):
         key("esc 400", 0.7)
     time.sleep(0.5)
-    mon("mouse_move -4000 -4000", 0.8)
-    mon(f"mouse_move {spot[0]} {spot[1]}", 0.8)
+    on_the_row()
     m4 = len(ser())
     mon("mouse_button 2", 0.30)                 # right: open the context menu at the pointer
     mon("mouse_button 0", 0.60)
@@ -331,16 +321,13 @@ try:
                      f"the cursor and crab_hover_armed should have refused: {hov_at_open}")
     else:
         p("        ⭐ nothing moved — the hover is not armed until the pointer travels")
-    # ⛔⛆ SWEEP BOTH WAYS — `dh_place_at_point` FLIPS the popup ABOVE the anchor when it would
-    # overhang the window, and at crab's shipped 380x220 a 7-row menu usually does. So the menu may
-    # lie entirely ABOVE the cursor that opened it, and a purely downward sweep walks straight off
-    # it. A run that swept down only measured 3 rows once and 0 the next time, from the same code —
-    # the flake was the harness assuming one placement.
+    # The menu is below the pointer, for the window has room for it there: `dh_place_at_point` puts it above only where it
+    # would hang over the edge. (It did in the 220 px crab had until 0.14.0, and this went both ways.) Down over its rows,
+    # which are 26 px, some way in from its edge.
     m5 = len(ser())
-    for step in range(6):
-        mon("mouse_move 0 -22", 0.45)           # up, for a FLIPPED menu
-    for step in range(12):
-        mon("mouse_move 0 22", 0.45)            # and back down through it, for the unflipped case
+    mon("mouse_move 60 8", 0.45)
+    for step in range(8):
+        mon("mouse_move 0 22", 0.45)
     time.sleep(1.0)
     hov = re.findall(r"crab: hover (menu|drop) (\d+)", ser()[m5:])
     p("ARM 4: hover lines while sweeping down the menu:", hov)
