@@ -7,7 +7,8 @@
 # ⛔ THE SAME PROGRAM ONCE. Until aethersafha 0.19.7 the launcher listed /bin/crab whether it was there or not, and "files" and Enter
 # took that row, which starts nothing.
 #
-# ARKS is the folder that takumi builds in, with the packages for both systems, made from zugot's recipes:
+# ARKS is the folder that takumi builds in (default: arks/ in this test's own folder under build/), with the packages for both
+# systems, made from zugot's recipes:
 #     takumi build <recipes> -x --system agnos      -> $ARKS/out-agnos
 #     takumi build <recipes> -x                     -> $ARKS/out
 # WAD is DOOM's data, DOOM1.WAD (default: cyrius-doom's wad/). Without it DOOM is installed and not started.
@@ -32,7 +33,7 @@ AGNOS = os.path.join(ROOT, "build/agnos")
 GNOBOOT = os.path.join(sibling("gnoboot", "GNOBOOT_ROOT"), "build/BOOTX64.EFI")
 AE_BIN = os.environ.get("AE_BIN") or os.path.join(sibling("aethersafha", "AE_ROOT"), "build/aethersafha_agnos")
 ARK = os.environ.get("ARK_BIN") or os.path.join(sibling("ark", "ARK_ROOT"), "build/ark_agnos")
-ARKS = os.environ.get("ARKS") or "/tmp/takumi-build"
+ARKS = os.environ.get("ARKS") or os.path.join(WORK, "arks")
 WAD = os.environ.get("WAD") or os.path.join(sibling("cyrius-doom", "DOOM_ROOT"), "wad/DOOM1.WAD")
 # The package, its program, the word for it in the launcher, and its name there.
 APPS = (("crab", "crab", "files", "Crab"), ("abacus", "abacus", "calc", "Abacus"), ("settle", "settle", "settings", "Settle"),

@@ -10,6 +10,10 @@ type: state
 >
 >
 >
+> ### 1.59.2 (2026-12-31) — the Super keys reach a program
+>
+> ✅ **`CHANGELOG.md` [1.59.2]** — new. ✅ **`development/agnos-userland-abi.md`** — `kbscan`#42 names its extended keys; `waitpid`#4, `execwait`#37 and `spawn_path`#43 say 48 slots. ✅ **`development/state.md`**, `scripts/harness/README.md`.
+>
 > ### 1.59.1 (2026-12-29) — a warm restart comes back up
 >
 > ✅ **`CHANGELOG.md` [1.59.1]** — new. ✅ **`development/issues/archived/2026-12-29-a-warm-restart-panics-in-xhci-on-stale-page-tables.md`** — closed. ✅ **`development/issues/archived/2026-12-29-a-new-program-can-read-the-last-ones-stack.md`** — new and closed. ✅ **`development/agnos-userland-abi.md`** — § 4.6: the stack page is zero besides the init block.

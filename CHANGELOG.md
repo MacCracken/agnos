@@ -20,10 +20,27 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
 ---
 
 
-## [Unreleased]
+## [1.59.2] — 2026-12-31 — the Super keys reach a program
+
+No number minted.
+
+### Added
+
+- **The Super keys reach a program.** `kbscan`#42 delivers the left one as `E0 5B` and the right one as `E0 5C`, and `E0 DB` and `E0 DC` when they go up. The kernel had no code for
+  their two bits of the boot report's modifier byte, so nothing came. The console makes no character of them, and a program that does not know the codes sees an extended key it has
+  no name for. bhumi 1.5.3 reads them, and a desktop built with that one can answer them.
+
+### Fixed — documentation
+
+- The ABI document says of `kbscan`#42 which keys are extended, and that one drain can end on the `0xE0` and the next begin with its code.
+- `waitpid`#4 with `WAIT_BLOCK` takes the pids 0 to 47, and the process table that `spawn_path`#43 and `execwait`#37 name has 48 slots. The ABI document and two comments in
+  `syscall.cyr` still said 15 and 16.
 
 ### Changed — gates
 
+- **`super-key-test.py`, new**: Super is tapped in the middle of a command at the shell, which has to run as it was typed, and bhumi's `input-demo` prints what arrives for each of
+  the two keys, alone and in a chord. On the kernel of 1.59.1 nothing arrives. A second part, on the desktop, needs an aethersafha that knows a tap of Super, and says so when it
+  gets an older one.
 - **`settle-test.py`, new**: the desktop's settings app. "settings" in the launcher opens it, a theme, a picture and an hour are chosen with the keys, and `debugfs` reads all three
   off the disk after a power-off.
 - **`desktop-packages-test.py`, new**: `ark install` puts seven programs on the disk from packages (crab, abacus, settle, puka, jalwa, thoth, DOOM), and the desktop's launcher finds
@@ -35,6 +52,14 @@ A removed syscall number, struct offset or measured value is a fact deletion. Nu
   0.14.0. `_crabaim.py`, new, has where that window is on the screen, checks it against where crab says its door is, and ends a run as inconclusive when it is another. The door and
   the drop on a re-listed pane are measured now; both were inconclusive with crab 0.13.0 too. The button harness no longer passes its menu arm when its press was beside the menu,
   and the drop harness sees a folder that was moved, which crab prints no line for. `crab-resize-test.py` clicks into a pane before it tries the sidebar.
+
+### Closeout
+
+- **The full sweep was not run.** 16 of its 103 rows were, those for the keyboard, HID, the console and a restart: 16 pass. The 87 others were not run on this kernel.
+- `check.sh` **39/40** (the `syscall ABI` gate alone: kernel 120, cyrius 116). `test.sh --all` **8/8**. `agnsh-smoke` passes. `super-key-test.py shell` passes 10 of 10, and
+  fails on 1.59.1 for Super alone. Its part on the desktop has not run: no released aethersafha knows a tap of Super.
+- `desktop-packages-test.py` looks for its packages under `build/` when `ARKS` is not set, not at a fixed path in `/tmp`.
+- `build/agnos` 1,959,992 → **1,960,104 B**. Not run on hardware.
 
 ## [1.59.1] — 2026-12-29 — a warm restart comes back up, and a new program's stack is empty
 

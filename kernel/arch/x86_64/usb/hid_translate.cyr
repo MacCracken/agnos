@@ -136,19 +136,20 @@ fn hid_translate_init() {
     #   bit 0 = LCtrl  → PS/2 0x1D
     #   bit 1 = LShift → PS/2 0x2A
     #   bit 2 = LAlt   → PS/2 0x38
-    #   bit 3 = LGui   → no basic PS/2 set-1 (extended 0xE0 5B); leave 0 for MVP
+    #   bit 3 = LGui   → PS/2 0x5B, EXTENDED (hid_modifier_bit_is_ext): E0 5B, and E0 DB on release
     #   bit 4 = RCtrl  → PS/2 0x1D (scancode_to_ascii treats either as ctrl)
     #   bit 5 = RShift → PS/2 0x36
     #   bit 6 = RAlt   → PS/2 0x38 (treated as alt for MVP)
-    #   bit 7 = RGui   → no basic PS/2 set-1; 0 for MVP
+    #   bit 7 = RGui   → PS/2 0x5C, EXTENDED: E0 5C, and E0 DC on release
+    # RCtrl and RAlt are extended keys too, but go out without their 0xE0, as the left ones do.
     store8(&hid_modifier_to_ps2 + 0, 0x1D);
     store8(&hid_modifier_to_ps2 + 1, 0x2A);
     store8(&hid_modifier_to_ps2 + 2, 0x38);
-    store8(&hid_modifier_to_ps2 + 3, 0);
+    store8(&hid_modifier_to_ps2 + 3, 0x5B);
     store8(&hid_modifier_to_ps2 + 4, 0x1D);
     store8(&hid_modifier_to_ps2 + 5, 0x36);
     store8(&hid_modifier_to_ps2 + 6, 0x38);
-    store8(&hid_modifier_to_ps2 + 7, 0);
+    store8(&hid_modifier_to_ps2 + 7, 0x5C);
     return 0;
 }
 
@@ -172,4 +173,12 @@ fn hid_usage_is_ext(hid_code) {
 fn hid_modifier_bit_to_ps2(bit) {
     if (bit >= 8) { return 0; }
     return load8(&hid_modifier_to_ps2 + bit);
+}
+
+# 1 if the modifier at `bit` is an extended key whose make/break must be prefixed with 0xE0: the two Super keys. The
+# console makes nothing of either code (scancode_to_ascii has no character at 0x5B or 0x5C).
+fn hid_modifier_bit_is_ext(bit) {
+    if (bit == 3) { return 1; }
+    if (bit == 7) { return 1; }
+    return 0;
 }

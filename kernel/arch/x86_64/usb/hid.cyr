@@ -697,8 +697,9 @@ fn hid_report_contains(report_addr, code) {
 #   - bit set in curr, clear in prev → make scancode pushed
 #   - bit clear in curr, set in prev → break scancode pushed (sc | 0x80)
 #   - same in both → no emit
-# Unmapped modifier bits (LGui/RGui in MVP) have scancode 0 — silently
-# dropped because scancode_to_ascii drops 0 anyway.
+# The two Super keys (LGui/RGui) get a leading 0xE0, as the arrows do in
+# hid_report_keys_diff. A bit with scancode 0 would be unmapped and dropped;
+# there is none left.
 fn hid_modifier_diff(curr_mods, prev_mods) {
     var changed = curr_mods ^ prev_mods;
     if (changed == 0) { return 0; }
@@ -707,6 +708,7 @@ fn hid_modifier_diff(curr_mods, prev_mods) {
         if ((changed & mask) != 0) {
             var sc = hid_modifier_bit_to_ps2(bit);
             if (sc != 0) {
+                if (hid_modifier_bit_is_ext(bit) != 0) { hid_kb_push(0xE0); }
                 if ((curr_mods & mask) != 0) {
                     hid_kb_push(sc);        # make
                 } else {

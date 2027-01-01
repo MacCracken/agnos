@@ -6883,9 +6883,9 @@ fn chan_page(e) { return chan_region_kva + e * 4096; }
 # ⚠ `chan_end_open` is kept separate from `chan_end_owner` because **pid 0 is a real process**, so a
 # zero owner cannot double as "no owner".
 # Is `cur` a descendant of `owner` (or the owner itself)? -> 1 / 0.
-# ⛔ BOUNDED AND CYCLE-GUARDED. `proc_ppid` is a 16-slot pid-indexed array that is REUSED as pids
+# ⛔ BOUNDED AND CYCLE-GUARDED. `proc_ppid` is a pid-indexed array of PROC_MAX slots that is REUSED as pids
 # recycle, so a malformed chain is reachable and an unbounded walk here would hang the kernel inside
-# a syscall with interrupts off. 16 steps is the whole table: no legal chain is longer.
+# a syscall with interrupts off. PROC_MAX steps is the whole table: no legal chain is longer.
 # ⭐ 1.57.7 (S7): EPOCH-VALIDATED links only (chan_pty_desc_pure -> desc_walk, proc.cyr): a recycled intermediate slot
 # no longer splices a stranger into the owner's tree.
 fn chan_pty_descendant(owner, cur) {
@@ -11694,10 +11694,10 @@ fn ksyscall(num, arg1, arg2, arg3) {
         # child is reaped), -2 (WOULD_BLOCK) while it is alive, -1 if it is not the caller's child. `arg1 < 0`
         # = WAIT-ANY (1.56.54): the lowest-pid dead child, -2 while children live, -1 with no children at all.
         # The body is waitpid_poll (above), the single home of the encoding.
-        # ⭐ 1.57.7 (Path 2, S3.5) — WAIT_BLOCK: `arg1 = 0x100 | pid` (pid 0..15) BLOCKS the caller until that child
+        # ⭐ 1.57.7 (Path 2, S3.5) — WAIT_BLOCK: `arg1 = 0x100 | pid` (pid 0..47) BLOCKS the caller until that child
         # exits, `0x1FF` = any child, with the poll's return values; -1 at once when the target is not the caller's
         # child or it has none; -2 only when the caller cannot block (before the scheduler; since S3b a #37 child blocks
-        # like any process). The range was free: `arg1 >= proc_count` (<= 16) has always answered -1.
+        # like any process). The range was free: `arg1 >= proc_count` (<= PROC_MAX, 48) has always answered -1.
         # (The comment here used to say the blocking form was "deferred" until per-process kernel stacks existed —
         # they do since 1.57.6, and this is it.)
         if (arg1 >= 0x100) {
