@@ -25,7 +25,7 @@ TITLEBAR = 30
 SIZE = (940, 520)                 # what crab asks for: CRAB_WIN_W and CRAB_WIN_H, its src/window.cyr
 
 # In crab's own pixels. The sidebar ends at 216 or before, and the panes share the rest.
-DOOR = (0, 496, 22, 22)           # x, y, width, height
+DOOR = (0, 496, 36, 22)           # x, y, width, height
 PANE_A = (400, 200)               # the fifth row of the left pane
 PANE_B = (760, 200)               # and of the right one
 

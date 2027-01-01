@@ -1,0 +1,165 @@
+# ender — a program of the desktop whose whole job is to end, in the way it is asked to.
+#
+#   ender           opens a window, and does what the key says that is pressed in it:
+#                     0   ends with 0, and closes nothing: the kernel does that
+#                     3   ends with 3
+#                     f   writes to address 0, which nothing maps: a page fault
+#                     k   kills itself with signal 9
+#                   Any other key it only names. Told to close, it ends with 0.
+#   ender hide      connects to the desktop, never asks for a window, and runs until the desktop hangs up
+#   ender list      prints the process list, and how many channels and shared buffers are free, and ends with 0
+#
+# WHY IT EXISTS. What a desktop does with a program that has ended can only be seen with one that ends, and nothing in
+# the rootfs ends with a window open in any way but the good one. tests/fault/faulter.cyr has the fault and no window.
+#
+# ⚠ EACH LINE IS ONE WRITE. The desktop, its programs and the shell share one console, and a line in pieces gets theirs
+# into its middle.
+
+enum En {
+    EN_W = 320;
+    EN_H = 200;
+    EN_COLOR = 0x00B8327A;      # its body: no theme of the desktop has it, so the harness counts it in a screendump
+    EN_PROCS = 48;              # PROC_MAX, agnos kernel/core/proc.cyr
+    EN_TEXT = 8192;             # room for that many lines of the list
+}
+
+fn en_put(dst, at, s): i64 { memcpy(dst + at, s, strlen(s)); return at + strlen(s); }
+fn en_num(dst, at, n): i64 { return at + fmt_int_buf(n, dst + at); }
+
+# "ender: <what> <n><end>" and a newline.
+fn en_say(what, n, end): i64 {
+    var b[160];
+    var k = en_put(&b, 0, "ender: ");
+    k = en_put(&b, k, what);
+    if (n >= 0) { k = en_num(&b, k, n); }
+    k = en_put(&b, k, end);
+    store8(&b + k, 10);
+    return sys_write(1, &b, k + 1);
+}
+
+# What a key asks for. -> the exit code, or -1 to go on.
+fn en_key(usage): i64 {
+    en_say("its window got the key with usage ", usage, "");
+    if (usage == 0x27) { return 0; }
+    if (usage == 0x20) { return 3; }
+    if (usage == 0x09) {
+        store64(0, 1);
+        en_say("⛔ the write to address 0 did NOT fault", 0 - 1, "");
+        return 90;
+    }
+    if (usage == 0x0E) {
+        sys_kill(sys_getpid(), 9);
+        # A kill of itself lands at the end of that call, or within a tick.
+        sleep_ms(1000);
+        en_say("⛔ signal 9 did NOT end it", 0 - 1, "");
+        return 91;
+    }
+    return 0 - 1;
+}
+
+fn en_window(): i64 {
+    var c = setu_client_connect(0);
+    if (c == 0) { en_say("there is no desktop to connect to", 0 - 1, ""); return 92; }
+    var pix = alloc(EN_W * EN_H * 4);
+    var i = 0;
+    while (i < EN_W * EN_H) { store32(pix + i * 4, EN_COLOR); i = i + 1; }
+    var r = setu_client_present(c, pix, EN_W, EN_H);
+    if (r < 0) { en_say("its first frame was refused: -", 0 - r, ""); return 93; }
+    en_say("its window is up, id ", setu_client_sid(c), "");
+    var m = setu_msg_new();
+    loop {
+        r = setu_client_poll_input(c, m);
+        if (r < 0) { return 0; }
+        if (r == 0) { sleep_ms(20); continue; }
+        if (setu_msg_kind(m) == SETU_CLOSE) { en_say("told to close", 0 - 1, ""); return 0; }
+        if (setu_msg_kind(m) != SETU_INPUT_KEY) { continue; }
+        r = en_key(setu_msg_arg(m, 1));
+        if (r >= 0) { return r; }
+    }
+    return 0;
+}
+
+fn en_hide(): i64 {
+    var c = setu_client_connect(0);
+    if (c == 0) { en_say("there is no desktop to connect to", 0 - 1, ""); return 92; }
+    en_say("connected, and asks for no window", 0 - 1, "");
+    var m = setu_msg_new();
+    loop {
+        var r = setu_client_poll_input(c, m);
+        if (r < 0) { break; }
+        if (r == 0) { sleep_ms(20); }
+    }
+    en_say("the desktop has hung up", 0 - 1, "");
+    return 0;
+}
+
+# How many more channels can be had: taken until there is none, and given back.
+# ⚠ One end of each is closed at once, which keeps the channel and costs one fd instead of two: a process has 32.
+fn en_channels(): i64 {
+    var keep: i64[64];
+    var two[16];
+    var n = 0;
+    while (n < 64) {
+        if (sys_chan_mint(&two) != 0) { break; }
+        sys_chan_close(load64(&two + 8));
+        keep[n] = load64(&two);
+        n = n + 1;
+    }
+    var i = 0;
+    while (i < n) { sys_chan_close(keep[i]); i = i + 1; }
+    return n;
+}
+
+fn en_buffers(): i64 {
+    var keep: i64[64];
+    var n = 0;
+    while (n < 64) {
+        var id = sys_shm_create(4096);
+        if (id < 1) { break; }
+        keep[n] = id;
+        n = n + 1;
+    }
+    var i = 0;
+    while (i < n) { sys_shm_free(keep[i]); i = i + 1; }
+    return n;
+}
+
+fn en_list(): i64 {
+    var recs = alloc(EN_PROCS * 64);
+    var text = alloc(EN_TEXT);
+    var n = sys_proclist(recs, EN_PROCS);
+    if (n < 0) { en_say("no process list from this kernel", 0 - 1, ""); return 94; }
+    var k = en_put(text, 0, "ender: free channels ");
+    k = en_num(text, k, en_channels());
+    k = en_put(text, k, ", free buffers ");
+    k = en_num(text, k, en_buffers());
+    var i = 0;
+    while (i < n) {
+        var rec = recs + i * 64;
+        k = en_put(text, k, "\nender: pid ");
+        k = en_num(text, k, load64(rec));
+        k = en_put(text, k, " state ");
+        k = en_num(text, k, load64(rec + 8));
+        k = en_put(text, k, " parent ");
+        k = en_num(text, k, load64(rec + 16));
+        k = en_put(text, k, " name ");
+        k = en_put(text, k, rec + 24);
+        i = i + 1;
+    }
+    k = en_put(text, k, "\nender: end of the list\n");
+    sys_write(1, text, k);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    args_init();
+    var what = 0;
+    if (argc() > 1) { what = load8(argv(1)); }
+    if (what == 104) { return en_hide(); }       # 'h'
+    if (what == 108) { return en_list(); }       # 'l'
+    return en_window();
+}
+
+fn _entry(): i64 { var r = main(); syscall(SYS_EXIT, r); return 0; }
+_entry();

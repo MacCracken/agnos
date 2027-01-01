@@ -2,8 +2,11 @@
 # settle-test — the settings app on agnos: found in the launcher by what it is, and what is chosen in it is what the desktop
 # shows and what is on the disk.
 #
-# "settings" and Enter in the launcher open settle. Right chooses the next theme, Tab and Down go to a picture and Enter takes it,
-# Tab and Enter put the clock an hour back. Then the Leave panel turns the machine off.
+# "settings" and Enter in the launcher open settle. Right chooses the next theme, Tab and Right the other pointer, Tab and Down go to
+# a picture and Enter takes it, Tab and Enter put the clock an hour back. Then the Leave panel turns the machine off.
+#
+# ⚠ THE POINTER CAME WITH settle 0.2.0: before it one Tab went from the themes to the pictures. A desktop before aethersafha 0.21.0 calls
+# its line wrong and says so in a notice, but takes the others, so that this passes there as well.
 #
 # ⭐ JUDGED BY THE DESKTOP'S LOG, BY A PICTURE AND BY THE DISK: the desktop says which theme it read, the wallpaper's colours
 # are on the screen where no window is, and debugfs reads the file off the ext2 image after the machine has stopped.
@@ -146,24 +149,27 @@ try:
     check(wait("the settings were read, the theme:\nshanta-dark", 20, m), "Right: the desktop is in the next theme")
     time.sleep(2.5)
     themed = shot("2-theme")
+    for name in ("tab", "right"): key(name, 1.0)
+    time.sleep(2.5)
+    shot("3-pointer")
     # No picture, the way up, verify.png
     for name in ("tab", "down", "down"): key(name, 1.0)
     key("ret", 6.0)
-    hung = shot("3-picture")
+    hung = shot("4-picture")
     w, h = first[0], first[1]
     far = [set(q[k:k + 3] for k in range(0, len(q), 3)) for q in (rows(i, w - 700, h - 300, 600, 200) for i in (first, themed, hung))]
     check(len(far[0]) == len(far[1]) == 1 and far[0] != far[1], "  its ground is another one, and nothing is on it")
     check(len(far[2]) > 8, "Enter on a picture: it is the wallpaper")
     key("tab", 1.0)
     key("ret", 4.0)
-    shot("4-clock")
+    shot("5-clock")
     off()
 
     part = WORK + "/part.ext2"
     sh(f"dd if={IMG} of={part} bs=4096 skip={PART_OFFSET // 4096} count={PART_BLOCKS} status=none")
     conf = subprocess.run(["debugfs", "-R", "cat /.aethersafha/config.cyml", part], capture_output=True, text=True).stdout
-    want = SETTINGS.replace("mudra-dark", "shanta-dark") + 'wallpaper = "/Pictures/verify.png"\nutc-offset = "-01:00"\n'
-    check(conf == want, "the file on the disk has all three, and the rest as it was: %r" % conf)
+    want = SETTINGS.replace("mudra-dark", "shanta-dark") + 'pointer = "mark"\nwallpaper = "/Pictures/verify.png"\nutc-offset = "-01:00"\n'
+    check(conf == want, "the file on the disk has all four, and the rest as it was: %r" % conf)
     fsck = subprocess.run(["e2fsck", "-fn", part], capture_output=True, text=True)
     check(fsck.returncode == 0, "e2fsck finds nothing wrong with the disk")
     rc = 1 if fails else 0

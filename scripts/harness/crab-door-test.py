@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # crab-door-test — CAN A POINTER REVEAL THE MENU ROW, AND CLOSE IT AGAIN?
 #
-# ⭐⭐ WHAT THIS EXISTS TO PROVE. crab 0.9.1 put a mark in the status line — three filled boxes, no
-# font at all — that reveals the menu bar. Until now `F10` was the ONLY door, and between 0.8.0 and
+# ⭐⭐ WHAT THIS EXISTS TO PROVE. crab 0.9.1 put a mark in the status line — three filled boxes, and
+# the crab itself since 0.15.0 — that reveals the menu bar. Until now `F10` was the ONLY door, and between 0.8.0 and
 # aethersafha 0.16.25 it was no door at all, because the compositor claimed that key: the bar crab
 # shipped was reachable by nobody. crab's suite gates the DECISION exhaustively (the z-order slot,
 # the fit rule, the hit-test, the stale-pointer discipline). What it cannot reach is a real press on

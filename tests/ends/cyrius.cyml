@@ -1,0 +1,23 @@
+[package]
+name = "ender"
+version = "0.1.0"
+description = "agnos boot test — a program for the desktop that ends the way it is asked to: with 0, with an error, by a fault or by a signal, before it had a window or after. Driven by scripts/harness/programs-end-test.py."
+license = "GPL-3.0-only"
+language = "cyrius"
+# Must EQUAL the root manifest's pin (scripts/check/toolchain-pin-check.sh).
+cyrius = "6.7.24"
+
+[build]
+entry = "ender.cyr"
+output = "build/ender"
+
+# setu's own sidecar (dist/setu.deps) names syscalls, alloc, string, fmt, io and chrono; `args` is for the word that says
+# what to do, and the rest is what those include.
+[deps]
+stdlib = ["syscalls", "alloc", "atomic", "fnptr", "poison", "string", "fmt", "vec", "str", "slice", "tagged", "result", "io", "chrono", "args"]
+
+# The desktop's protocol, as any program of the desktop takes it.
+[deps.setu]
+git = "https://github.com/MacCracken/setu.git"
+tag = "0.12.0"
+modules = ["dist/setu.cyr"]

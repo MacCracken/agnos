@@ -64,32 +64,25 @@ PART_OFFSET = 33 * 1048576
 # bg then reports "launched: False" on a boot where it reaches 2/2 cleanly on its own.
 # Use AE_CLIENTS_MODE=fg / =bg in separate invocations to compare the paths.
 
-# ⭐ Find the cursor arrow in a PPM by matching its exact 10x20 two-tone shape. Returns (x, y) of the
-# bitmap origin, or None. Mirrors `cursor_fill_at`/`cursor_outline_at` in aethersafha/src/cursor.cyr —
-# ⚠ if the arrow's silhouette is deliberately changed there, this pattern must be updated with it, and the
-# failure mode is a loud "NO ARROW FOUND" rather than a silent pass.
-CURSOR_ART = [
-    "o.........",
-    "ooo.......",
-    "o#oo......",
-    "o##o......",
-    "o##oo.....",
-    "o###o.....",
-    "o###oo....",
-    "o####o....",
-    "o####oo...",
-    "o#####o...",
-    "o#####oo..",
-    "o######o..",
-    "o######oo.",
-    "o#######o.",
-    "o#######o.",
-    "o###o###o.",
-    "o##oo###o.",
-    "o#ooo###o.",
-    "ooo.o###o.",
-    "....ooooo.",
-]
+# ⭐ Find the desktop's pointer in a PPM, pixel for pixel. Returns (x, y) of the pixel that it points with, or None.
+# ⭐ THE SHAPE IS READ OUT OF aethersafha's src/pointers.cyr AND ITS COLOURS OUT OF THE rupa IT IS BUILT WITH, so that there is no copy
+# of either here that a new pointer would leave behind: how much of each pixel the body covers and how much the rim, 0 to 15, the
+# body in the theme's ink, and the rim under it in its background, or on a light theme in the colour of a window.
+# ⚠ Looked at is every pixel that the rim covers whole: those are known whatever lies under the pointer.
+def pointer_known(name="ARROW", theme="mudra-dark"):
+    ae = sibling("aethersafha", "AE_ROOT")
+    src = open(os.path.join(ae, "src/pointers.cyr")).read()
+    num = {k: int(v) for k, v in re.findall(r"(PTR_\w+) = (\d+);", src)}
+    cov = {}
+    for what in ("BODY", "RIM"):
+        text = re.search(r"var PTR_%s_%s = ([^;]*);" % (name, what), src).group(1)
+        cov[what] = [int(c, 16) for c in "".join(re.findall(r'"([0-9a-f]*)"', text))]
+    dark, bg, widget, ink = re.search(r'rupa_theme_new\("%s", ([01]),\s*0x(\w{6}), 0x\w{6}, 0x(\w{6}), 0x\w{6},\s*0x(\w{6})'
+                                      % re.escape(theme), open(os.path.join(ae, "lib/rupa.cyr")).read()).groups()
+    ink, rim = bytes.fromhex(ink), bytes.fromhex(bg if dark == "1" else widget)
+    wide, hx, hy = num["PTR_W"], num["PTR_%s_X" % name], num["PTR_%s_Y" % name]
+    return {(i % wide - hx, i // wide - hy): bytes((r * (15 - c) + k * c + 7) // 15 for r, k in zip(rim, ink))
+            for i, c in enumerate(cov["BODY"]) if cov["RIM"][i] == 15}
 
 def cursor_arrow_find(path):
     try:
@@ -104,45 +97,24 @@ def cursor_arrow_find(path):
         data = f.read(w * h * 3)
     except Exception:
         return None
-    WHITE = b"\xff\xff\xff"
-    BLACK = b"\x00\x00\x00"
-    # Anchor on row 13 -- "o#######o" is a 9-pixel run this theme produces nowhere else, so the expensive
-    # full-shape check runs a handful of times instead of once per pixel.
-    anchor = BLACK + WHITE * 7 + BLACK
-    ah = len(CURSOR_ART)
-    aw = len(CURSOR_ART[0])
-    for y in range(13, h - (ah - 13)):
-        row = data[y * w * 3:(y + 1) * w * 3]
-        start = 0
-        while True:
-            i = row.find(anchor, start)
-            if i < 0:
-                break
-            start = i + 3
-            if i % 3 != 0:
-                continue
-            x0 = i // 3
-            y0 = y - 13
-            if x0 < 0 or y0 < 0 or x0 + aw > w or y0 + ah > h:
-                continue
-            ok = True
-            for ry in range(ah):
-                for rx in range(aw):
-                    ch = CURSOR_ART[ry][rx]
-                    if ch == ".":
-                        continue                       # transparent: whatever is behind it
-                    o = ((y0 + ry) * w + (x0 + rx)) * 3
-                    got = data[o:o + 3]
-                    if ch == "#" and got != WHITE:
-                        ok = False
-                        break
-                    if ch == "o" and got != BLACK:
-                        ok = False
-                        break
-                if not ok:
-                    break
-            if ok:
-                return (x0, y0)
+    known = pointer_known()
+    # Anchor on the longest run of one colour in a row of it, so that the whole shape is compared a handful of times and not
+    # once for each pixel of the screen.
+    runs = []
+    for (x, y), c in known.items():
+        n = 1
+        while known.get((x + n, y)) == c:
+            n += 1
+        runs.append((n, x, y, c))
+    n, ax, ay, c = max(runs)
+    i = data.find(c * n)
+    while i >= 0:
+        if i % 3 == 0:
+            px, py = i // 3 % w - ax, i // 3 // w - ay
+            at = {(px + x, py + y): k for (x, y), k in known.items() if 0 <= px + x < w and 0 <= py + y < h}
+            if len(at) > 40 and all(abs(a - b) <= 1 for (x, y), k in at.items() for a, b in zip(data[(y * w + x) * 3:][:3], k)):
+                return (px, py)
+        i = data.find(c * n, i + 1)
     return None
 
 
@@ -257,6 +229,14 @@ for need in (AGNOS, os.path.join(ROOTFS, "bin", "aethersafha"),
 
 subprocess.run(["rm", "-rf", WORK]); os.makedirs(WORK, exist_ok=True)
 subprocess.run(["cp", "-a", ROOTFS, SEED])
+# ⛔ THE DESKTOP UNDER TEST, AND NOT THE ONE IN THE ROOTFS. That one is as old as the last stage-tools.sh run, and until 1.59.2 this
+# harness booted it whatever aethersafha had become.
+AE_BIN = os.environ.get("AE_BIN") or os.path.join(sibling("aethersafha", "AE_ROOT"), "build/aethersafha_agnos")
+if not os.path.exists(AE_BIN):
+    print("FAIL: missing", AE_BIN, "(cd ../aethersafha && cyrius build --agnos src/main.cyr build/aethersafha_agnos)"); sys.exit(1)
+subprocess.run(["cp", AE_BIN, os.path.join(SEED, "bin", "aethersafha")])
+subprocess.run(["chmod", "+x", os.path.join(SEED, "bin", "aethersafha")])
+print("seed: /bin/aethersafha <-", AE_BIN)
 sh(f"dd if=/dev/zero of={IMG} bs=1M count={DISK_MB} status=none")
 sh(f"parted -s {IMG} mklabel gpt mkpart ESP fat32 1MiB 33MiB set 1 esp on mkpart agnos-fs ext2 33MiB 100%")
 sh(f"sgdisk -t 2:8300 {IMG} >/dev/null")
@@ -921,19 +901,17 @@ try:
         # INVISIBLE: the glyph had been refused and the text path retired, so the log described an intent
         # and the panel showed nothing. The only honest question is what is in the framebuffer.
         #
-        # ⭐ The two-tone design makes that answerable exactly. The arrow is pure white (255,255,255) fill
-        # inside pure black (0,0,0) outline, and no chrome in this theme uses either — so the FULL 10x20
-        # pattern can be matched literally, at whatever position the pointer ended up. Position-independent
-        # on purpose: the cursor's location after a sequence of relative mouse deltas is not something this
-        # harness should have to predict.
+        # ⭐ The rim makes that answerable exactly. Under every part of the body it covers the whole pixel, so those pixels are the
+        # same on any ground, and they can be matched at whatever position the pointer ended up. Position-independent on purpose:
+        # the cursor's location after a sequence of relative mouse deltas is not something this harness should have to predict.
         # ⚠ A SHAPE match, not a pixel count: a count would accept the same pixels rearranged, which is the
         # exact blindness that passed a broken terminal layout earlier in this arc.
         SHOT_CUR = os.path.join(WORK, "cursor.ppm")
         s.sendall((f"screendump {SHOT_CUR}\n").encode()); time.sleep(3.0); drain()
         found_at = cursor_arrow_find(SHOT_CUR)
         if found_at is not None:
-            p(f"  ⭐⭐ AN ARROW IS ON THE PANEL at {found_at} -- matched all 200 pixels of the 10x20 shape")
-            p("     (white fill inside black outline, exactly as src/cursor.cyr derives it)")
+            p(f"  ⭐⭐ AN ARROW IS ON THE PANEL at {found_at} -- every pixel of it that the ground does not change")
+            p("     (the body in the theme's ink and the rim around it, as aethersafha's src/pointers.cyr has them)")
         else:
             p("  ⛔ NO ARROW FOUND IN THE FRAMEBUFFER. This is the check a serial line cannot fake.")
             p("     If 'motion reached the compositor' is True the pointer works and the DRAWING does not:")
@@ -1018,7 +996,7 @@ try:
         rl_up      = rl.count("aethersafha: desktop up")
         rl_present = rl.count("aethersafha: setu client presented surface")
         rl_gpu     = ("chrome fills are on the GPU" in rl)
-        rl_arrow   = ("the pointer is a real arrow" in rl)
+        rl_arrow   = ("the pointer is on the shader cores" in rl)   # with op 0x02, or with op 0x03 and steps
         rl_noslot  = ("no graphics-visible slot" in rl)
         rl_spawn   = rl.count("client spawned on a placed channel")
         rl_mintfail= ("chan_mint FAILED" in rl) or ("chan_endow FAILED" in rl)

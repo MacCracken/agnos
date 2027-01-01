@@ -132,6 +132,14 @@ for need in (AGNOS, os.path.join(ROOTFS, "bin", "aethersafha"),
 
 subprocess.run(["rm", "-rf", WORK]); os.makedirs(WORK, exist_ok=True)
 subprocess.run(["cp", "-a", ROOTFS, SEED])
+# ⛔ THE DESKTOP UNDER TEST, AND NOT THE ONE IN THE ROOTFS. That one is as old as the last stage-tools.sh run, and until 1.59.2 this
+# harness booted it whatever aethersafha had become.
+AE_BIN = os.environ.get("AE_BIN") or os.path.join(sibling("aethersafha", "AE_ROOT"), "build/aethersafha_agnos")
+if not os.path.exists(AE_BIN):
+    print("FAIL: missing", AE_BIN, "(cd ../aethersafha && cyrius build --agnos src/main.cyr build/aethersafha_agnos)"); sys.exit(1)
+subprocess.run(["cp", AE_BIN, os.path.join(SEED, "bin", "aethersafha")])
+subprocess.run(["chmod", "+x", os.path.join(SEED, "bin", "aethersafha")])
+print("seed: /bin/aethersafha <-", AE_BIN)
 # ⭐ OVERRIDE /bin/puka WITH THE REAL TERMINAL, IN THIS SEED ONLY.
 # ⛔ The shared rootfs stages setu's slim `present_probe` under the name `/bin/puka` — the
 # "first-resident slot", reserved back when full puka could not build for agnos at all (a `mabda` dep
